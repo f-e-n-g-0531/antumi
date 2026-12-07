@@ -2384,6 +2384,7 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         const pullRequestLinks = full && rpc.features.includes('pull-requests') ? await rpc.call('pullRequests.listAll', {}).catch(() => []) : []
         const pullRequests: Record<string, PullRequestLink[]> = {}
         for (const link of pullRequestLinks) (pullRequests[link.taskId] ??= []).push(link)
+        const terminalsBeforeRead = useCore.getState().terminals
         const terminals = full ? await rpc.call('terminals.list', {}).catch(() => []) : []
         const terminalCommands = full && rpc.features.includes('terminal-commands') ? await rpc.call('terminalCommands.list', {}).catch(() => []) : []
         // Asked only of a core that has one, and never waited for: it starts the host when it is down.
@@ -2437,8 +2438,8 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
           providerQuotaAlerts: providerAlertsStillRelevant(s.providerQuotaAlerts, modelProviders),
           sourceUpdates: Object.fromEntries((sourceUpdateChanges ?? sourceUpdates).map((summary) => [`${summary.target.kind}:${summary.target.id}`, summary])),
           inboxes: Object.fromEntries(inboxes.map((inbox) => [inboxKey(inbox), inbox])),
-          terminals,
-          activeTerminalId: activeAmong(s.activeTerminalId, terminals),
+          // A shell opened or closed while other lists load is newer than this snapshot.
+          ...(s.terminals === terminalsBeforeRead ? { terminals, activeTerminalId: activeAmong(s.activeTerminalId, terminals) } : {}),
           terminalCommands,
           ...(s.inboxOpen && !inboxes.some((inbox) => inbox.active) ? OVERVIEW : {}),
           ...(rpc.features.includes('plugins') ? {} : { plugins: null }),
