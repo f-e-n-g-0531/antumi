@@ -2151,6 +2151,7 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
   const full = scope === 'app'
   const withPetContext = scope === 'app' || scope === 'pet'
   void (async () => {
+    let retryMs = RETRY_MS
     for (;;) {
       const endpoint = await resolveCoreEndpoint()
       if (!endpoint) {
@@ -2355,14 +2356,26 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         if (full) rpc.on('sources.loginFinished', ({ flowId, account, problem }) =>
           patchLogin(flowId, () => ({ prompt: null, result: { account, problem } }))
         )
-        const tasks = await rpc.call('tasks.list', {})
-        let conversations: Record<string, Conversation> | null = null
         let summaryError: string | null = null
-        try {
-          conversations = await fetchAttentionSummaries(rpc)
-        } catch (error) {
-          summaryError = error instanceof Error ? error.message : String(error)
-        }
+        let deadline: ReturnType<typeof setTimeout> | undefined
+        const [tasks, conversations, activeSquadRuns, agentProfiles] = await Promise.race([
+          Promise.all([
+            rpc.call('tasks.list', {}),
+            fetchAttentionSummaries(rpc).catch((error) => { summaryError = error instanceof Error ? error.message : String(error); return null }),
+            rpc.features.includes('squads') ? rpc.call('squads.activeRuns', {}) : [],
+            withPetContext && rpc.features.includes('agent-profiles') ? rpc.call('agentProfiles.list', {}) : []
+          ]),
+          new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error('initial core data timed out')), 15_000) })
+        ]).finally(() => clearTimeout(deadline))
+        useCore.setState((s) => ({
+          rpc, connection: 'connected', connectionError: null,
+          tasks: replaySummaryChanges(tasks, taskChanges),
+          conversations: replaySummaryChanges(Object.values(conversations ?? s.conversations), conversationChanges),
+          squadRuns: replaySummaryChanges(activeSquadRuns, runChanges),
+          agentProfiles: replaySummaryChanges(agentProfiles, profileChanges),
+          attentionSummaryMode: attentionSummaryMode(rpc), attentionSummaryLoading: false, attentionSummaryError: summaryError
+        }))
+        retryMs = RETRY_MS
         const usage = full ? await rpc.call('usage.list', { windowKinds: [...USAGE_WINDOW_KINDS] }).catch(() => null) : null
         const sources = full ? await rpc.call('sources.list', {}) : []
         const modelProviders = full && rpc.features.includes('model-providers') ? await rpc.call('modelProviders.list', {}) : []
@@ -2382,8 +2395,6 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         const chatSettings = full && rpc.features.includes('prompt-suggestions') ? await rpc.call('system.chatSettings', {}).catch(() => null) : null
         const schedules = full && rpc.features.includes('schedules') ? await rpc.call('schedules.list', {}).catch(() => []) : []
         const routines = full && rpc.features.includes('routines') ? await rpc.call('routines.list', {}).catch(() => []) : []
-        const activeSquadRuns = rpc.features.includes('squads') ? await rpc.call('squads.activeRuns', {}) : []
-        const agentProfiles = withPetContext && rpc.features.includes('agent-profiles') ? await rpc.call('agentProfiles.list', {}) : []
         const squads = full && rpc.features.includes('squads') ? await rpc.call('squads.list', {}) : []
         const discussions = full && rpc.features.includes('discussions') ? await rpc.call('discussions.list', {}).catch(() => []) : []
         const discussionPresets = full && rpc.features.includes('discussion-presets') ? await rpc.call('discussionPresets.list', {}).catch(() => []) : []
@@ -2448,7 +2459,8 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
       }
       // A sign-in belongs to the connection that started it; core has dropped it.
       useCore.setState({ rpc: null, connection: 'connecting', login: null, environment: null, chatSettings: null, codingRules: [], conversationRuleSnapshots: {} })
-      await sleep(RETRY_MS)
+      await sleep(retryMs)
+      retryMs = Math.min(retryMs * 2, 15_000)
     }
   })()
 }
