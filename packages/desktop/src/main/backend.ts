@@ -77,8 +77,11 @@ function serialized<T>(work: () => Promise<T>): Promise<T> {
 export function ensureBackend(): Promise<void> {
   if (!app.isPackaged) return Promise.resolve()
   return serialized(async () => {
-    // An endpoint can take longer than the readiness wait, especially on Windows.
-    if (launchedCore) return
+    // A live core may still be starting, while a failed install can leave its daemon stopped.
+    if (launchedCore) {
+      if (await daemonToStart(app.getVersion())) await launch(['daemon'])
+      return
+    }
     const names = await backendToStart(app.getVersion())
     if (names.length === 0) return
     await launch(names)
