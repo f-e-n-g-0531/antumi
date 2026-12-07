@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { connectRpc, createRpcClient, RPC_ERROR, type RpcConnection, type SourceInbox, type SourceDescriptor } from '@antumi/protocol'
+import { connectRpc, createRpcClient, RPC_ERROR, type AgentAccounts, type AgentUsage, type RpcConnection, type SourceInbox, type SourceDescriptor } from '@antumi/protocol'
+import { confirmQuota } from './components/AgentQuota'
+import { useConfirmDialog } from './confirm-dialog'
 import { closeTerminal, openTerminal, refreshAttentionSummaries, retryChatSettings, startCoreConnection, useCore } from './core-store'
 
 vi.mock('@antumi/protocol', async (original) => ({
@@ -40,6 +42,15 @@ const readOnly = { promptSuggestions: true, defaultPermissionMode: 'readOnly' }
 const noDefault = { promptSuggestions: true, defaultPermissionMode: null }
 const inbox: SourceInbox = { provider: 'demo', instance: 'default', active: true, items: [], dismissed: [], refreshedAt: null, refreshing: false, problem: null }
 const sources: SourceDescriptor[] = [{ provider: 'demo', name: 'Demo', settings: [], instances: [] }]
+const defaultAccount = { agent: 'codex', id: 'default', label: null, email: null, plan: null, signedIn: true, createdAt: 0 } as const
+const alternateAccount = { ...defaultAccount, id: 'alternate', label: 'Alternate' }
+const accounts: AgentAccounts = { accounts: [defaultAccount, alternateAccount], active: { codex: alternateAccount.id }, autoSwitch: false }
+
+function usageFor(account: string, usedPercent: number): AgentUsage {
+  return { agent: 'codex', account, status: 'ok', plan: null, error: null, updatedAt: Date.now(), resetCredits: null,
+    windows: [{ kind: 'session', model: null, usedPercent, windowMinutes: 300, resetsAt: Date.now() + 60_000 }] }
+}
+
 const provider = {
   id: 'gemini-custom', name: 'Gemini', preset: 'custom', anthropic: null, openai: null,
   gemini: { baseUrl: 'https://example.test' },
@@ -123,6 +134,57 @@ describe('core connection startup', () => {
     startCoreConnection()
     await vi.advanceTimersByTimeAsync(0)
     expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'ready', chatSettings: readOnly, terminals: [terminal] })
+  })
+
+  it.each(['accounts.list', 'usage.list'])('shows accounts and quota before sources load, with %s returning first', async (first) => {
+    const defaultUsage = usageFor(defaultAccount.id, 10)
+    const spent = usageFor(alternateAccount.id, 100)
+    const respond = new Map<string, () => void>()
+    const rpc = core((method, reply) => {
+      if (method === 'sources.list') return
+      if (method === 'accounts.list') respond.set(method, () => reply(accounts))
+      else if (method === 'usage.list') respond.set(method, () => reply([defaultUsage, spent]))
+      else reply([])
+    }, ['agent-accounts'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState().rpc).toBe(rpc)
+    respond.get(first)?.()
+    await vi.advanceTimersByTimeAsync(0)
+    if (first === 'accounts.list') expect(useCore.getState().accounts).toEqual(accounts)
+    else expect(useCore.getState().accountUsage).toEqual([defaultUsage, spent])
+    respond.get(first === 'accounts.list' ? 'usage.list' : 'accounts.list')?.()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ accounts, usage: { codex: spent }, sources: null })
+    const confirmed = confirmQuota('codex')
+    const asking = useConfirmDialog.getState().asking
+    expect(asking).not.toBeNull()
+    asking?.answer(false)
+    expect(await confirmed).toBe(false)
+  })
+
+  it('keeps account and usage notifications over overlapping startup snapshots', async () => {
+    let finishAccounts = () => {}
+    let finishUsage = () => {}
+    const oldDefault = usageFor(defaultAccount.id, 10)
+    const latestDefault = usageFor(defaultAccount.id, 70)
+    const removedUsage = usageFor(alternateAccount.id, 20)
+    const updatedAccounts: AgentAccounts = { ...accounts, accounts: [defaultAccount], active: {} }
+    const rpc = core((method, reply) => {
+      if (method === 'accounts.list') finishAccounts = () => reply(accounts)
+      else if (method === 'usage.list') finishUsage = () => reply([oldDefault, removedUsage])
+      else reply([])
+    }, ['agent-accounts'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    notify(rpc, 'accounts.changed', { accounts: updatedAccounts })
+    notify(rpc, 'usage.changed', { usage: latestDefault })
+    finishAccounts()
+    finishUsage()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ accounts: updatedAccounts, accountUsage: [latestDefault], usage: { codex: latestDefault } })
   })
 
   it('publishes the provider list while an unrelated startup read stalls', async () => {

@@ -1533,6 +1533,10 @@ function withUsage(list: AgentUsage[], accounts: AgentAccounts | null): Pick<Cor
   return { accountUsage: list, usage: byAgent(list, accounts) }
 }
 
+function usageForKnownAccounts(list: AgentUsage[], accounts: AgentAccounts): AgentUsage[] {
+  return list.filter((entry) => !accountsSupported(entry.agent) || accounts.accounts.some((each) => each.agent === entry.agent && each.id === usageAccount(entry)))
+}
+
 export async function refreshUsage(): Promise<void> {
   const usage = await perform((rpc) => rpc.call('usage.refresh', { windowKinds: [...USAGE_WINDOW_KINDS] }))
   if (usage) {
@@ -2320,7 +2324,7 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         if (full) rpc.on('accounts.changed', ({ accounts }) => useCore.setState((s) => ({
           accounts,
           // A reading of an account removed goes with it.
-          ...withUsage(s.accountUsage.filter((entry) => !accountsSupported(entry.agent) || accounts.accounts.some((each) => each.agent === entry.agent && each.id === usageAccount(entry))), accounts)
+          ...withUsage(usageForKnownAccounts(s.accountUsage, accounts), accounts)
         })))
         // A sign-in meant to add an account signed in as one already there and was dropped: say why, by the
         // other account's name, since the new one is gone from the list before anyone could read a mark on it.
@@ -2422,12 +2426,14 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         ]))
         if (disconnected) throw new Error('connection closed')
         const supportsChatSettings = full && rpc.features.includes('prompt-suggestions')
+        const supportsAccounts = full && rpc.features.includes('agent-accounts')
         const { settings: changedChatSettings } = pendingChatSettings
         useCore.setState((s) => ({
           rpc, connection: 'connected', connectionError: null,
           chatSettings: changedChatSettings,
           chatSettingsStatus: changedChatSettings ? 'ready' : supportsChatSettings ? 'loading' : 'unsupported',
           ...(full && !rpc.features.includes('model-providers') ? { modelProviders: [], providerQuotaAlerts: [] } : {}),
+          ...(full && !supportsAccounts ? { accounts: null, ...(s.usage && withUsage(s.accountUsage, null)) } : {}),
           tasks: replaySummaryChanges(tasks, taskChanges),
           conversations: replaySummaryChanges(Object.values(conversations ?? s.conversations), conversationChanges),
           squadRuns: replaySummaryChanges(activeSquadRuns, runChanges),
@@ -2456,6 +2462,27 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
             ? { modelProviders: providers, providerQuotaAlerts: providerAlertsStillRelevant(s.providerQuotaAlerts, providers) }
             : s)
         })
+        if (supportsAccounts) void optionalStartupRead(rpc.call('accounts.list', {})).then((accounts) => {
+          if (!accounts) return
+          useCore.setState((s) => {
+            if (s.rpc !== rpc || s.accounts !== beforeOptionalReads.accounts) return s
+            return { accounts, ...(s.usage && withUsage(usageForKnownAccounts(s.accountUsage, accounts), accounts)) }
+          })
+        })
+        if (full) void optionalStartupRead(rpc.call('usage.list', { windowKinds: [...USAGE_WINDOW_KINDS] })).then((usage) => {
+          if (!usage) return
+          useCore.setState((s) => {
+            if (s.rpc !== rpc) return s
+            const latest = s.accountUsage.filter((entry) => !beforeOptionalReads.accountUsage.includes(entry))
+            const readings = [
+              ...usage.filter((entry) => !latest.some((one) => one.agent === entry.agent && usageAccount(one) === usageAccount(entry))),
+              ...latest
+            ]
+            // Only this connection's account list can rule out readings for removed accounts.
+            const accounts = s.accounts
+            return withUsage(accounts && accounts !== beforeOptionalReads.accounts ? usageForKnownAccounts(readings, accounts) : readings, accounts)
+          })
+        })
         // Asked only of a core that has one, and never waited for: it starts the host when it is down.
         if (full && rpc.features.includes('browser')) void rpc.call('browser.status', {}).then((status) => useCore.setState({ browser: status })).catch(() => {})
         if (full && rpc.features.includes('bookmarks')) void rpc.call('bookmarks.list', {}).then((bookmarks) => useCore.setState({ bookmarks })).catch(() => {})
@@ -2468,9 +2495,8 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         // A list that answers after a change was announced would be the older of the two.
         if (full && rpc.features.includes('plugins')) void rpc.call('plugins.list', {}).then((plugins) => { if (!pluginsChanged) receivePlugins(plugins) }).catch(() => {})
         if (full && rpc.features.includes('environment')) void rpc.call('system.environment', {}).then((environment) => useCore.setState({ environment })).catch(() => {})
-        const [usage, sources, sourceUpdates, inboxes, pullRequestLinks, terminalCommands,
-          schedules, routines, squads, discussions, discussionPresets, agentGroups, accounts] = await Promise.all([
-          full ? optionalStartupRead(rpc.call('usage.list', { windowKinds: [...USAGE_WINDOW_KINDS] })) : undefined,
+        const [sources, sourceUpdates, inboxes, pullRequestLinks, terminalCommands,
+          schedules, routines, squads, discussions, discussionPresets, agentGroups] = await Promise.all([
           full ? optionalStartupRead(rpc.call('sources.list', {})) : undefined,
           full && rpc.features.includes('source-comments-v1') ? optionalStartupRead(rpc.call('sources.updateSummaries', {})) : undefined,
           full ? optionalStartupRead(rpc.call('sources.inbox', {})) : undefined,
@@ -2481,21 +2507,14 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
           full && rpc.features.includes('squads') ? optionalStartupRead(rpc.call('squads.list', {})) : undefined,
           full && rpc.features.includes('discussions') ? optionalStartupRead(rpc.call('discussions.list', {})) : undefined,
           full && rpc.features.includes('discussion-presets') ? optionalStartupRead(rpc.call('discussionPresets.list', {})) : undefined,
-          full && rpc.features.includes('agent-groups') ? optionalStartupRead(rpc.call('agentGroups.list', {})) : undefined,
-          full && rpc.features.includes('agent-accounts') ? optionalStartupRead(rpc.call('accounts.list', {})) : undefined
+          full && rpc.features.includes('agent-groups') ? optionalStartupRead(rpc.call('agentGroups.list', {})) : undefined
         ])
         const pullRequests: Record<string, PullRequestLink[]> = {}
         for (const link of pullRequestLinks ?? []) (pullRequests[link.taskId] ??= []).push(link)
         useCore.setState((s) => {
           // Closing the connection releases pending optional reads without a snapshot.
           if (s.rpc !== rpc) return s
-          const currentAccounts = s.accounts === beforeOptionalReads.accounts ? accounts ?? null : s.accounts
           const currentInboxes = inboxes && { ...Object.fromEntries(inboxes.map((inbox) => [inboxKey(inbox), inbox])), ...inboxChanges }
-          const latestUsage = s.accountUsage.filter((entry) => !beforeOptionalReads.accountUsage.includes(entry))
-          const currentUsage = usage && [
-            ...usage.filter((entry) => !latestUsage.some((latest) => latest.agent === entry.agent && usageAccount(latest) === usageAccount(entry))),
-            ...latestUsage
-          ]
           return {
             schedules: changedSchedules ?? schedules ?? [],
             routines: changedRoutines ?? routines ?? [],
@@ -2503,9 +2522,6 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
             discussions: replaySummaryChanges(discussions ?? [], discussionChanges),
             discussionPresets: changedPresets ?? discussionPresets ?? [],
             agentGroups: changedGroups ?? agentGroups ?? [],
-            accounts: currentAccounts,
-            ...(currentUsage ? withUsage(currentUsage, currentAccounts)
-              : s.accountUsage !== beforeOptionalReads.accountUsage ? withUsage(s.accountUsage, currentAccounts) : { usage: null, accountUsage: [] }),
             sources: s.sources === beforeOptionalReads.sources ? sources ?? s.sources ?? [] : s.sources,
             pullRequests: { ...pullRequests, ...pullRequestChanges },
             sourceUpdates: Object.fromEntries((sourceUpdateChanges ?? sourceUpdates ?? []).map((summary) => [`${summary.target.kind}:${summary.target.id}`, summary])),
