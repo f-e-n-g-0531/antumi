@@ -125,6 +125,43 @@ describe('new conversation permission on the wire', () => {
     await vi.waitFor(() => expect(sent).toMatchObject([{ method: 'conversations.create', params: { agent: 'codex', permissionMode: 'acceptEdits' } }]))
   })
 
+  it('uses permissions for the selected provider before the provider list arrives', async () => {
+    const sent = draft(['chat-options', 'prompt-suggestions', 'model-providers', 'model-provider-gemini'])
+    useCore.setState({
+      conversationDraftCarry: { text: 'Hello', projects: [], agent: 'antigravity', modelProvider: 'gemini-custom', model: null },
+      chatSettingsStatus: 'ready', chatSettings: { promptSuggestions: true, defaultPermissionMode: 'plan' },
+      modelProviders: [],
+      environment: {
+        checkedAt: 1, searchPath: [], detectedAgents: [],
+        checks: [{ tool: 'antigravity', status: 'ok', version: '1.0.0', path: '/bin/agy', signedIn: false, runtime: { active: 'managed-acp', available: ['agy-cli', 'managed-acp'] } }]
+      }
+    })
+    const send = sendButton()
+    expect(send.disabled).toBe(false)
+    send.onClick()
+    await vi.waitFor(() => expect(sent).toMatchObject([{
+      method: 'conversations.create', params: { agent: 'antigravity', modelProvider: 'gemini-custom', permissionMode: 'plan' }
+    }]))
+  })
+
+  it.each([
+    { codingRulesDisabled: true },
+    { codingRuleIds: ['10000001-0000-4000-8000-000000000000'] }
+  ])('preserves reused coding rule choices with unavailable chat settings: %j', async (rules) => {
+    // The static renderer does not fetch the chat catalog, which a reused draft otherwise waits for.
+    const sent = draft(['prompt-suggestions', 'coding-rules'])
+    useCore.setState({
+      chatSettingsStatus: 'failed',
+      conversationDraftFrom: { key: 'copied', title: 'Original', configuration: { agent: 'codex', projectPaths: [], permissionMode: 'plan', model: null, effort: null, ...rules } }
+    })
+    const send = sendButton()
+    expect(send.disabled).toBe(false)
+    send.onClick()
+    await vi.waitFor(() => expect(sent).toMatchObject([{
+      method: 'conversations.create', params: { agent: 'codex', ...rules }
+    }]))
+  })
+
   it('discards a queued send if the draft connection is replaced before the create', async () => {
     const sent = draft()
     useCore.setState({ chatSettingsStatus: 'ready', chatSettings: { promptSuggestions: true, defaultPermissionMode: 'readOnly' } })

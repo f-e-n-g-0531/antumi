@@ -2427,6 +2427,7 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
           rpc, connection: 'connected', connectionError: null,
           chatSettings: changedChatSettings,
           chatSettingsStatus: changedChatSettings ? 'ready' : supportsChatSettings ? 'loading' : 'unsupported',
+          ...(full && !rpc.features.includes('model-providers') ? { modelProviders: [], providerQuotaAlerts: [] } : {}),
           tasks: replaySummaryChanges(tasks, taskChanges),
           conversations: replaySummaryChanges(Object.values(conversations ?? s.conversations), conversationChanges),
           squadRuns: replaySummaryChanges(activeSquadRuns, runChanges),
@@ -2449,6 +2450,12 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
             ? { terminals, activeTerminalId: activeAmong(s.activeTerminalId, terminals) }
             : s)
         })
+        if (full && rpc.features.includes('model-providers')) void optionalStartupRead(rpc.call('modelProviders.list', {})).then((providers) => {
+          if (!providers) return
+          useCore.setState((s) => s.rpc === rpc && s.modelProviders === beforeOptionalReads.modelProviders
+            ? { modelProviders: providers, providerQuotaAlerts: providerAlertsStillRelevant(s.providerQuotaAlerts, providers) }
+            : s)
+        })
         // Asked only of a core that has one, and never waited for: it starts the host when it is down.
         if (full && rpc.features.includes('browser')) void rpc.call('browser.status', {}).then((status) => useCore.setState({ browser: status })).catch(() => {})
         if (full && rpc.features.includes('bookmarks')) void rpc.call('bookmarks.list', {}).then((bookmarks) => useCore.setState({ bookmarks })).catch(() => {})
@@ -2461,11 +2468,10 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
         // A list that answers after a change was announced would be the older of the two.
         if (full && rpc.features.includes('plugins')) void rpc.call('plugins.list', {}).then((plugins) => { if (!pluginsChanged) receivePlugins(plugins) }).catch(() => {})
         if (full && rpc.features.includes('environment')) void rpc.call('system.environment', {}).then((environment) => useCore.setState({ environment })).catch(() => {})
-        const [usage, sources, providers, sourceUpdates, inboxes, pullRequestLinks, terminalCommands,
+        const [usage, sources, sourceUpdates, inboxes, pullRequestLinks, terminalCommands,
           schedules, routines, squads, discussions, discussionPresets, agentGroups, accounts] = await Promise.all([
           full ? optionalStartupRead(rpc.call('usage.list', { windowKinds: [...USAGE_WINDOW_KINDS] })) : undefined,
           full ? optionalStartupRead(rpc.call('sources.list', {})) : undefined,
-          full && rpc.features.includes('model-providers') ? optionalStartupRead(rpc.call('modelProviders.list', {})) : undefined,
           full && rpc.features.includes('source-comments-v1') ? optionalStartupRead(rpc.call('sources.updateSummaries', {})) : undefined,
           full ? optionalStartupRead(rpc.call('sources.inbox', {})) : undefined,
           full && rpc.features.includes('pull-requests') ? optionalStartupRead(rpc.call('pullRequests.listAll', {})) : undefined,
@@ -2484,7 +2490,6 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
           // Closing the connection releases pending optional reads without a snapshot.
           if (s.rpc !== rpc) return s
           const currentAccounts = s.accounts === beforeOptionalReads.accounts ? accounts ?? null : s.accounts
-          const currentProviders = s.modelProviders === beforeOptionalReads.modelProviders ? providers ?? [] : s.modelProviders
           const currentInboxes = inboxes && { ...Object.fromEntries(inboxes.map((inbox) => [inboxKey(inbox), inbox])), ...inboxChanges }
           const latestUsage = s.accountUsage.filter((entry) => !beforeOptionalReads.accountUsage.includes(entry))
           const currentUsage = usage && [
@@ -2503,8 +2508,6 @@ export function startCoreConnection(scope: 'app' | 'requests' | 'pet' = 'app'): 
               : s.accountUsage !== beforeOptionalReads.accountUsage ? withUsage(s.accountUsage, currentAccounts) : { usage: null, accountUsage: [] }),
             sources: s.sources === beforeOptionalReads.sources ? sources ?? s.sources ?? [] : s.sources,
             pullRequests: { ...pullRequests, ...pullRequestChanges },
-            modelProviders: currentProviders,
-            providerQuotaAlerts: providerAlertsStillRelevant(s.providerQuotaAlerts, currentProviders),
             sourceUpdates: Object.fromEntries((sourceUpdateChanges ?? sourceUpdates ?? []).map((summary) => [`${summary.target.kind}:${summary.target.id}`, summary])),
             ...(currentInboxes ? { inboxes: currentInboxes } : {}),
             terminalCommands: s.terminalCommands === beforeOptionalReads.terminalCommands ? terminalCommands ?? [] : s.terminalCommands,

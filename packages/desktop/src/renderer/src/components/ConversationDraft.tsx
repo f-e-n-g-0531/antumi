@@ -4,7 +4,7 @@ import { useShortcutLabel } from '../keyboard-shortcuts'
 import { getLocale, t, tr } from '../i18n'
 import { useEffect, useMemo, useState } from 'react'
 import { agentDescriptor, agentSupportsReadOnly, ChatPermissionMode, heldMode, needsCatalogForMode, resolveDefaultPermissionMode, type AgentKind, type AgentProfile, type ChatCatalog, type ConversationConfiguration } from '@antumi/protocol'
-import { closeConversationDraft, perform, retryChatSettings, useReadsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, switchDraftMode, type DraftCarry, useChatImagesSupported, useChatOptionsSupported, useCodingRulesEnabled, useConversationWorktreesSupported, useCore, useDiscussionModelProvidersSupported, useDiscussionsSupported, useFileMentionsSupported, usePastedTextSupported, useSourceInvestigateSupported, useStartBranchSupported } from '../core-store'
+import { closeConversationDraft, perform, retryChatSettings, useReadsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, switchDraftMode, type DraftCarry, useChatImagesSupported, useChatOptionsSupported, useConversationWorktreesSupported, useCore, useDiscussionModelProvidersSupported, useDiscussionsSupported, useFileMentionsSupported, usePastedTextSupported, useSourceInvestigateSupported, useStartBranchSupported } from '../core-store'
 import { DraftRulesControl, type DraftCodingRulesSelection } from './DraftRulesControl'
 import { keepHeldPastes, lostPastes, useComposerFiles } from '../composer-files'
 import { OtherProjectsHint } from './OtherProjectsHint'
@@ -147,7 +147,6 @@ export function ConversationDraft() {
   const draftIssue = useCore((s) => s.conversationDraftIssue)
   const issue = investigateSupported ? draftIssue : null
   const [worktree, setWorktree] = useState(false)
-  const codingRulesEnabled = useCodingRulesEnabled()
   const [codingRulesSelection, setCodingRulesSelection] = useState<DraftCodingRulesSelection>(() => ({
     disabled: Boolean(initial?.codingRulesDisabled),
     ruleIds: initial?.codingRuleIds ? [...initial.codingRuleIds] : null
@@ -220,6 +219,8 @@ export function ConversationDraft() {
   const chatCommands = useCore((s) => s.chatCommands)
 
   const provider = providerOf(agent)
+  // The create request names this route even before its display metadata arrives.
+  const onProvider = Boolean(providerId && rpc?.features.includes('model-providers'))
   const key = agent ? providerId ? `${agent}|${providerId}|${provider?.revision ?? 'missing'}` : agent : null
   useEffect(() => {
     if (!agent || !key || !rpc || !optionsSupported || key in catalogs) return
@@ -234,7 +235,7 @@ export function ConversationDraft() {
   // A page starts where the agent (and its picked provider, if any) was last started from it.
   const draftChoices = usePreferences((s) => s.draftChoices)
   const providerDraftChoices = usePreferences((s) => s.providerDraftChoices)
-  const rememberedProvider = provider?.id ?? null
+  const rememberedProvider = onProvider ? providerId : null
   const remembered = agent && !profile && (!providerId || rememberedProvider)
     ? draftChoiceFor(agent, rememberedProvider, draftChoices, providerDraftChoices)
     : undefined
@@ -242,8 +243,8 @@ export function ConversationDraft() {
   const model = catalog?.models.find((each) => each.id === modelId)
   const efforts = model?.efforts ?? []
   // A mode the model or settings no longer allow falls back to that agent's available default.
-  const activeBackend = useAgentBackend(agent, Boolean(provider))
-  const offeredModes = agent ? startModes(agent, model, activeBackend, Boolean(provider)) : []
+  const activeBackend = useAgentBackend(agent, onProvider)
+  const offeredModes = agent ? startModes(agent, model, activeBackend, onProvider) : []
   const investigationModes = usePreferences((s) => s.investigationModes)
   const reading = agent && issue ? investigationMode(agent, offeredModes, investigationModes[agent]) : null
   const globalDefaultPermission = useCore((s) => s.chatSettings?.defaultPermissionMode)
@@ -266,7 +267,7 @@ export function ConversationDraft() {
     globalDefault: globalDefaultPermission,
     catalogLoading,
     backend: activeBackend,
-    onProvider: Boolean(provider),
+    onProvider,
     readsByInstruction
   })
   const currentModeDescription = agent && mode ? modeDescription(agent, mode) : null
@@ -306,7 +307,7 @@ export function ConversationDraft() {
   const written = writtenMessage.text
 
   const waitingForCatalog = agent && catalogLoading &&
-    (initial || (usesDefaultPermission && needsCatalogForMode(agent, globalDefaultPermission, activeBackend, Boolean(provider))))
+    (initial || (usesDefaultPermission && needsCatalogForMode(agent, globalDefaultPermission, activeBackend, onProvider)))
   const canSend = rpc !== null && agent !== null && !busy && !voice.active && !waitingForPermission && !waitingForCatalog && attached.uploading === 0 && (issue !== null || text.trim() !== '' || attached.images.length > 0)
   // The model a start would run, as quota windows name models; unknown until its catalog is in.
   const modelFor = (kind: AgentKind) => {
@@ -350,7 +351,8 @@ export function ConversationDraft() {
   const create = async () => {
     if (!agent || !await quotaAllows(agent)) return null
     const ruleSelectionDisabled = codingRulesSelection.disabled || (codingRulesSelection.ruleIds !== null && codingRulesSelection.ruleIds.length === 0)
-    const ruleSelectionParams = codingRulesEnabled
+    // Keep the draft's explicit selection even when the global rules setting is unavailable or off.
+    const ruleSelectionParams = rpc?.features.includes('coding-rules')
       ? ruleSelectionDisabled
         ? { codingRulesDisabled: true }
         : codingRulesSelection.ruleIds !== null

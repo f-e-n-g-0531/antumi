@@ -40,6 +40,13 @@ const readOnly = { promptSuggestions: true, defaultPermissionMode: 'readOnly' }
 const noDefault = { promptSuggestions: true, defaultPermissionMode: null }
 const inbox: SourceInbox = { provider: 'demo', instance: 'default', active: true, items: [], dismissed: [], refreshedAt: null, refreshing: false, problem: null }
 const sources: SourceDescriptor[] = [{ provider: 'demo', name: 'Demo', settings: [], instances: [] }]
+const provider = {
+  id: 'gemini-custom', name: 'Gemini', preset: 'custom', anthropic: null, openai: null,
+  gemini: { baseUrl: 'https://example.test' },
+  models: [{ id: 'gemini-test', label: 'Gemini', contextWindow: null, maxOutput: null, efforts: [] }],
+  defaultModel: 'gemini-test', smallModel: 'gemini-test',
+  agents: ['antigravity'], headers: {}, smallJobs: 'provider', hasKey: true, revision: 1, createdAt: 1, updatedAt: 1
+}
 
 describe('core connection startup', () => {
   beforeEach(() => {
@@ -116,6 +123,33 @@ describe('core connection startup', () => {
     startCoreConnection()
     await vi.advanceTimersByTimeAsync(0)
     expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'ready', chatSettings: readOnly, terminals: [terminal] })
+  })
+
+  it('publishes the provider list while an unrelated startup read stalls', async () => {
+    const rpc = core((method, reply) => {
+      if (method === 'usage.list') return
+      reply(method === 'modelProviders.list' ? [provider] : [])
+    }, ['model-providers'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState().modelProviders).toEqual([provider])
+  })
+
+  it('keeps a provider change over a late startup snapshot', async () => {
+    let finishProviders = () => {}
+    const rpc = core((method, reply) => {
+      if (method === 'modelProviders.list') finishProviders = () => reply([provider])
+      else reply([])
+    }, ['model-providers'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    const updated = { ...provider, revision: 2 }
+    notify(rpc, 'modelProviders.changed', { providers: [updated] })
+    finishProviders()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState().modelProviders).toEqual([updated])
   })
 
   it('applies a settings notification immediately and keeps it over an older snapshot', async () => {
