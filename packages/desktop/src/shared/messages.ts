@@ -4939,6 +4939,9 @@ export const MESSAGES = {
     "en": "Creating worktree and starting {value1}…"
   },
   "ConversationDraft.investigateEnter": {"zh": "开始分析", "en": "Analyze"},
+  "ConversationDraft.permissionSettingsLoading": {"zh": "正在读取默认权限，可先手动选择权限。", "en": "Loading the default permission mode. You can choose a mode now."},
+  "ConversationDraft.permissionSettingsFailed": {"zh": "无法读取默认权限。请手动选择权限或重试。", "en": "Could not load the default permission mode. Choose a mode or retry."},
+  "ConversationDraft.retryPermissionSettings": {"zh": "重试", "en": "Retry"},
   "ConversationDraft.defaultPermissionFallback": {
     "zh": "默认「{requested}」暂不被 {agent} 支持，已采用「{actual}」",
     "en": "Default “{requested}” is not supported by {agent}; using “{actual}”"

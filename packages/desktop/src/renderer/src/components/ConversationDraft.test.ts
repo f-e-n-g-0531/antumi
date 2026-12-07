@@ -1,4 +1,4 @@
-import { createElement } from 'react'
+import { createElement, isValidElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { StateCreator } from 'zustand'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -6,9 +6,12 @@ import { AgentProfile, createRpcClient, type ChatCatalog, type ConversationConfi
 import { useCore } from '../core-store'
 import { EMPTY_DRAFT, saveComposerDraft } from '../composer-drafts'
 import { providerChoiceKey } from '../draft-choices'
-import { setLocale } from '../i18n'
+import { setLocale, t } from '../i18n'
 import { usePreferences } from '../preferences'
+import { ChatPicker } from './ChatPicker'
 import { ConversationDraft, initialDraftPicks, resolveDraftModel, resolveDraftPermissionMode } from './ConversationDraft'
+
+const captured = vi.hoisted(() => ({ elements: [] as unknown[], chooseMode: null as string | null }))
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
@@ -22,11 +25,116 @@ vi.mock('zustand', async (load) => {
   } }
 })
 
+function capture(element: unknown) {
+  captured.elements.push(element)
+  if (!captured.chooseMode || !isValidElement<{ label: string; onChange: (value: string) => void }>(element) ||
+    element.type !== ChatPicker || element.props.label !== t('ChatHandoff.permissionMode')) return
+  const mode = captured.chooseMode
+  captured.chooseMode = null
+  element.props.onChange(mode)
+}
+
+vi.mock('react/jsx-runtime', async (original) => {
+  const runtime = await original<typeof import('react/jsx-runtime')>()
+  const record = (...args: Parameters<typeof runtime.jsx>) => {
+    const result = runtime.jsx(...args)
+    capture(result)
+    return result
+  }
+  return { ...runtime, jsx: record, jsxs: record }
+})
+vi.mock('react/jsx-dev-runtime', async (original) => {
+  const runtime = await original<typeof import('react/jsx-dev-runtime')>()
+  return { ...runtime, jsxDEV: (...args: Parameters<typeof runtime.jsxDEV>) => {
+    const result = runtime.jsxDEV(...args)
+    capture(result)
+    return result
+  } }
+})
+
 beforeEach(() => {
   const client = createRpcClient(() => {})
   const rpc: RpcConnection = { ...client, features: ['chat-images', 'source-investigate', 'source-investigate-images'], close() {}, closed: new Promise(() => {}) }
   useCore.setState({ ...useCore.getInitialState(), rpc, conversationDraftIssue: { provider: 'demo', instance: 'default', source: 'Demo', key: 'D-1', title: 'Issue', url: 'https://example.test/issues/D-1' } }, true)
   saveComposerDraft(null, { ...EMPTY_DRAFT, images: [{ id: `${'a'.repeat(64)}.png`, width: 8, height: 6 }] })
+})
+
+describe('new conversation permission on the wire', () => {
+  function draft(features: string[] = ['chat-options', 'prompt-suggestions']) {
+    const sent: Array<{ id: number; method: string; params: unknown }> = []
+    const client = createRpcClient((frame) => {
+      const request = JSON.parse(frame)
+      sent.push(request)
+      client.receive(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'stop after create' } }))
+    })
+    useCore.setState({
+      rpc: { ...client, features, close() {}, closed: new Promise(() => {}) },
+      conversationDraftIssue: null,
+      conversationDraftCarry: { text: 'Hello', projects: [], agent: 'codex', model: null }
+    })
+    usePreferences.setState({ draftChoices: { codex: { mode: 'acceptEdits' } } })
+    return sent
+  }
+
+  function sendButton() {
+    captured.elements.length = 0
+    renderToStaticMarkup(createElement(ConversationDraft))
+    for (const each of captured.elements.reverse()) {
+      if (isValidElement<{ className?: string; disabled: boolean; onClick: () => void }>(each) &&
+        each.type === 'button' && each.props.className === 'chat-input-button') return each.props
+    }
+    throw new Error('Missing draft send button')
+  }
+
+  it('does not send while the default is unknown and sends Codex readOnly once it is ready', async () => {
+    const sent = draft()
+    const waiting = sendButton()
+    waiting.onClick()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(sent).toEqual([])
+    expect(waiting.disabled).toBe(true)
+    useCore.setState({ chatSettingsStatus: 'ready', chatSettings: { promptSuggestions: true, defaultPermissionMode: 'readOnly' } })
+    const ready = sendButton()
+    expect(ready.disabled).toBe(false)
+    ready.onClick()
+    await vi.waitFor(() => expect(sent).toMatchObject([{ method: 'conversations.create', params: { agent: 'codex', permissionMode: 'readOnly' } }]))
+  })
+
+  it.each(['loading', 'failed', 'ready'] as const)('lets an explicit permissions choice take precedence while settings are %s', async (status) => {
+    const sent = draft()
+    useCore.setState({
+      chatSettingsStatus: status,
+      chatSettings: status === 'ready' ? { promptSuggestions: true, defaultPermissionMode: 'readOnly' } : null
+    })
+    // Trigger the picker's handler during the draft render so SSR applies its local state update.
+    if (status === 'failed') expect(sendButton().disabled).toBe(true)
+    captured.chooseMode = 'acceptEdits'
+    const send = sendButton()
+    expect(send.disabled).toBe(false)
+    send.onClick()
+    await vi.waitFor(() => expect(sent).toMatchObject([{ method: 'conversations.create', params: { agent: 'codex', permissionMode: 'acceptEdits' } }]))
+  })
+
+  it.each(['unsupported', 'ready'] as const)('uses the remembered mode with settings %s and no default', async (status) => {
+    const sent = draft(status === 'unsupported' ? ['chat-options'] : undefined)
+    useCore.setState({
+      chatSettingsStatus: status,
+      chatSettings: status === 'ready' ? { promptSuggestions: true, defaultPermissionMode: null } : null
+    })
+    sendButton().onClick()
+    await vi.waitFor(() => expect(sent).toMatchObject([{ method: 'conversations.create', params: { agent: 'codex', permissionMode: 'acceptEdits' } }]))
+  })
+
+  it('discards a queued send if the draft connection is replaced before the create', async () => {
+    const sent = draft()
+    useCore.setState({ chatSettingsStatus: 'ready', chatSettings: { promptSuggestions: true, defaultPermissionMode: 'readOnly' } })
+    sendButton().onClick()
+    const replacement = draft()
+    useCore.setState({ chatSettingsStatus: 'loading', chatSettings: null })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(sent).toEqual([])
+    expect(replacement).toEqual([])
+  })
 })
 
 describe('investigation draft images', () => {
@@ -157,6 +265,7 @@ it('restores remembered permission mode and uses the agy-cli backend modes for A
   useCore.setState({
     rpc: { ...rpc, features: [...rpc.features, 'chat-options', 'model-providers', 'model-provider-gemini'] },
     conversationDraftIssue: null,
+    chatSettingsStatus: 'unsupported',
     modelProviders: [provider],
     environment: {
       checkedAt: 1,
@@ -244,6 +353,7 @@ describe('default permission mode in ConversationDraft', () => {
       rpc: { ...rpc, features: [...rpc.features, 'chat-options'] },
       conversationDraftIssue: null,
       conversationDraftCarry: { text: '', projects: [], agent: 'codex', model: null },
+      chatSettingsStatus: 'ready',
       chatSettings: { promptSuggestions: true, defaultPermissionMode: 'plan' }
     })
     usePreferences.setState({ ...usePreferences.getState(), draftChoices: { codex: { mode: 'bypass' } } })

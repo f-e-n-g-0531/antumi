@@ -4,7 +4,7 @@ import { useShortcutLabel } from '../keyboard-shortcuts'
 import { getLocale, t, tr } from '../i18n'
 import { useEffect, useMemo, useState } from 'react'
 import { agentDescriptor, agentSupportsReadOnly, ChatPermissionMode, heldMode, needsCatalogForMode, resolveDefaultPermissionMode, type AgentKind, type AgentProfile, type ChatCatalog, type ConversationConfiguration } from '@antumi/protocol'
-import { closeConversationDraft, perform, useReadsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, switchDraftMode, type DraftCarry, useChatImagesSupported, useChatOptionsSupported, useCodingRulesEnabled, useConversationWorktreesSupported, useCore, useDiscussionModelProvidersSupported, useDiscussionsSupported, useFileMentionsSupported, usePastedTextSupported, useSourceInvestigateSupported, useStartBranchSupported } from '../core-store'
+import { closeConversationDraft, perform, retryChatSettings, useReadsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, switchDraftMode, type DraftCarry, useChatImagesSupported, useChatOptionsSupported, useCodingRulesEnabled, useConversationWorktreesSupported, useCore, useDiscussionModelProvidersSupported, useDiscussionsSupported, useFileMentionsSupported, usePastedTextSupported, useSourceInvestigateSupported, useStartBranchSupported } from '../core-store'
 import { DraftRulesControl, type DraftCodingRulesSelection } from './DraftRulesControl'
 import { keepHeldPastes, lostPastes, useComposerFiles } from '../composer-files'
 import { OtherProjectsHint } from './OtherProjectsHint'
@@ -247,17 +247,24 @@ export function ConversationDraft() {
   const investigationModes = usePreferences((s) => s.investigationModes)
   const reading = agent && issue ? investigationMode(agent, offeredModes, investigationModes[agent]) : null
   const globalDefaultPermission = useCore((s) => s.chatSettings?.defaultPermissionMode)
-  const { mode, fallbackFrom } = resolveDraftPermissionMode({
+  const chatSettingsStatus = useCore((s) => s.chatSettingsStatus)
+  const explicitMode = agent ? modes[agent] : undefined
+  const usesDefaultPermission = optionsSupported && !issue && !initial && explicitMode === undefined &&
+    profile?.capability !== 'readOnly' && !(profile && heldMode(profile, offeredModes))
+  const waitingForPermission = Boolean(agent && usesDefaultPermission &&
+    (chatSettingsStatus === 'loading' || chatSettingsStatus === 'failed'))
+  const catalogLoading = Boolean(agent && optionsSupported && catalog === undefined)
+  const { mode, fallbackFrom } = waitingForPermission ? { mode: null, fallbackFrom: null } : resolveDraftPermissionMode({
     agent,
     offeredModes,
     profile,
     issue: Boolean(issue),
     reused: Boolean(initial),
-    explicitMode: agent ? modes[agent] : undefined,
+    explicitMode,
     rememberedMode: remembered?.mode,
     investigationMode: reading,
     globalDefault: globalDefaultPermission,
-    catalogLoading: Boolean(agent && optionsSupported && catalog === undefined),
+    catalogLoading,
     backend: activeBackend,
     onProvider: Boolean(provider),
     readsByInstruction
@@ -298,8 +305,9 @@ export function ConversationDraft() {
   const writtenMessage = agent ? writeMentionedText(value, agent) : { text, references: [] }
   const written = writtenMessage.text
 
-  const settingsLoading = Boolean(initial && agent && optionsSupported && catalog === undefined)
-  const canSend = agent !== null && !busy && !voice.active && !settingsLoading && attached.uploading === 0 && (issue !== null || text.trim() !== '' || attached.images.length > 0)
+  const waitingForCatalog = agent && catalogLoading &&
+    (initial || (usesDefaultPermission && needsCatalogForMode(agent, globalDefaultPermission, activeBackend, Boolean(provider))))
+  const canSend = rpc !== null && agent !== null && !busy && !voice.active && !waitingForPermission && !waitingForCatalog && attached.uploading === 0 && (issue !== null || text.trim() !== '' || attached.images.length > 0)
   // The model a start would run, as quota windows name models; unknown until its catalog is in.
   const modelFor = (kind: AgentKind) => {
     const models = catalogs[catalogKey(kind, providerOf(kind))]?.models ?? []
@@ -349,7 +357,14 @@ export function ConversationDraft() {
           ? { codingRuleIds: codingRulesSelection.ruleIds }
           : {}
       : {}
-    return perform((rpc) => rpc.call('conversations.create', { agent, ...where, ...(deferStart ? { deferStart: true, ...(rpc.features.includes('deferred-workspace') ? { deferWorkspace: true } : {}) } : {}), ...ruleSelectionParams, ...startOptions(), ...chosen }))
+    return perform(async (connection) => {
+      // Quota and project-trust prompts can outlive the settings or connection the draft used.
+      const current = useCore.getState()
+      if (connection !== rpc || current.rpc !== connection) return null
+      if (usesDefaultPermission && (current.chatSettingsStatus !== chatSettingsStatus ||
+        current.chatSettings?.defaultPermissionMode !== globalDefaultPermission)) return null
+      return connection.call('conversations.create', { agent, ...where, ...(deferStart ? { deferStart: true, ...(connection.features.includes('deferred-workspace') ? { deferWorkspace: true } : {}) } : {}), ...ruleSelectionParams, ...startOptions(), ...chosen })
+    })
   }
   // A current core answers at once and fetches the issue behind the open conversation; an older
   // one fetches it and starts the agent before answering, so the page waits.
@@ -594,6 +609,16 @@ export function ConversationDraft() {
                 </button>
               </div>
             </div>
+            {waitingForPermission && (
+              <p className="chat-draft-permission-note" role="status">
+                {chatSettingsStatus === 'failed' ? (
+                  <>
+                    {t('ConversationDraft.permissionSettingsFailed')}{' '}
+                    <button type="button" className="link-button" onClick={retryChatSettings}>{t('ConversationDraft.retryPermissionSettings')}</button>
+                  </>
+                ) : t('ConversationDraft.permissionSettingsLoading')}
+              </p>
+            )}
             {permissionNote && (
               <p className="chat-draft-permission-note" data-tone={permissionNote.tone} role={permissionNote.tone ? 'status' : undefined}>
                 {permissionNote.text}

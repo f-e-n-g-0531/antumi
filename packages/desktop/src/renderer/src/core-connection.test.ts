@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { connectRpc, createRpcClient, type RpcConnection } from '@antumi/protocol'
-import { closeTerminal, openTerminal, refreshAttentionSummaries, startCoreConnection, useCore } from './core-store'
+import { connectRpc, createRpcClient, RPC_ERROR, type RpcConnection, type SourceInbox, type SourceDescriptor } from '@antumi/protocol'
+import { closeTerminal, openTerminal, refreshAttentionSummaries, retryChatSettings, startCoreConnection, useCore } from './core-store'
 
 vi.mock('@antumi/protocol', async (original) => ({
   ...await original<typeof import('@antumi/protocol')>(),
@@ -8,16 +8,18 @@ vi.mock('@antumi/protocol', async (original) => ({
 }))
 vi.mock('./core-endpoint', () => ({ resolveCoreEndpoint: async () => ({ port: 1, token: 'test' }) }))
 
+import { inboxKey } from './source-inboxes'
+
 const terminal = { id: '00000001-0000-4000-8000-000000000000', sessionId: 'shell', cwd: '/project', title: 'shell', createdAt: 0 }
 
-type Respond = (method: string, reply: (result: unknown) => void, reject: () => void) => void
+type Respond = (method: string, reply: (result: unknown) => void, reject: (code?: number) => void) => void
 
 function core(respond?: Respond, features: string[] = []): RpcConnection {
   let end = () => {}
   const client = createRpcClient((frame) => {
     const request = JSON.parse(frame)
     const reply = (result: unknown) => client.receive(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }))
-    const reject = () => client.receive(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'temporarily unavailable' } }))
+    const reject = (code = -32603) => client.receive(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code, message: 'temporarily unavailable' } }))
     queueMicrotask(() => {
       if (respond) respond(request.method, reply, reject)
       else reply([])
@@ -29,6 +31,15 @@ function core(respond?: Respond, features: string[] = []): RpcConnection {
     close: vi.fn(() => { client.failAll(new Error('connection closed')); end() })
   }
 }
+
+function notify(rpc: RpcConnection, method: string, params: unknown) {
+  rpc.receive(JSON.stringify({ jsonrpc: '2.0', method, params }))
+}
+
+const readOnly = { promptSuggestions: true, defaultPermissionMode: 'readOnly' }
+const noDefault = { promptSuggestions: true, defaultPermissionMode: null }
+const inbox: SourceInbox = { provider: 'demo', instance: 'default', active: true, items: [], dismissed: [], refreshedAt: null, refreshing: false, problem: null }
+const sources: SourceDescriptor[] = [{ provider: 'demo', name: 'Demo', settings: [], instances: [] }]
 
 describe('core connection startup', () => {
   beforeEach(() => {
@@ -56,6 +67,27 @@ describe('core connection startup', () => {
     expect(useCore.getState()).toMatchObject({ rpc: recovered, connection: 'connected', connectionError: null })
   })
 
+  it('does not publish a closed core when the optional conversation summary loses its connection', async () => {
+    const first = core((method, reply) => {
+      if (method === 'tasks.list') reply([])
+      if (method === 'conversations.list') first.close()
+    }, ['prompt-suggestions'])
+    const next = core()
+    const published: RpcConnection[] = []
+    const unsubscribe = useCore.subscribe(({ rpc }) => { if (rpc) published.push(rpc) })
+    try {
+      vi.mocked(connectRpc).mockResolvedValueOnce(first).mockResolvedValue(next)
+      startCoreConnection()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useCore.getState()).toMatchObject({ rpc: null, connection: 'connecting' })
+      expect(published).not.toContain(first)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(useCore.getState().rpc).toBe(next)
+    } finally {
+      unsubscribe()
+    }
+  })
+
   it.each(['usage.list', 'sources.list', 'system.chatSettings'])('restores existing terminals while %s is pending', async (stalled) => {
     const respond = vi.fn<Respond>((method, reply) => {
       if (method !== stalled) reply(method === 'terminals.list' ? [terminal] : [])
@@ -73,6 +105,119 @@ describe('core connection startup', () => {
     rpc.close()
     await vi.advanceTimersByTimeAsync(0)
     expect(useCore.getState()).toMatchObject({ rpc: null, connection: 'connecting' })
+  })
+
+  it('publishes successful chat settings and terminals while an unrelated startup read stalls', async () => {
+    const rpc = core((method, reply) => {
+      if (method === 'usage.list') return
+      reply(method === 'system.chatSettings' ? readOnly : method === 'terminals.list' ? [terminal] : [])
+    }, ['prompt-suggestions'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'ready', chatSettings: readOnly, terminals: [terminal] })
+  })
+
+  it('applies a settings notification immediately and keeps it over an older snapshot', async () => {
+    let finishSettings = () => {}
+    const rpc = core((method, reply) => {
+      if (method === 'system.chatSettings') finishSettings = () => reply(noDefault)
+      else if (method !== 'sources.list') reply([])
+    }, ['prompt-suggestions'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'loading' })
+    notify(rpc, 'system.chatSettingsChanged', { settings: readOnly })
+    expect(useCore.getState()).toMatchObject({ chatSettingsStatus: 'ready', chatSettings: readOnly })
+    finishSettings()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(useCore.getState()).toMatchObject({ chatSettingsStatus: 'ready', chatSettings: readOnly })
+  })
+
+  it('recovers from a settings rejection on retry and distinguishes a successful empty default', async () => {
+    let first = true
+    const rpc = core((method, reply, reject) => {
+      if (method === 'system.chatSettings' && first) {
+        first = false
+        reject()
+      } else reply(method === 'system.chatSettings' ? noDefault : [])
+    }, ['prompt-suggestions'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'failed', chatSettings: null })
+    retryChatSettings()
+    expect(useCore.getState().chatSettingsStatus).toBe('loading')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'ready', chatSettings: noDefault })
+  })
+
+  it.each([false, true])('allows a legacy core with advertised settings support: %s', async (advertised) => {
+    const respond = vi.fn<Respond>((method, reply, reject) => {
+      if (method === 'system.chatSettings') reject(RPC_ERROR.methodNotFound)
+      else reply([])
+    })
+    const rpc = core(respond, advertised ? ['chat-options', 'prompt-suggestions'] : ['chat-options'])
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc, chatSettingsStatus: 'unsupported', chatSettings: null })
+    expect(respond.mock.calls.filter(([method]) => method === 'system.chatSettings')).toHaveLength(Number(advertised))
+  })
+
+  it.each(['failure', 'empty', 'notification'] as const)('reconciles the inbox on startup: %s', async (outcome) => {
+    const updated = { ...inbox, instance: 'second' }
+    useCore.setState({ inboxOpen: true, overviewOpen: false, inboxes: { [inboxKey(inbox)]: inbox } })
+    let finishInbox = () => {}
+    const rpc = core((method, reply, reject) => {
+      if (method === 'sources.inbox') finishInbox = outcome === 'failure' ? reject : () => reply([])
+      else reply([])
+    })
+    vi.mocked(connectRpc).mockResolvedValue(rpc)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    if (outcome !== 'empty') notify(rpc, 'sources.inboxChanged', { inbox: updated })
+    finishInbox()
+    await vi.advanceTimersByTimeAsync(0)
+    const expected = {
+      ...(outcome === 'failure' ? { [inboxKey(inbox)]: inbox } : {}),
+      ...(outcome !== 'empty' ? { [inboxKey(updated)]: updated } : {})
+    }
+    expect(useCore.getState().inboxes).toEqual(expected)
+    expect(useCore.getState()).toMatchObject({ inboxOpen: outcome !== 'empty', overviewOpen: outcome === 'empty' })
+  })
+
+  it('keeps cached startup data on close, then preserves failed source data or clears it on a successful empty list', async () => {
+    const updated = { ...inbox, refreshedAt: 1 }
+    const cached = { [inboxKey(inbox)]: inbox }
+    useCore.setState({ inboxOpen: true, overviewOpen: false, inboxes: cached, sources })
+    const first = core((method, reply) => {
+      if (method === 'sources.inbox' || method === 'usage.list' || method === 'system.chatSettings') return
+      reply([])
+    }, ['prompt-suggestions'])
+    const second = core((method, reply, reject) => {
+      if (method === 'sources.list') reject()
+      else reply(method === 'sources.inbox' ? [updated] : method === 'system.chatSettings' ? readOnly : [])
+    }, ['prompt-suggestions'])
+    const third = core()
+    vi.mocked(connectRpc).mockResolvedValueOnce(first).mockResolvedValueOnce(second).mockResolvedValue(third)
+    startCoreConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    first.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useCore.getState()).toMatchObject({ rpc: null, inboxOpen: true, overviewOpen: false, chatSettings: null, chatSettingsStatus: 'loading' })
+    expect(useCore.getState().inboxes).toEqual(cached)
+    expect(useCore.getState().sources).toEqual(sources)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(useCore.getState()).toMatchObject({ rpc: second, inboxOpen: true, chatSettingsStatus: 'ready', chatSettings: readOnly })
+    expect(useCore.getState().inboxes).toEqual({ [inboxKey(updated)]: updated })
+    expect(useCore.getState().sources).toEqual(sources)
+    second.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(useCore.getState()).toMatchObject({ rpc: third, inboxOpen: false, overviewOpen: true, chatSettingsStatus: 'unsupported' })
+    expect(useCore.getState().sources).toEqual([])
+    expect(useCore.getState().inboxes).toEqual({})
   })
 
   it('keeps the connection when the sources list fails', async () => {
