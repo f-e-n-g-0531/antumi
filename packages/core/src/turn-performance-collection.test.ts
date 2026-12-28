@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { turnPerformance, type ChatItem } from '@antumi/protocol'
+import { turnAverageTps, turnPerformance, type ChatItem } from '@antumi/protocol'
 import { AttachmentStore } from './attachment-store'
 import type { ChatDriver, ChatRecord, ChatStageOptions } from './chat-driver'
 import { ChatHost, type ChatStage } from './chat-host'
@@ -56,7 +56,7 @@ function runAndReplay<D extends ChatDriver>(
       live.apply(reqRecord)
     }
   }
-  const persisted = log.read().records
+  const persisted = [...log.records()]
   expect(JSON.stringify(persisted.filter((r) => r.dir === 'in'))).not.toContain('antumiRequests')
   const replayed = make()
   for (const record of persisted) replayed.apply(record)
@@ -119,12 +119,19 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
 
     const perf = turnPerformance(liveTurn!)
     expect(perf.requests).toEqual([
-      { index: 1, ttfbMs: 650, streamMs: 200, outputTokens: null, tps: null },
-      { index: 2, ttfbMs: 550, streamMs: 2000, outputTokens: 80, tps: 40 }
+      { index: 1, ttfbMs: 650, streamMs: 200, outputTokens: null, tps: null, reportedOutputTokens: 90, tpsUnavailable: 'mixed-with-tools' },
+      { index: 2, ttfbMs: 550, streamMs: 2000, outputTokens: 80, tps: 40, reportedOutputTokens: 120 }
     ])
     expect(perf.ttfbMs).toBe(650)
     expect(perf.tps).toBe(40)
     expect(liveTurn?.usage).toEqual({ input: 220, output: 210 })
+    // Claude Code sees a tool's input arrive as it arrives, so the request that called one has a writing time
+    // of its own: 450ms from its first thought to its last word, tool input included.
+    expect(liveTurn?.requests?.[0]?.generationMs).toBe(450)
+    // The turn's average counts what it wrote, thinking included: 210 tokens over the 2.6s the two
+    // requests spent writing. The 5s spent waiting on an approval and the 3s a tool ran are no writing.
+    expect(turnAverageTps(liveTurn!)).toBeCloseTo(80.8, 1)
+    expect(turnAverageTps(replayedTurn!)).toBeCloseTo(80.8, 1)
   })
 
   it('ClaudeStream: takes visible tokens from message_delta as Claude Code sends it, not the snapshot on complete frames', () => {
@@ -146,7 +153,10 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
       { dir: 'in', at: 2600, frame: { type: 'result', subtype: 'success', is_error: false, duration_ms: 1600, num_turns: 1, result: 'notes.txt 里只有 hello。', usage: { input_tokens: 2, output_tokens: 92 } } }
     ]
     records.forEach((record) => driver.apply(record))
-    expect(driver.takeTurnRequests()).toEqual([{ turn: 'turn:ref-1', requests: [{ startedAt: 1019, firstTextAt: 2010, streamEndedAt: 2510, outputTokens: 21 }] }])
+    expect(driver.takeTurnRequests()).toEqual([{
+      turn: 'turn:ref-1',
+      requests: [{ startedAt: 1019, firstTextAt: 2010, streamEndedAt: 2510, outputTokens: 21, reportedOutputTokens: 92, generationMs: 900 }]
+    }])
   })
 
   it('ClaudeStream: handles missing ttft_ms as TTFB=null, marks redacted_thinking without thinking_tokens as TPS=null, and leaves legacy logs without fabricated metrics', () => {
@@ -167,7 +177,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(live)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null, reportedOutputTokens: 100, tpsUnavailable: 'no-text-tokens' }]
     })
 
     // Legacy log without stream_event frames
@@ -203,14 +213,18 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
       { dir: 'in', at: 5430, frame: { id: 'srv-q1', method: 'item/tool/requestUserInput', params: { threadId: 'th-1', turnId: 't-1', questions: [{ id: 'q1', header: 'Env', question: 'Which env?', options: [{ label: 'prod' }] }] } } },
       // User takes 5 seconds to answer (5430 -> 10430).
       { dir: 'out', at: 10430, frame: { id: 'srv-q1', result: { answers: { q1: { answers: ['prod'] } } } } },
-      // Request 2: streams visible text 10900..11900 (1000ms), last outputTokens=90, reasoningOutputTokens=30 => 60 visible tokens => 60 tok/s.
+      // Request 2 runs a tool without streaming any text.
+      { dir: 'in', at: 10500, frame: { method: 'item/started', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'exec-1', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } } },
+      { dir: 'in', at: 10550, frame: { method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 't-1', tokenUsage: { total: { inputTokens: 150, outputTokens: 120, reasoningOutputTokens: 0, totalTokens: 270 }, last: { inputTokens: 50, outputTokens: 20, reasoningOutputTokens: 0, totalTokens: 70 } } } } },
+      { dir: 'in', at: 10600, frame: { method: 'item/completed', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'exec-1', type: 'commandExecution', command: 'pwd', status: 'completed', exitCode: 0 } } } },
+      // Request 3 streams 60 visible tokens in one second after subtracting reasoning tokens.
       { dir: 'in', at: 10700, frame: { method: 'item/started', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'rs-1', type: 'reasoning', summary: [] } } } },
       { dir: 'in', at: 10850, frame: { method: 'item/completed', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'rs-1', type: 'reasoning', summary: ['Thinking...'] } } } },
       { dir: 'in', at: 10880, frame: { method: 'item/started', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'msg-2', type: 'agentMessage', text: '' } } } },
       { dir: 'in', at: 10900, frame: { method: 'item/agentMessage/delta', params: { threadId: 'th-1', turnId: 't-1', itemId: 'msg-2', delta: 'Deploying to ' } } },
       { dir: 'in', at: 11900, frame: { method: 'item/agentMessage/delta', params: { threadId: 'th-1', turnId: 't-1', itemId: 'msg-2', delta: 'prod!' } } },
       { dir: 'in', at: 11920, frame: { method: 'item/completed', params: { threadId: 'th-1', turnId: 't-1', item: { id: 'msg-2', type: 'agentMessage', text: 'Deploying to prod!' } } } },
-      { dir: 'in', at: 11930, frame: { method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 't-1', tokenUsage: { total: { inputTokens: 220, cachedInputTokens: 0, outputTokens: 190, reasoningOutputTokens: 30, totalTokens: 410 }, last: { inputTokens: 120, cachedInputTokens: 0, outputTokens: 90, reasoningOutputTokens: 30, totalTokens: 210 } } } } },
+      { dir: 'in', at: 11930, frame: { method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 't-1', tokenUsage: { total: { inputTokens: 270, cachedInputTokens: 0, outputTokens: 210, reasoningOutputTokens: 30, totalTokens: 480 }, last: { inputTokens: 120, cachedInputTokens: 0, outputTokens: 90, reasoningOutputTokens: 30, totalTokens: 210 } } } } },
       { dir: 'in', at: 11950, frame: { method: 'turn/completed', params: { threadId: 'th-1', turn: { id: 't-1', status: 'completed', error: null } } } }
     ]
 
@@ -221,11 +235,17 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
 
     const perf = turnPerformance(liveTurn!)
     expect(perf.requests).toEqual([
-      { index: 1, ttfbMs: null, streamMs: 200, outputTokens: null, tps: null },
-      { index: 2, ttfbMs: null, streamMs: 1000, outputTokens: 60, tps: 60 }
+      { index: 1, ttfbMs: null, streamMs: 200, outputTokens: null, tps: null, reportedOutputTokens: 100, tpsUnavailable: 'mixed-with-tools' },
+      { index: 2, ttfbMs: null, streamMs: null, outputTokens: null, tps: null, reportedOutputTokens: 20, tpsUnavailable: 'tool-only' },
+      { index: 3, ttfbMs: null, streamMs: 1000, outputTokens: 60, tps: 60, reportedOutputTokens: 90 }
     ])
     expect(perf.ttfbMs).toBeNull()
     expect(perf.tps).toBe(60)
+    expect(perf.tpsCoverage).toEqual({ measured: 1, total: 3 })
+    // Only the request that thought and wrote text counts: 90 output tokens, 30 of them reasoning, over the
+    // 1200ms from its first thought to its last word. The two that called a tool have no writing time to
+    // divide that by, and no event told when a tool's input was being written.
+    expect(turnAverageTps(liveTurn!)).toBe(75)
   })
 
   it('PiRpc: tracks per-message streaming TPS with reasoning subtraction, keeps TTFB null without request-send events, and handles single-chunk TPS=null', () => {
@@ -265,13 +285,20 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(liveTurns[0]!)).toEqual({
       ttfbMs: null,
       tps: 80,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: 40, tps: 80 }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: 40, tps: 80, reportedOutputTokens: 50 }]
     })
     expect(turnPerformance(liveTurns[1]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: null, outputTokens: 2, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: null, outputTokens: 2, tps: null, reportedOutputTokens: 2, tpsUnavailable: 'no-stream-duration' }]
     })
+    // The turn that thought and wrote counts the thought as output: 50 tokens, 10 of them reasoning, over
+    // the 700ms from its first thought to its last word. Pi sees a tool's input arrive, so a turn that called
+    // one is measured on what it wrote all the same.
+    expect(turnAverageTps(liveTurns[0]!)).toBeCloseTo(71.4, 1)
+    // The turn that wrote in a single instant has no writing time of its own, and a turn's duration is no
+    // substitute for one: the time a model took to answer is not all of it writing.
+    expect(turnAverageTps(liveTurns[1]!)).toBeNull()
   })
 
   it('AcpDriver: keeps TTFB null without request-send events, handles missing usage (Cursor/Qoder), unsplit thought tokens (OpenCode), and TRAE multi-request last-call usage', () => {
@@ -289,8 +316,8 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     const { live: plainLive, replayed: plainReplayed } = runAndReplay(() => new AcpDriver(plainAcpDialect, 'stage-1', OPTIONS), cursorLike, { statelessLogged: false })
     const plainTurns = turnsOf(plainLive)
     expect(turnsOf(plainReplayed)).toEqual(plainTurns)
-    expect(turnPerformance(plainTurns[0]!)).toEqual({ ttfbMs: null, tps: null, requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null }] })
-    expect(turnPerformance(plainTurns[1]!)).toEqual({ ttfbMs: null, tps: null, requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null }] })
+    expect(turnPerformance(plainTurns[0]!)).toEqual({ ttfbMs: null, tps: null, requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null, tpsUnavailable: 'no-text-tokens' }] })
+    expect(turnPerformance(plainTurns[1]!)).toEqual({ ttfbMs: null, tps: null, requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null, reportedOutputTokens: 0, tpsUnavailable: 'no-text-tokens' }] })
 
     // OpenCode ACP: thinking without separate thoughtTokens yields TPS=null; single-request without thinking computes accurate TPS.
     const openCodeRecords: ChatRecord[] = [
@@ -305,7 +332,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(ocLive)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null, reportedOutputTokens: 300, tpsUnavailable: 'no-text-tokens' }]
     })
 
     // TRAE ACP: multi-request turn with tool call + last-call token attribution via _meta._trae/tokenUsage.last.
@@ -323,11 +350,16 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(trLive)[0]!)).toEqual({
       ttfbMs: null,
       tps: 35,
+      tpsCoverage: { measured: 1, total: 2 },
       requests: [
-        { index: 1, ttfbMs: null, streamMs: null, outputTokens: null, tps: null },
-        { index: 2, ttfbMs: null, streamMs: 1000, outputTokens: 35, tps: 35 }
+        { index: 1, ttfbMs: null, streamMs: null, outputTokens: null, tps: null, tpsUnavailable: 'tool-only' },
+        { index: 2, ttfbMs: null, streamMs: 1000, outputTokens: 35, tps: 35, reportedOutputTokens: 40 }
       ]
     })
+    // A turn's average counts what it wrote, thought included: 40 tokens over the second the second request
+    // spent writing, and the first, which called a tool, recorded no writing time. The 40 is 35 said plus 5
+    // thought: ACP reports its last call's output with thinking in it, and a turn is measured the same way.
+    expect(turnAverageTps(turnsOf(trLive)[0]!)).toBe(40)
   })
 
   it('ZCodeAppServer: computes TPS on single-request turns and refuses unsplit cumulative token attribution on multi-request turns', () => {
@@ -365,16 +397,22 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(liveTurns[0]!)).toEqual({
       ttfbMs: null,
       tps: 25,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 25, tps: 25 }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 25, tps: 25, reportedOutputTokens: 25 }]
     })
     expect(turnPerformance(liveTurns[1]!)).toEqual({
       ttfbMs: null,
       tps: null,
+      tpsCoverage: { measured: 0, total: 2 },
       requests: [
-        { index: 1, ttfbMs: null, streamMs: null, outputTokens: null, tps: null },
-        { index: 2, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null }
+        { index: 1, ttfbMs: null, streamMs: null, outputTokens: null, tps: null, tpsUnavailable: 'tool-only' },
+        { index: 2, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null, tpsUnavailable: 'no-text-tokens' }
       ]
     })
+    // Only the first turn wrote tokens at all: 25 of them over the 1020ms between its first word and its last.
+    // The second called a tool and wrote no text it counted, and no event told when a tool's input was being
+    // written, so it has no writing time to divide by and the turn has no average.
+    expect(turnAverageTps(liveTurns[0]!)).toBeCloseTo(24.5, 1)
+    expect(turnAverageTps(liveTurns[1]!)).toBeNull()
   })
 
   it('persists and replays partial streamed request metrics when an agent process exits unexpectedly mid-turn across all delta-stripping drivers', () => {
@@ -394,7 +432,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(claudeRun.replayed)[0]!)).toEqual({
       ttfbMs: 550,
       tps: 40,
-      requests: [{ index: 1, ttfbMs: 550, streamMs: 1000, outputTokens: 40, tps: 40 }]
+      requests: [{ index: 1, ttfbMs: 550, streamMs: 1000, outputTokens: 40, tps: 40, reportedOutputTokens: 40 }]
     })
 
     // 2. CodexAppServer unexpected exit mid-turn
@@ -415,7 +453,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(codexRun.replayed)[0]!)).toEqual({
       ttfbMs: null,
       tps: 60,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 60, tps: 60 }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 60, tps: 60, reportedOutputTokens: 60 }]
     })
 
     // 3. PiRpc unexpected exit mid-turn
@@ -437,7 +475,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(piRun.replayed)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null, tpsUnavailable: 'no-text-tokens' }]
     })
 
     // 4. ZCodeAppServer unexpected exit mid-turn
@@ -464,7 +502,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(zcodeRun.replayed)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null, tpsUnavailable: 'no-text-tokens' }]
     })
   })
 
@@ -489,7 +527,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(codexPlanRun.live)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: null, tps: null, reportedOutputTokens: 30, tpsUnavailable: 'mixed-with-tools' }]
     })
 
     // 2. ZCode turn finished via snapshot preserves requests via ChatLog requests record on replay
@@ -516,7 +554,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(zcodeSnapRun.replayed)[0]!)).toEqual({
       ttfbMs: null,
       tps: 25,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 25, tps: 25 }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 1000, outputTokens: 25, tps: 25, reportedOutputTokens: 25 }]
     })
 
     // 3. PiRpc failed prompt response after streamed deltas preserves request metrics on replay
@@ -539,7 +577,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turnsOf(piFailedRun.replayed)[0]!)).toEqual({
       ttfbMs: null,
       tps: null,
-      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: null, streamMs: 500, outputTokens: null, tps: null, tpsUnavailable: 'no-text-tokens' }]
     })
   })
 
@@ -597,7 +635,7 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     clock = 5800
     host.handleExit(sessionId, 1)
 
-    const logRecords = ChatLog.of(root, stage.conversationId, stage.stageId).read().records
+    const logRecords = [...ChatLog.of(root, stage.conversationId, stage.stageId).records()]
     const requestRecords = logRecords.filter((r): r is Extract<ChatRecord, { dir: 'requests' }> => r.dir === 'requests')
     expect(requestRecords).toHaveLength(2)
     expect(JSON.stringify(logRecords.filter((r) => r.dir === 'in' || r.dir === 'exit'))).not.toContain('antumiRequests')
@@ -614,12 +652,12 @@ describe('request-level TTFB and TPS collection and ChatLog replay', () => {
     expect(turnPerformance(turns[0]!)).toEqual({
       ttfbMs: 400,
       tps: 40,
-      requests: [{ index: 1, ttfbMs: 400, streamMs: 1000, outputTokens: 40, tps: 40 }]
+      requests: [{ index: 1, ttfbMs: 400, streamMs: 1000, outputTokens: 40, tps: 40, reportedOutputTokens: 50 }]
     })
     expect(turnPerformance(turns[1]!)).toEqual({
       ttfbMs: 350,
       tps: null,
-      requests: [{ index: 1, ttfbMs: 350, streamMs: null, outputTokens: null, tps: null }]
+      requests: [{ index: 1, ttfbMs: 350, streamMs: null, outputTokens: null, tps: null, tpsUnavailable: 'no-stream-duration' }]
     })
   })
 })

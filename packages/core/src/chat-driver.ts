@@ -1,4 +1,4 @@
-import { hasLeadingChatReference, parseQuotes, type ChatReference, type ChatQueued, type FileRewind, type ChatDecision, type ChatImage, type ChatItem, type ChatModel, type ChatModelRequest, type ChatOption, type ChatPermissionMode, type ChatTurnActivity, type KnowledgeBase } from '@antumi/protocol'
+import { hasLeadingChatReference, parseQuotes, type BeforeToolKind, type ChatReference, type ChatQueued, type FileRewind, type ChatDecision, type ChatImage, type ChatItem, type ChatModel, type ChatModelRequest, type ChatOption, type ChatPermissionMode, type ChatTurnActivity, type KnowledgeBase } from '@antumi/protocol'
 import type { AttachmentFile } from './attachment-store'
 import type { ChatItems } from './chat-items'
 import type { UsageReport } from './usage-source'
@@ -7,6 +7,9 @@ import type { AgentMcpServer, McpServer } from './agent-command'
 export function isLiteralSlashPrompt(text: string, references?: readonly ChatReference[]): boolean {
   return hasLeadingChatReference(text, references) || parseQuotes(text).quotes.length > 0
 }
+
+// The message ref survives queueing, retries and replay, even when the reply and send are far apart.
+export const QUESTION_REPLY_PREFIX = 'question-reply:'
 
 // What happened in a chat stage, in order: a frame from the agent or to it, a note Antumi made,
 // the process ending. A stage's log holds these, and replaying them rebuilds the stage.
@@ -79,7 +82,8 @@ export type ChatOutgoing = { wire: unknown; logged: unknown; answered?: boolean 
 
 // saved: a plan kept for later rather than carried out. Core's own answer, never a client's.
 // choice: one of the approval's choices, which the driver turns into its decision.
-export type ChatAnswer = { decision: ChatDecision; choice?: string; mode?: ChatPermissionMode; message?: string; answers?: Record<string, string[]>; saved?: boolean }
+// plugin: the plugin refusing, where the denial is not the user's.
+export type ChatAnswer = { plugin?: string; decision: ChatDecision; choice?: string; mode?: ChatPermissionMode; message?: string; answers?: Record<string, string[]>; saved?: boolean; shownInFull?: boolean }
 
 // Where and how a chat stage's agent works; the driver speaks for Antumi within these bounds.
 // A fork of the whole session, for an agent whose fork takes no point to stop at: core asks for
@@ -122,6 +126,9 @@ export type ChatStageOptions = {
   readOnly?: boolean
   // Whether the agent, one that can, suggests the user's next message after each turn.
   promptSuggestions?: boolean
+  // The kinds of call plugins watch as the stage starts, for an agent that can hold each call until
+  // told to go on (ChatDriver.heldCalls); unset, it is not asked to.
+  watchedTools?: readonly BeforeToolKind[]
   // Stores an image a tool result carries in its bytes (base64), for the chat to show; null when it
   // cannot. Without it, such an image shows as a placeholder.
   keepImage?: (data: string) => ChatImage | null
@@ -130,13 +137,18 @@ export type ChatStageOptions = {
   // The user's Obsidian vault, for a driver that gives roots over its protocol: writable only
   // where the stage may edit (write is false otherwise).
   knowledgeBase?: KnowledgeBase
+  // The skills bundle of its start (AgentLaunch.skills), for a driver that gives it over its protocol.
+  skills?: { dir: string }
   // The stage runs on a third-party model provider: its models, named as this agent takes them,
   // are the ones it offers in place of the agent's own, and what the agent reports it cost (at the
   // official list price) is not kept.
   providerModels?: readonly ChatModel[]
 }
 
-export type ChatPreferences = { permissionMode?: string; model?: string; effort?: string }
+export type ChatPreferences = { permissionMode?: string; model?: string; effort?: string; serviceTier?: string }
+
+// A call an agent holds before it makes it, whether or not its permissions would have it ask.
+export type HeldCall = { requestId: string; toolItemId: string | null; tool: string; title: string; input: unknown }
 
 // What a frame means to the turn Antumi watches: going out, the prompt that starts one, a session
 // being opened, or a cancel; coming in, a frame that belongs to it.
@@ -147,6 +159,8 @@ export type TurnSignal = 'prompt' | 'session-new' | 'session-load' | 'cancel' | 
 export interface ChatDriver {
   readonly items: ChatItems
   apply(record: ChatRecord): void
+  // All of its log has been applied, and what comes next is live.
+  replayed?(): void
   // Frames owed to the agent now: the handshake, answers to requests Antumi does not handle.
   due(): unknown[]
   // The handshake is done and a message may be sent.
@@ -155,6 +169,10 @@ export interface ChatDriver {
   catalogComplete?(): boolean
   // Why the stage cannot start, once it is clear that it will not.
   failure(): string | null
+  // The start failure will not change on a retry: signed out, an incompatible CLI, an unsupported choice.
+  permanentFailure?(): boolean
+  // What a start still under way is waiting for, said if it runs out of time.
+  startWaitsFor?(): string | null
   // It could not start because the provider session it was to resume is gone.
   sessionLost?(): boolean
   // What went wrong in words the user can act on, read off the agent's error output where this
@@ -175,6 +193,12 @@ export interface ChatDriver {
   supportsImageInput?(): boolean
   canSteer(): boolean
   respond(requestId: string, answer: ChatAnswer): unknown[]
+  // Calls the agent holds until it hears back, and the frame that lets one go (null: as if nobody
+  // had been asked, its own permissions still apply) or refuses it, with the reason it reads.
+  heldCalls?(): readonly HeldCall[]
+  settleCall?(requestId: string, refusal: string | null): unknown
+  // Dialogs the agent expires itself, so the host can close and log them at the same deadline.
+  requestDeadlines?(): { requestId: string; at: number }[]
   // A question the agent asked in passing, which nothing waits on: answered by a message rather
   // than through respond(). The text to send (null: put aside, nothing sent), or undefined when
   // the request is not one of those.

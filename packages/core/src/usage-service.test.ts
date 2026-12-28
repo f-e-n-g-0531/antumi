@@ -27,6 +27,35 @@ describe('UsageService', () => {
     expect(service.list().find((u) => u.agent === 'claude')).toMatchObject({ windows: [window], plan: 'max' })
   })
 
+  it('reads nothing of an agent turned off, drops what it held and reads it again once turned on', async () => {
+    let calls = 0
+    const { service, events, advance } = setup(async () => { calls++; return { signedIn: true, windows: [window], plan: null } })
+    await service.refresh()
+    service.setPaused(['claude'])
+    expect(service.list().map((entry) => entry.agent)).toEqual(['codex'])
+    advance(60_000)
+    await service.refresh()
+    await service.readAccount('claude', 'default')
+    expect(calls).toBe(1)
+    events.length = 0
+    service.setPaused([])
+    await service.stop()
+    expect(calls).toBe(2)
+    expect(events.map((entry) => entry.agent)).toEqual(['claude'])
+  })
+
+  it('drops a read under way when its agent is turned off', async () => {
+    let answer = (_: UsageReading) => {}
+    const { service, events } = setup(() => new Promise((resolve) => { answer = resolve }))
+    const reading = service.refresh()
+    await Promise.resolve()
+    service.setPaused(['claude'])
+    answer({ signedIn: true, windows: [window], plan: null })
+    await reading
+    expect(events.map((entry) => entry.agent)).toEqual(['codex'])
+    expect(service.list().map((entry) => entry.agent)).toEqual(['codex'])
+  })
+
   it('keeps the last numbers, marked stale, when a refresh fails', async () => {
     let fail = false
     const { service, advance } = setup(async () => {
@@ -64,6 +93,20 @@ describe('UsageService', () => {
     advance(60_000)
     const [claude] = await service.refresh()
     expect(claude).toMatchObject({ status: 'error', wallet, subscription })
+  })
+
+  it('tells the source when the refresh is manual, while normal polls are not manual', async () => {
+    const manuals: Array<boolean | undefined> = []
+    let now = 1_000_000
+    const service = new UsageService(
+      { claude: async (_home, context) => { manuals.push(context?.manual); return { signedIn: true, windows: [], plan: null } } },
+      () => {},
+      () => now
+    )
+    await service.refresh()
+    now += 60_000
+    await service.requestRefresh()
+    expect(manuals).toEqual([undefined, true])
   })
 
   it('answers bursts with the numbers it holds instead of refetching', async () => {

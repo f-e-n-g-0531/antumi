@@ -1,8 +1,11 @@
 import { PassThrough } from 'node:stream'
+import { z } from 'zod'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PluginManifest, PluginMessage } from '../../protocol/src/plugin'
-import { runPlugin, runSourcePlugin, type PluginPages } from './plugin-runtime'
+import { PLUGIN_CHECKINS_SINCE, type PluginCheckinClaim } from '../../protocol/src/plugin-checkins'
+import { runPlugin, runSourcePlugin, type PluginBeforeToolHandler, type PluginCheckins, type PluginPages, type PluginQuotaHandler } from './plugin-runtime'
 import { SourceError } from './source-error'
+import { PluginError } from './plugin-error'
 import type { SourcePlugin } from './source-plugin'
 
 const manifest = PluginManifest.parse({
@@ -160,6 +163,22 @@ describe('source SDK protocol runtime', () => {
     expect(other.messages[0]).toMatchObject({ type: 'error' })
   })
 
+  it('keeps inbox display names on list and fetch without requiring writeback', async () => {
+    const people = { assigneeNames: ['Lin', 'Chen'], reporterName: 'Jo' }
+    const issue = { key: 'A-1', title: 'A', url: 'https://example.test/1', status: 'Open', statusCategory: 'todo' as const, type: 'Issue', priority: null, updatedAt: null, ...people }
+    const h = harness({ list: async () => [issue] })
+    const detail = harness({ fetch: async () => ({ ...issue, markdown: 'Text' }) })
+    const params = { source: 'demo', settings: {}, credential: { kind: 'token', payload: {} } }
+    await h.hello()
+    h.call('list', params)
+    await h.tick()
+    await detail.hello()
+    detail.call('fetch', { ...params, key: issue.key })
+    await detail.tick()
+    expect(h.messages[1]).toMatchObject({ type: 'result', result: [people] })
+    expect(detail.messages[1]).toMatchObject({ type: 'result', result: people })
+  })
+
   it('validates returned issues without exposing the invalid payload', async () => {
     const h = harness({ list: async () => [{ key: '../secret', title: 'token-secret', url: '', status: '', statusCategory: 'todo', type: '', priority: null, updatedAt: null }] })
     await h.hello()
@@ -310,5 +329,337 @@ describe('plugin SDK pages', () => {
     expect(timeout).toHaveBeenCalledWith(30_000)
     h.runtime.close()
     expect(signal?.aborted).toBe(true)
+  })
+})
+
+const hostManifest = PluginManifest.parse({
+  ...manifest,
+  contributes: { pages: [{ id: 'dashboard', label: 'Dashboard', entry: 'page/index.html' }], events: ['plugin.installed'], schedules: [{ id: 'sync', every: 5 }], commands: [{ id: 'run', title: 'Run' }] }
+})
+const callContext = { settings: { loud: true }, secrets: { token: 't' }, locale: 'en', dataDir: '/data/test.source/files' }
+function hostHarness(handlers: Pick<Parameters<typeof runPlugin>[0], 'pages' | 'events' | 'schedules' | 'commands'>, answer?: (message: { id: string; method: string; params: unknown }) => unknown) {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const messages: (typeof PluginMessage._output)[] = []
+  const write = (value: unknown) => input.write(`${JSON.stringify(value)}\n`)
+  output.on('data', (chunk: Buffer) => {
+    for (const line of chunk.toString().split('\n').filter(Boolean)) {
+      const message = PluginMessage.parse(JSON.parse(line))
+      messages.push(message)
+      if (message.type === 'host' && answer) setImmediate(() => write({ type: 'hostResult', id: message.id, ...(answer(message) ?? { result: {} }) }))
+    }
+  })
+  const runtime = runPlugin({ manifest: hostManifest, pages: { dashboard: {} }, ...handlers, input, output })
+  cleanup.push(() => { runtime.close(); input.destroy(); output.destroy() })
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50))
+  return {
+    messages, write,
+    async run(method: string, params: unknown, features = ['host-api'], hostMethods?: string[]) {
+      write({ type: 'call', id: 'hello', method: 'handshake', params: { protocolVersion: 1, features, hostMethods } })
+      await settle()
+      write({ type: 'call', id: 'call', method, params })
+      await settle()
+      return messages.find((message) => (message.type === 'result' || message.type === 'error') && message.id === 'call')
+    }
+  }
+}
+
+describe('plugin SDK host channel', () => {
+  it('says in its handshake which new methods it answers', async () => {
+    const h = hostHarness({ events: { 'plugin.installed': () => {} }, schedules: { sync: () => {} }, commands: { run: () => {} } })
+    await h.run('schedule', { id: 'sync', context: callContext })
+    expect(h.messages[0]).toMatchObject({ type: 'result', id: 'hello', result: { features: ['event', 'schedule', 'command', 'view', 'mention', 'context', 'memoryRecall', 'memoryRemember', 'tool', 'beforeTool', 'quota', 'checkinInspect', 'checkinClaim'], events: ['plugin.installed'] } })
+  })
+
+  it('answers host.has from what core says, or the methods of a core that does not', async () => {
+    const has = (features: string[], hostMethods?: string[]) => hostHarness({
+      pages: { dashboard: { has: (_params, { host }) => [host.has('tasks.list'), host.has('conversations.archive')] } }, events: { 'plugin.installed': () => {} }, schedules: { sync: () => {} }, commands: { run: () => {} }
+    }).run('page', { page: 'dashboard', method: 'has', params: null, context: callContext }, features, hostMethods)
+    expect(await has(['host-api'], ['conversations.archive', 'later.method'])).toMatchObject({ result: { result: [false, true] } })
+    expect(await has(['host-api'])).toMatchObject({ result: { result: [true, false] } })
+    expect(await has([], ['tasks.list'])).toMatchObject({ result: { result: [false, false] } })
+  })
+
+  it('answers events one by one, schedules and commands with their context', async () => {
+    const seen: unknown[] = []
+    const handlers = {
+      events: { 'plugin.installed': (event: { data: unknown }, context: { locale: string }) => { seen.push([event.data, context.locale]) } },
+      schedules: { sync: (context: { settings: unknown; dataDir: string }) => { seen.push([context.settings, context.dataDir]) } },
+      commands: { run: (args: unknown, context: { secrets: Record<string, string> }) => ({ notice: `${JSON.stringify(args)} ${context.secrets.token}` }) }
+    }
+    const event = (n: number) => ({ name: 'plugin.installed', at: n, data: { n } })
+    expect(await hostHarness(handlers).run('event', { events: [event(1), event(2)], context: callContext })).toEqual({ type: 'result', id: 'call', result: {} })
+    expect(await hostHarness(handlers).run('schedule', { id: 'sync', context: callContext })).toEqual({ type: 'result', id: 'call', result: {} })
+    expect(await hostHarness(handlers).run('command', { id: 'run', args: { taskId: 't' }, context: callContext })).toEqual({ type: 'result', id: 'call', result: { notice: '{"taskId":"t"} t' } })
+    expect(seen).toEqual([[{ n: 1 }, 'en'], [{ n: 2 }, 'en'], [{ loud: true }, '/data/test.source/files']])
+    expect(await hostHarness({ ...handlers, commands: { run: () => undefined } }).run('command', { id: 'run', context: callContext })).toMatchObject({ result: {} })
+    await hostHarness(handlers).run('event', { events: [event(3)], context: { ...callContext, locale: 'en', language: 'pt-BR' } })
+    expect(seen.at(-1)).toEqual([{ n: 3 }, 'pt-BR'])
+  })
+
+  it('shows a PluginError message as written from a command, an event and a source method', async () => {
+    const failing = (error: Error) => ({ events: { 'plugin.installed': () => { throw error } }, schedules: { sync: () => {} }, commands: { run: () => { throw error } } })
+    const error = new PluginError('Set the webhook first', 'invalid-settings')
+    expect(await hostHarness(failing(error)).run('command', { id: 'run', context: callContext })).toMatchObject({ type: 'error', error: { code: 'invalid-settings', message: 'Set the webhook first' } })
+    expect(await hostHarness(failing(new PluginError('Set the webhook first'))).run('event', { events: [{ name: 'plugin.installed', at: 1, data: {} }], context: callContext })).toMatchObject({ type: 'error', error: { code: 'request-failed', message: 'Set the webhook first' } })
+    expect(error).toBeInstanceOf(SourceError)
+    const h = harness({ list: async () => { throw new PluginError('Tracker is read-only', 'forbidden') } })
+    await h.hello()
+    h.call('list', { source: 'demo', settings: {}, credential: { kind: 'token', payload: {} } })
+    await h.tick()
+    expect(h.messages[1]).toMatchObject({ type: 'error', error: { code: 'forbidden', message: 'Tracker is read-only' } })
+  })
+
+  it('lets every event of a batch run and fails the call with the first failure', async () => {
+    const seen: number[] = []
+    const h = hostHarness({ events: { 'plugin.installed': (event) => { seen.push(event.at); if (event.at === 1) throw new Error('first broke') } }, schedules: { sync: () => {} }, commands: { run: () => {} } })
+    expect(await h.run('event', { events: [1, 2].map((at) => ({ name: 'plugin.installed', at, data: {} })), context: callContext })).toMatchObject({ type: 'error', error: { message: 'first broke' } })
+    expect(seen).toEqual([1, 2])
+  })
+
+  it('round-trips host calls, queuing past four in flight and refusing past 64', async () => {
+    const stored = new Map<string, unknown>()
+    const answer = (message: { method: string; params: unknown }) => {
+      const params = z.object({ key: z.string(), value: z.unknown() }).parse(message.params)
+      if (message.method === 'storage.set') { stored.set(params.key, params.value); return { result: {} } }
+      return { error: { code: 'unknown-method', message: 'no such method' } }
+    }
+    const many = (count: number) => hostHarness({ pages: { dashboard: { many: async (_params, { host }) => {
+      const settled = await Promise.allSettled(Array.from({ length: count }, (_, index) => host.storage.set(`k${index}`, index)))
+      const refused = settled.find((outcome) => outcome.status === 'rejected')
+      return refused ? { code: refused.reason instanceof Error && 'code' in refused.reason ? refused.reason.code : null } : settled.length
+    } } }, events: { 'plugin.installed': () => {} }, schedules: { sync: () => {} }, commands: { run: () => {} } }, answer)
+    const h = many(64)
+    expect(await h.run('page', { page: 'dashboard', method: 'many', params: null, context: callContext })).toMatchObject({ type: 'result', result: { result: 64 } })
+    expect(h.messages.filter((message) => message.type === 'host')).toHaveLength(64)
+    expect(await many(65).run('page', { page: 'dashboard', method: 'many', params: null, context: callContext })).toMatchObject({ type: 'result', result: { result: { code: 'rate-limited' } } })
+  })
+})
+
+const viewManifest = PluginManifest.parse({
+  ...manifest,
+  contributes: {
+    views: [{ id: 'ci', slot: 'panel', title: 'CI', render: 'declarative' }, { id: 'board', slot: 'overview', title: 'Board', render: 'frame', entry: 'board/index.html' }],
+    commands: [{ id: 'fix', title: 'Fix' }]
+  }
+})
+function viewHarness(views: Parameters<typeof runPlugin>[0]['views'], commands: Parameters<typeof runPlugin>[0]['commands'] = { fix: () => {} }) {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const messages: (typeof PluginMessage._output)[] = []
+  output.on('data', (chunk: Buffer) => { for (const line of chunk.toString().split('\n').filter(Boolean)) messages.push(PluginMessage.parse(JSON.parse(line))) })
+  const runtime = runPlugin({ manifest: viewManifest, views, commands, input, output })
+  cleanup.push(() => { runtime.close(); input.destroy(); output.destroy() })
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50))
+  return {
+    async run(method: string, params: unknown) {
+      input.write(`${JSON.stringify({ type: 'call', id: 'hello', method: 'handshake', params: { protocolVersion: 1, features: ['host-api'] } })}\n`)
+      await settle()
+      input.write(`${JSON.stringify({ type: 'call', id: 'call', method, params })}\n`)
+      await settle()
+      return messages.find((message) => (message.type === 'result' || message.type === 'error') && message.id === 'call')
+    }
+  }
+}
+
+describe('plugin SDK views', () => {
+  const tree = { title: 'CI', children: [{ type: 'stat' as const, label: 'Last', value: 'passed' }] }
+
+  it('takes views exactly as the manifest declares them', () => {
+    expect(() => viewHarness({ ci: () => tree })).toThrow('views must match')
+    expect(() => viewHarness({ ci: () => tree, board: () => tree })).toThrow('views must match')
+    expect(() => viewHarness({ ci: {}, board: {} })).toThrow('views must match')
+    expect(() => viewHarness({ ci: () => tree, board: { load: () => 1 }, extra: () => tree })).toThrow('views must match')
+  })
+
+  it('answers a view with its target and context, a frame view\'s methods as a page\'s, and a command\'s refresh', async () => {
+    const seen: unknown[] = []
+    const views = { ci: ({ target, locale }: { target: unknown; locale: string }) => { seen.push([target, locale]); return tree }, board: { load: (params: unknown) => ({ loaded: params }) } }
+    expect(await viewHarness(views).run('view', { id: 'ci', target: { kind: 'task', id: 't1' }, context: callContext })).toEqual({ type: 'result', id: 'call', result: tree })
+    expect(seen).toEqual([[{ kind: 'task', id: 't1' }, 'en']])
+    expect(await viewHarness(views).run('page', { page: 'board', method: 'load', params: 2, context: callContext })).toMatchObject({ type: 'result', result: { result: { loaded: 2 } } })
+    expect(await viewHarness(views).run('page', { page: 'ci', method: 'load', params: 2, context: callContext })).toMatchObject({ type: 'error' })
+    const refreshing = viewHarness(views, { fix: (args) => ({ notice: JSON.stringify(args), refresh: true }) })
+    expect(await refreshing.run('command', { id: 'fix', args: { view: { id: 'ci', values: { branch: 'main' } } }, context: callContext })).toMatchObject({ result: { notice: '{"view":{"id":"ci","values":{"branch":"main"}}}', refresh: true } })
+  })
+
+  it('tells the author what is wrong with a tree', async () => {
+    const result = await viewHarness({ ci: () => JSON.parse('{"children":[{"type":"table"}]}'), board: {} }).run('view', { id: 'ci', target: { kind: 'task', id: 't1' }, context: callContext })
+    expect(result).toMatchObject({ type: 'error', error: { message: expect.stringContaining('视图无效') } })
+  })
+})
+
+const pageEventsManifest = PluginManifest.parse({
+  ...manifest,
+  contributes: { pages: [{ id: 'live', label: 'Live', entry: 'live/index.html' }], events: ['plugin.installed', 'plugin.updated'] }
+})
+function composerHarness(manifestFor: PluginManifest, handlers: Pick<Parameters<typeof runPlugin>[0], 'pages' | 'events' | 'mentions' | 'promptContext' | 'memory' | 'beforeTool' | 'quotas' | 'checkins'>) {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const messages: (typeof PluginMessage._output)[] = []
+  output.on('data', (chunk: Buffer) => { for (const line of chunk.toString().split('\n').filter(Boolean)) messages.push(PluginMessage.parse(JSON.parse(line))) })
+  const runtime = runPlugin({ manifest: manifestFor, ...handlers, input, output })
+  cleanup.push(() => { runtime.close(); input.destroy(); output.destroy() })
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50))
+  return {
+    messages,
+    async run(method: string, params: unknown) {
+      input.write(`${JSON.stringify({ type: 'call', id: 'hello', method: 'handshake', params: { protocolVersion: 1, features: ['host-api'] } })}\n`)
+      await settle()
+      input.write(`${JSON.stringify({ type: 'call', id: 'call', method, params })}\n`)
+      await settle()
+      return messages.find((message) => (message.type === 'result' || message.type === 'error') && message.id === 'call')
+    }
+  }
+}
+
+describe('plugin SDK events for pages alone', () => {
+  it('takes handlers for some of the declared events, says which, and passes over the others', async () => {
+    const seen: string[] = []
+    const h = composerHarness(pageEventsManifest, { pages: { live: {} }, events: { 'plugin.installed': (event) => { seen.push(event.name) } } })
+    const result = await h.run('event', { events: [{ name: 'plugin.updated', at: 1, data: { previousVersion: '0.9.0' } }, { name: 'plugin.installed', at: 2, data: {} }], context: callContext })
+    expect(h.messages[0]).toMatchObject({ type: 'result', id: 'hello', result: { events: ['plugin.installed'] } })
+    expect(result).toEqual({ type: 'result', id: 'call', result: {} })
+    expect(seen).toEqual(['plugin.installed'])
+    expect(() => composerHarness(pageEventsManifest, { pages: { live: {} }, events: { 'task.created': () => {} } })).toThrow('events must be ones the manifest declares')
+  })
+
+  it('says it handles none when it registers none', async () => {
+    const h = composerHarness(pageEventsManifest, { pages: { live: {} } })
+    await h.run('event', { events: [{ name: 'plugin.installed', at: 1, data: {} }], context: callContext })
+    expect(h.messages[0]).toMatchObject({ result: { events: [] } })
+  })
+})
+
+const composerManifest = PluginManifest.parse({
+  ...manifest,
+  contributes: { mentions: [{ id: 'issues', label: 'Issues' }], promptContext: { label: 'Issue keys', match: { pattern: '\\b[A-Z]{2,10}-\\d+\\b' } } },
+  access: { antumi: [{ scope: 'conversations:content' }, { scope: 'conversations:send' }] }
+})
+describe('plugin SDK memory store', () => {
+  const storing = (remember?: boolean) => PluginManifest.parse({
+    ...manifest, engines: { antumi: '>=0.23.4-beta.4' }, contributes: { memory: { label: 'Mem0', ...(remember === undefined ? {} : { remember }) } },
+    access: { antumi: [{ scope: 'conversations:content' }, { scope: 'conversations:send' }] }
+  })
+  const recall = () => null
+  const remember = () => {}
+
+  it('takes the handlers the manifest declares, and only those', () => {
+    expect(() => composerHarness(storing(), {})).toThrow('memory.recall handler')
+    expect(() => composerHarness(manifest, { memory: { recall } })).toThrow('memory.recall handler')
+    expect(() => composerHarness(storing(true), { memory: { recall } })).toThrow('memory.remember handler')
+    expect(() => composerHarness(storing(), { memory: { recall, remember } })).toThrow('memory.remember handler')
+    expect(() => composerHarness(storing(false), { memory: { recall, remember } })).toThrow('memory.remember handler')
+    expect(() => composerHarness(storing(true), { memory: { recall, remember } })).not.toThrow()
+  })
+
+  it('answers with what it remembers or nothing, says what is wrong with anything else, and takes a message to keep', async () => {
+    const kept: unknown[] = []
+    const run = (method: string, answer: unknown) => composerHarness(storing(true), { memory: { recall: () => JSON.parse(JSON.stringify(answer ?? null)), remember: (message, { locale }) => { kept.push([message, locale]) } } }).run(method, { text: 'hello', conversationId: 'c1', context: callContext })
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    expect(await run('memoryRecall', { title: '1 memory', text: 'Prefers pnpm.' })).toEqual({ type: 'result', id: 'call', result: { title: '1 memory', text: 'Prefers pnpm.' } })
+    expect(timeout).toHaveBeenLastCalledWith(4500)
+    expect(await run('memoryRecall', undefined)).toMatchObject({ result: null })
+    expect(await run('memoryRecall', { text: 'x'.repeat(4001) })).toMatchObject({ type: 'error', error: { code: 'request-failed', message: expect.stringContaining('memory.recall 的结果无效') } })
+    expect(await run('memoryRemember', undefined)).toEqual({ type: 'result', id: 'call', result: {} })
+    expect(kept).toEqual([[{ text: 'hello', conversationId: 'c1' }, 'en']])
+  })
+})
+
+describe('plugin SDK beforeTool', () => {
+  const guard = PluginManifest.parse({
+    ...manifest, contributes: { beforeTool: { label: 'Pushes', match: { kinds: ['command'] } } },
+    access: { antumi: [{ scope: 'conversations:content' }, { scope: 'tools:refuse' }] }
+  })
+  const call = { conversationId: 'c1', kind: 'command', tool: 'Bash', title: 'git push', command: 'git push' } as const
+
+  it('goes with the declaration, and only with it', () => {
+    expect(() => composerHarness(guard, {})).toThrow('beforeTool handler')
+    expect(() => composerHarness(manifest, { beforeTool: () => null })).toThrow('beforeTool handler')
+  })
+
+  it('hands over the call and answers a refusal, a note or nothing; anything else is an error', async () => {
+    const run = (beforeTool: PluginBeforeToolHandler) => composerHarness(guard, { beforeTool }).run('beforeTool', { ...call, context: callContext })
+    expect(await run((given) => ({ deny: JSON.stringify(given) }))).toEqual({ type: 'result', id: 'call', result: { deny: JSON.stringify(call) } })
+    expect(await run(() => ({ note: 'careful' }))).toMatchObject({ result: { note: 'careful' } })
+    expect(await run(() => {})).toMatchObject({ result: null })
+    expect(await run(() => JSON.parse('{"allow":true}'))).toMatchObject({ type: 'error', error: { code: 'request-failed', message: expect.stringContaining('beforeTool 的结果无效') } })
+  })
+})
+
+describe('plugin SDK quotas', () => {
+  const quoting = PluginManifest.parse({ ...manifest, contributes: { quotas: [{ id: 'plan', title: 'Plan' }] } })
+  const run = (plan: PluginQuotaHandler) => composerHarness(quoting, { quotas: { plan } }).run('quota', { id: 'plan', context: callContext })
+
+  it('match the manifest exactly', () => {
+    expect(() => composerHarness(quoting, {})).toThrow('quotas must match the manifest exactly')
+    expect(() => composerHarness(manifest, { quotas: { plan: () => ({}) } })).toThrow('quotas must match the manifest exactly')
+  })
+
+  it('answers a reading, and says what is wrong with one that is not', async () => {
+    expect(await run(() => ({ wallet: { balance: ' $2 ' } }))).toEqual({ type: 'result', id: 'call', result: { wallet: { balance: '$2' } } })
+    const pack = { nextReadMinutes: 5, windows: [{ windowMinutes: 43_200, usedPercent: 5 }, { windowMinutes: 43_200, usedPercent: 1, label: 'Pack' }] }
+    expect(await run(() => pack)).toMatchObject({ type: 'result', result: pack })
+    expect(await run(() => ({ windows: [{ windowMinutes: 300, usedPercent: 5, resetsAt: 1_800_000_000 }] }))).toMatchObject({ type: 'error', error: { code: 'request-failed', message: expect.stringMatching(/^额度读数无效：windows\.0\.resetsAt: .*milliseconds/) } })
+    expect(await run(() => ({}))).toMatchObject({ type: 'error', error: { message: expect.stringContaining('额度读数无效：reading: ') } })
+    expect(await run(() => { throw new Error('exit 1') })).toMatchObject({ type: 'error', error: { message: 'exit 1' } })
+  })
+})
+
+describe('plugin SDK check-ins', () => {
+  const checking = PluginManifest.parse({
+    ...manifest, engines: { antumi: `>=${PLUGIN_CHECKINS_SINCE}` },
+    contributes: { quotas: [{ id: 'plan', title: 'Plan' }], checkins: [{ id: 'daily', target: { quota: 'plan' }, timeZone: 'UTC' }] }
+  })
+  const quotas = { plan: () => ({ subject: 'user-1', wallet: { balance: '1' } }) }
+  const daily: PluginCheckins[string] = { inspect: () => ({ state: 'available', subject: 'user-1' }), claim: () => ({ state: 'claimed' }) }
+  const claim = { expectedSubject: 'user-1', expectedDay: '2026-01-02', attemptId: '6f1c1f0e-3f4b-4d0b-9a53-0c7a5a0f0c11' }
+  const run = (method: string, params: object, changes: Partial<PluginCheckins[string]> = {}) => composerHarness(checking, { quotas, checkins: { daily: { ...daily, ...changes } } }).run(method, { id: 'daily', ...params, context: callContext })
+
+  it('match the manifest exactly, each with both of its calls', () => {
+    expect(() => composerHarness(checking, { quotas })).toThrow('check-ins must match the manifest exactly')
+    expect(() => composerHarness(manifest, { checkins: { daily } })).toThrow('check-ins must match the manifest exactly')
+    expect(() => composerHarness(checking, { quotas, checkins: { daily: { inspect: daily.inspect } } as never })).toThrow('check-ins must match the manifest exactly')
+  })
+
+  it('looks without claiming, and claims with what it is held to', async () => {
+    const seen: unknown[] = []
+    const claims = { claim: ({ expectedSubject, expectedDay, attemptId }: PluginCheckinClaim) => { seen.push({ expectedSubject, expectedDay, attemptId }); return { state: 'claimed' as const, subject: expectedSubject, reward: { amount: 200, unit: ' pts ' } } } }
+    expect(await run('checkinInspect', {}, claims)).toEqual({ type: 'result', id: 'call', result: { state: 'available', subject: 'user-1' } })
+    expect(seen).toEqual([])
+    expect(await run('checkinClaim', claim, claims)).toEqual({ type: 'result', id: 'call', result: { state: 'claimed', subject: 'user-1', reward: { amount: 200, unit: 'pts' } } })
+    expect(seen).toEqual([claim])
+  })
+
+  it('says what is wrong with an answer that is not one', async () => {
+    expect(await run('checkinInspect', {}, { inspect: () => ({ state: 'available' }) })).toMatchObject({ type: 'error', error: { message: expect.stringContaining('签到状态无效：subject: ') } })
+    expect(await run('checkinClaim', claim, { claim: () => JSON.parse('{"state":"ok"}') })).toMatchObject({ type: 'error', error: { message: expect.stringContaining('签到回执无效：state: ') } })
+  })
+})
+
+describe('plugin SDK composer handlers', () => {
+  const mentions = {
+    issues: {
+      search: (query: string, { conversationId, locale }: { conversationId: string | undefined; locale: string }) => [{ id: 'ABC-1', title: `${query} ${conversationId ?? '-'} ${locale}` }],
+      resolve: (item: string) => ({ title: item, text: `Body of ${item}`, url: 'https://tracker.test/ABC-1' })
+    }
+  }
+
+  it('takes mention sources and a prompt context handler exactly as the manifest declares them', () => {
+    expect(() => composerHarness(composerManifest, { mentions, sources: [] } as never)).toThrow('promptContext handler')
+    expect(() => composerHarness(composerManifest, { promptContext: () => null })).toThrow('mentions must match')
+    expect(() => composerHarness(composerManifest, { mentions: { issues: { search: () => [] } } as never, promptContext: () => null })).toThrow('mentions must match')
+    expect(() => composerHarness(composerManifest, { mentions: { ...mentions, other: mentions.issues }, promptContext: () => null })).toThrow('mentions must match')
+    expect(() => composerHarness(manifest, { promptContext: () => null } as never)).toThrow('promptContext handler')
+  })
+
+  it('answers a search with its items, a pick with its text, and a message with its context or nothing', async () => {
+    const run = (method: string, params: unknown, promptContext: (message: { conversationId: string; text: string }) => { text: string } | null | void = (message) => ({ text: `about ${message.text}` })) =>
+      composerHarness(composerManifest, { mentions, promptContext }).run(method, params)
+    expect(await run('mention', { source: 'issues', action: 'search', query: 'login', conversationId: 'c1', context: callContext })).toEqual({ type: 'result', id: 'call', result: { items: [{ id: 'ABC-1', title: 'login c1 en' }] } })
+    expect(await run('mention', { source: 'issues', action: 'resolve', item: 'ABC-1', context: callContext })).toEqual({ type: 'result', id: 'call', result: { title: 'ABC-1', text: 'Body of ABC-1', url: 'https://tracker.test/ABC-1' } })
+    expect(await run('mention', { source: 'other', action: 'search', query: 'x', context: callContext })).toMatchObject({ type: 'error', error: { code: 'not-found' } })
+    expect(await run('context', { conversationId: 'c1', text: 'fix ABC-1', context: callContext })).toEqual({ type: 'result', id: 'call', result: { text: 'about fix ABC-1' } })
+    expect(await run('context', { conversationId: 'c1', text: 'fix ABC-1', context: callContext }, () => undefined)).toEqual({ type: 'result', id: 'call', result: null })
   })
 })

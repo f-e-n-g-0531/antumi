@@ -1,6 +1,7 @@
+import { noticesBetween } from './attention'
 import { describe, expect, it } from 'vitest'
 import { Squad, SquadRun, type Conversation } from '@antumi/protocol'
-import { clockText, memberProgress, membersOffMode, orderedWorks, workHeadline } from './squad-progress'
+import { clockText, memberProgress, membersOffMode, orderedWorks } from './squad-progress'
 
 const id = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`
 const squad = Squad.parse({ id: id(1), name: 'Delivery', leaderId: id(2), archivedAt: null, createdAt: 0, updatedAt: 0, members: [
@@ -31,6 +32,11 @@ describe('a squad run at a glance', () => {
     ])
   })
 
+  it('shows the leader as waiting while an async question survives the turn', () => {
+    const leader = conversation(20, { turn: 'idle', request: { requestId: 'r', kind: 'question', tool: null, decisions: [], title: 'Continue?', async: true, open: 1 } })
+    expect(memberProgress(run, { [leader.id]: leader })[0]).toMatchObject({ state: 'awaiting', detail: 'Continue?' })
+  })
+
   it('falls back on the work itself before its conversation says anything, and waits on members as leader', () => {
     const [leader, developer] = memberProgress(run, {})
     expect(leader).toMatchObject({ state: 'idle', detail: '等成员交付' })
@@ -51,15 +57,16 @@ describe('a squad run at a glance', () => {
     expect(membersOffMode(own, { [id(22)]: options(22, 'acceptEdits') })).toEqual([])
     expect(membersOffMode(own, { [id(22)]: options(22, 'ask') })).toEqual([{ member: squad.members[1], mode: 'ask' }])
   })
+  it('names a DeepSeek Harness member at work in another of its own modes, and none in the same by its common name', () => {
+    const team = { ...run, squad: { ...run.squad, members: run.squad.members.map((each) => ({ ...each, agent: 'dsh' as const })) } }
+    const at = (permissionMode: string) => membersOffMode(team, { [id(22)]: { ...conversation(22, null), chatOptions: { permissionMode, model: null, effort: null } } })
+    expect(at('danger-full-access')).toMatchObject([{ mode: 'danger-full-access' }])
+    expect(at('workspace-write')).toEqual([])
+  })
   it('puts what goes on first, then what ended, the latest first', () => {
     const { open, ended } = orderedWorks(run.works)
     expect(open.map((each) => each.id)).toEqual([id(31), id(32)])
     expect(ended.map((each) => each.id)).toEqual([id(33), id(30)])
-  })
-
-  it('reads an instruction as its first line, without Markdown marks', () => {
-    expect(workHeadline('\n## 第 1 步：实现 `overview.ts` 和 **测试**\n细节')).toBe('第 1 步：实现 overview.ts 和 测试')
-    expect(workHeadline('读 dashboard-*.ts 和 snake_case 的名字')).toBe('读 dashboard-*.ts 和 snake_case 的名字')
   })
 
   it('reads a running clock as m:ss, then h:mm:ss', () => {
@@ -67,4 +74,15 @@ describe('a squad run at a glance', () => {
     expect(clockText(3_725_000)).toBe('1:02:05')
     expect(clockText(-5)).toBe('0:00')
   })
+})
+
+it('notifies once for exhausted leader retries even without an approval popup', () => {
+  const snapshot = (value: SquadRun) => ({ tasks: {}, conversations: {}, unseen: {}, squadRuns: { [run.id]: value } })
+  const paused = { ...run, state: 'paused' as const }
+  const failed = { ...paused, delivery: { id: 'batch', workIds: [id(30)], text: 'result', wakeRetry: { failures: 3, retryAt: null } } }
+  expect(noticesBetween(snapshot(run), snapshot(failed), false, false)).toMatchObject([
+    { title: squad.name, target: { kind: 'task', id: run.taskId } }
+  ])
+  expect(noticesBetween(snapshot(failed), snapshot(failed))).toEqual([])
+  expect(noticesBetween(snapshot(run), snapshot(paused))).toEqual([])
 })

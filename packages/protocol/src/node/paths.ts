@@ -14,6 +14,8 @@ export type AntumiPaths = {
   home: string
   database: string
   coreEndpoint: string
+  // Which machine this home is, told to clients (system.hello); deleting it gives a copied image its own.
+  hostId: string
   worktrees: string
   // Every folder worktrees were laid out under, the user's picks among them, so none is lost track of.
   worktreeRoots: string
@@ -37,6 +39,8 @@ export type AntumiPaths = {
   browserHostFile: string
   // Agent Skills Antumi installed: their repositories, the lock that pins them, and the bundles
   // built from them for agents.
+  // The phone emulators' settings and the components fetched for them (docs/DEVICES.md).
+  devices: string
   skills: string
   // The user's MCP servers; their secrets are in credentials.
   mcpServers: string
@@ -55,6 +59,7 @@ export function antumiPaths(home: string = antumiHome()): AntumiPaths {
     home,
     database: path.join(home, 'antumi.db'),
     coreEndpoint: path.join(home, 'core.json'),
+    hostId: path.join(home, 'host-id'),
     worktrees: path.join(home, 'worktrees'),
     worktreeRoots: path.join(home, 'worktree-roots.json'),
     daemonSocket: daemonSocketPath(home),
@@ -67,6 +72,7 @@ export function antumiPaths(home: string = antumiHome()): AntumiPaths {
     sessions: path.join(home, 'sessions'),
     browser: path.join(home, 'browser'),
     browserHostFile: path.join(home, 'browser', 'host.json'),
+    devices: path.join(home, 'devices'),
     skills: path.join(home, 'skills'),
     mcpServers: path.join(home, 'mcp-servers.json'),
     modelProviders: path.join(home, 'model-providers.json'),
@@ -77,6 +83,15 @@ export function antumiPaths(home: string = antumiHome()): AntumiPaths {
   }
 }
 
+// HarmonyOS PC's home is shared over hmdfs, which refuses socket files; the app sandbox takes one.
+// Host, core and daemon run in the same shell context, so the path means the same to all of them.
+const OPENHARMONY_SOCKET_DIR = '/data/storage/el2/base/files/antumi'
+
+// process.platform reports 'openharmony' on HarmonyOS PC, a value Node's own types do not list.
+export function isOpenHarmony(platform: string = process.platform): boolean {
+  return platform === 'openharmony'
+}
+
 // Versioned name lets an old daemon keep serving its PTYs while a new one starts.
 function daemonSocketPath(home: string): string {
   const name = `daemon-v${DAEMON_PROTOCOL_VERSION}`
@@ -84,8 +99,17 @@ function daemonSocketPath(home: string): string {
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\antumi-${name}-${suffix}`
   }
+  if (isOpenHarmony()) {
+    return path.join(OPENHARMONY_SOCKET_DIR, `${name}-${suffix}.sock`)
+  }
   const inHome = path.join(home, `${name}.sock`)
   return Buffer.byteLength(inHome) <= MAX_SOCKET_PATH_BYTES
     ? inHome
     : path.join(os.tmpdir(), `antumi-${name}-${suffix}.sock`)
+}
+
+// ssh's connection sharing publishes its socket with a hard link: hmdfs (the home) refuses socket
+// files outright, and the sandbox dir takes the socket but refuses the link, so only /tmp works.
+export function sshControlDir(home: string): string {
+  return isOpenHarmony() ? '/tmp/antumi-ssh' : path.join(home, 'ssh')
 }

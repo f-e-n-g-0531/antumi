@@ -48,11 +48,30 @@ export type MobileGatewayState = z.infer<typeof MobileGatewayState>
 // to it, and phones reach the computer through it with what the gateway already encrypts.
 export const MobileBridgeState = z.enum(['off', 'connecting', 'connected', 'failed'])
 export type MobileBridgeState = z.infer<typeof MobileBridgeState>
+// Another bridge the user's bridge grants this computer, run by someone else (docs/MOBILE.md).
+export const MobileBridgeNode = z.object({
+  address: z.string(),
+  name: z.string().optional(),
+  state: MobileBridgeState,
+  error: z.string().optional(),
+  draining: z.boolean().optional()
+})
+export type MobileBridgeNode = z.infer<typeof MobileBridgeNode>
 export const MobileBridge = z.object({
   // host:port, as the user gave it.
   address: z.string(),
   state: MobileBridgeState,
-  error: z.string().nullable()
+  error: z.string().nullable(),
+  // Connected, but near its monthly cap the bridge lets no phone through until its next period.
+  draining: z.boolean().optional(),
+  // The current bridge accepted an invitation signed by the Antumi author.
+  authorInvited: z.boolean().optional(),
+  // The name the bridge's owner gave this computer, when they gave one.
+  label: z.string().optional(),
+  // The nodes of the bridge's current grant, when it has one; `off` while they are not used.
+  nodes: z.array(MobileBridgeNode).optional(),
+  // Whether this computer uses the nodes its bridge grants (on unless the user turned it off).
+  nodesEnabled: z.boolean().optional()
 })
 export type MobileBridge = z.infer<typeof MobileBridge>
 
@@ -109,6 +128,8 @@ export const MobileWebPushSubscription = z.object({
   p256dh: z.string().regex(/^[A-Za-z0-9_-]{80,100}$/),
   auth: z.string().regex(/^[A-Za-z0-9_-]{16,32}$/),
   failurePayloadVersion: z.number().int().optional().catch(undefined),
+  // A phone app from before this shows an alert it does not know as a finished turn.
+  stuckAlerts: z.literal(true).optional().catch(undefined),
   // Echoed in task review notices so a tap is bound to this pairing.
   quotaPairedAt: z.number().int().nonnegative().optional(),
   taskReviewPairedAt: z.number().int().nonnegative().optional().catch(undefined)
@@ -150,6 +171,22 @@ export const MobileBridgeAddress = z.string().trim().refine((address) => {
   const port = match?.[2] === undefined ? MOBILE_BRIDGE_DEFAULT_PORT : Number(match[2])
   return MobileExtraHost.safeParse(host).success && !host.includes(':') && port >= 1 && port <= 65535
 }, 'a host name or an IPv4 address, with :port if not 7830')
+
+// An invitation to a bridge, pasted after its address as `host:port#<invitation>`: a payload and
+// an issuer's Ed25519 signature, each base64url, joined by a dot.
+export const MobileBridgeToken = z.string().max(600).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$/)
+
+// A bridge's shared code, pasted after its address as `host:port#code.<code>`.
+export const MobileBridgeCode = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/)
+
+// What the user pasted, as the address and the invitation or code after `#`, if any. An invitation
+// starts with the base64url of `{"v":1`, so never with `code.`.
+export function splitBridgeAddress(text: string): { address: string; token?: string; code?: string } {
+  const [address = '', ...rest] = text.trim().split('#')
+  const after = rest.join('#').trim()
+  if (!after) return { address: address.trim() }
+  return after.startsWith('code.') ? { address: address.trim(), code: after.slice(5) } : { address: address.trim(), token: after }
+}
 
 export const MOBILE_RELAY_DEFAULT_PORT = 51820
 export const MobileRelayServer = z.object({
@@ -241,6 +278,7 @@ export function decodeChatLink(text: string): MobileChatLink | null {
 
 // What a phone said of itself in the handshake's last message; shown, never trusted.
 export const MobileHello = z.object({
+  reads: z.array(z.string().max(100)).max(100).optional(),
   name: z.string().trim().min(1).max(100).catch('Phone'),
   platform: MobilePlatform,
   app: z.string().max(50).catch('')

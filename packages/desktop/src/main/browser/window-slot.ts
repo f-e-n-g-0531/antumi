@@ -1,6 +1,6 @@
 import type { Rectangle } from 'electron'
 import type { BrowserViewport } from '@antumi/protocol'
-import { fitViewport } from './viewport'
+import { fitViewport, viewportScale } from './viewport'
 import type { ShortcutSettings } from '../../shared/keyboard-shortcuts'
 
 // The slice of a window the slot needs. A browser tab is a native view, so it can sit in only one
@@ -8,15 +8,20 @@ import type { ShortcutSettings } from '../../shared/keyboard-shortcuts'
 interface HostView {
   setBounds(bounds: Rectangle): void
   setVisible(visible: boolean): void
+  // Only the browser's own view carries a webContents; the fake views a test builds may not.
+  webContents?: { capturePage(rect?: Rectangle): Promise<{ isEmpty(): boolean; toJPEG(quality: number): Buffer }> }
 }
 export interface SlotWindow {
   isDestroyed(): boolean
+  isVisible(): boolean
+  isMinimized(): boolean
   contentView: {
     children: readonly HostView[]
     addChildView(view: HostView): void
     removeChildView(view: HostView): void
   }
   webContents: {
+    isDestroyed(): boolean
     send(channel: string, payload: unknown): void
     focus(): void
   }
@@ -31,7 +36,12 @@ export interface SlotWindow {
 // hidden page's are: a view out of every window counts as on show and runs them at full rate. One
 // the agent works in leaves the window for that while, since its clicks wait on a page that paints;
 // so does the tab on show while a menu or dialog covers the panel, which it must not paint over.
+// That is macOS only. Elsewhere a view out of every window has nothing to paint with and never
+// acknowledges a mouse event (#442), so the agent's tab stays hidden in the window, unthrottled,
+// which paints there but only when asked: on macOS that makes every action wait a second or so.
 export class WindowSlot {
+  constructor(private readonly paintsOutOfWindow = process.platform === 'darwin') {}
+
   private main: SlotWindow | null = null
   private host: SlotWindow | null = null
   private shown: { tabId: string; view: HostView; viewport: BrowserViewport | null } | null = null
@@ -42,6 +52,17 @@ export class WindowSlot {
   private readonly views = new Set<HostView>()
   private readonly awake = new Set<HostView>()
   private panelShortcuts: ShortcutSettings = { version: 1 }
+  private viewportScaleListener: ((tabId: string, scale: number) => void) | null = null
+
+  onViewportScale(listener: ((tabId: string, scale: number) => void) | null): void {
+    this.viewportScaleListener = listener
+  }
+
+  viewportScaleOf(tabId: string, viewport: BrowserViewport | null = this.shown?.tabId === tabId ? this.shown.viewport : null): number {
+    if (!viewport || !this.host || this.host.isDestroyed() || this.shown?.tabId !== tabId) return 1
+    const bounds = this.boundsOf.get(this.host)
+    return bounds ? viewportScale(bounds, viewport) : 1
+  }
 
   setPanelShortcuts(settings: ShortcutSettings): void {
     this.panelShortcuts = settings
@@ -104,6 +125,24 @@ export class WindowSlot {
     else this.place()
   }
 
+  // A still picture of the tab on show, for the app to keep behind a dialog that hides the native
+  // view. Null when this slot is not showing that view, or the view cannot be captured.
+  async snapshot(owner: SlotWindow): Promise<{ tabId: string; image: string } | null> {
+    if (this.host !== owner || !this.shown) return null
+    const { tabId, view } = this.shown
+    if (!view.webContents) return null
+    try {
+      const bounds = this.boundsOf.get(owner)
+      const fitted = bounds && this.shown.viewport ? fitViewport(bounds, this.shown.viewport) : null
+      const rect = fitted && fitted.width > 0 && fitted.height > 0 ? { x: 0, y: 0, width: fitted.width, height: fitted.height } : undefined
+      const image = await view.webContents.capturePage(rect)
+      if (image.isEmpty()) return null
+      return { tabId, image: `data:image/jpeg;base64,${image.toJPEG(80).toString('base64')}` }
+    } catch {
+      return null
+    }
+  }
+
   rest(view: HostView): void {
     this.views.add(view)
     this.awake.delete(view)
@@ -113,7 +152,7 @@ export class WindowSlot {
 
   wake(view: HostView): void {
     this.awake.add(view)
-    if (this.shown?.view !== view || this.occluded) this.free(view)
+    if (this.freed(view) && (this.shown?.view !== view || this.occluded)) this.free(view)
   }
 
   // Its tab went: the view is no window's to hold.
@@ -135,15 +174,28 @@ export class WindowSlot {
     return this.shown?.tabId ?? null
   }
 
+  // The tab on the user's screen now: none while its window is hidden, minimised or under a dialog.
+  visibleTabId(): string | null {
+    const { host } = this
+    if (!host || host.isDestroyed() || !host.isVisible() || host.isMinimized() || this.occluded) return null
+    return this.shownTabId()
+  }
+
   // The page's focus stays with the window that shows it. Shortcuts that drive the app go to the
   // main window, which still has the chat.
   sendToRenderer(channel: string, payload: unknown): void {
-    const target = channel === 'antumi:browser-focused' ? (this.host ?? this.main) : (this.main ?? this.host)
+    const target = channel === 'antumi:browser-focused'
+      ? this.live(this.host ?? this.main)
+      : (this.live(this.main) ?? this.live(this.host))
     target?.webContents.send(channel, payload)
   }
 
   focusApp(): void {
-    ;(this.host ?? this.main)?.webContents.focus()
+    this.live(this.host ?? this.main)?.webContents.focus()
+  }
+
+  private live(window: SlotWindow | null): SlotWindow | null {
+    return window && !window.isDestroyed() && !window.webContents.isDestroyed() ? window : null
   }
 
   private place(): void {
@@ -157,22 +209,29 @@ export class WindowSlot {
     }
     shown.view.setBounds(fitViewport(bounds, shown.viewport))
     shown.view.setVisible(true)
+    if (shown.viewport && bounds.width > 0 && bounds.height > 0) {
+      this.viewportScaleListener?.(shown.tabId, viewportScale(bounds, shown.viewport))
+    }
   }
 
   private takeDown(): void {
     const { host, shown } = this
-    if (!host || host.isDestroyed() || !shown) return
+    if (!shown) return
     shown.view.setVisible(false)
-    if (host.contentView.children.includes(shown.view)) host.contentView.removeChildView(shown.view)
-    if (this.awake.has(shown.view)) this.free(shown.view)
+    if (host && !host.isDestroyed() && host.contentView.children.includes(shown.view)) host.contentView.removeChildView(shown.view)
+    if (this.freed(shown.view)) this.free(shown.view)
     else this.park(shown.view)
   }
 
   private park(view: HostView): void {
     const { main } = this
-    if (!main || main.isDestroyed() || !this.views.has(view) || this.awake.has(view)) return
+    if (!main || main.isDestroyed() || !this.views.has(view) || this.freed(view)) return
     view.setVisible(false)
     if (!main.contentView.children.includes(view)) main.contentView.addChildView(view)
+  }
+
+  private freed(view: HostView): boolean {
+    return this.paintsOutOfWindow && this.awake.has(view)
   }
 
   private free(view: HostView): void {

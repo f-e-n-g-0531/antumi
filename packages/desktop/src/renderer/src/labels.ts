@@ -1,5 +1,7 @@
-import { getLocale, localized, t } from './i18n'
+import { HERE, type HostPlace } from './host-place'
+import { getLanguage, getLocale, localized, t } from './i18n'
 import { MAX_MEMORY_CHARS, MAX_PENDING_MEMORIES, agentDescriptor, type AgentKind, type ChannelProfileBlocker, type MemoryOrigin, type PullRequestBlocker, type PullRequestEligibility, type PullRequestFailure, type PullRequestHostKind, type PullRequestProblem, type SourceFailure, type SourceProblem, type TaskStatus } from '@antumi/protocol'
+import { labelValue, parenthesized } from './text-punctuation'
 
 export const STATUS_LABEL: Record<TaskStatus, string> = localized(() => ({
   pending: t('labels.pending'),
@@ -19,6 +21,12 @@ export const STATUS_HINT: Record<TaskStatus, string> = localized(() => ({
 
 export function agentLabel(kind: AgentKind): string {
   return agentDescriptor(kind, getLocale()).label
+}
+
+// For a card with room for a few letters; the full label goes in its tooltip.
+export function agentShortLabel(kind: AgentKind): string {
+  const descriptor = agentDescriptor(kind, getLocale())
+  return descriptor.shortLabel ?? descriptor.label
 }
 
 // Who wrote an entry of an agent's memory: the agent, the user, or the conversation that called it.
@@ -47,7 +55,7 @@ const SOURCE_FAILURES_WITH_DETAIL: readonly SourceFailure[] = ['invalid-settings
 
 export function sourceProblemText(problem: SourceProblem): string {
   const text = SOURCE_FAILURE_TEXT[problem.code]
-  return SOURCE_FAILURES_WITH_DETAIL.includes(problem.code) ? `${text}（${problem.message}）` : text
+  return SOURCE_FAILURES_WITH_DETAIL.includes(problem.code) ? `${text}${parenthesized(problem.message)}` : text
 }
 
 const PULL_REQUEST_FAILURE_TEXT: Record<PullRequestFailure, string> = localized(() => ({
@@ -66,16 +74,23 @@ const GITLAB_FAILURE_TEXT: Record<PullRequestFailure, string> = localized(() => 
   'request-failed': t('PullRequest.problem.requestFailedGitlab')
 }))
 
+const CNB_FAILURE_TEXT: Record<PullRequestFailure, string> = localized(() => ({
+  'auth-failed': t('PullRequest.problem.authFailedCnb'),
+  forbidden: t('PullRequest.problem.forbiddenCnb'),
+  'not-found': t('PullRequest.problem.notFoundCnb'),
+  'rate-limited': t('PullRequest.problem.rateLimitedCnb'),
+  'request-failed': t('PullRequest.problem.requestFailedCnb')
+}))
+
 // The host's own words say what it refused; what the network did stands on its own.
 export function pullRequestProblemText(problem: PullRequestProblem, host?: PullRequestHostKind): string {
-  const text = (host === 'gitlab' ? GITLAB_FAILURE_TEXT : PULL_REQUEST_FAILURE_TEXT)[problem.code]
-  return problem.code === 'forbidden' || problem.code === 'request-failed' ? `${text}（${problem.message}）` : text
+  const text = (host === 'cnb' ? CNB_FAILURE_TEXT : host === 'gitlab' ? GITLAB_FAILURE_TEXT : PULL_REQUEST_FAILURE_TEXT)[problem.code]
+  return problem.code === 'forbidden' || problem.code === 'request-failed' ? `${text}${parenthesized(problem.message)}` : text
 }
 
-const PULL_REQUEST_BLOCKER_TEXT: Record<Exclude<PullRequestBlocker, 'base-missing'>, string> = localized(() => ({
+const PULL_REQUEST_BLOCKER_TEXT: Record<Exclude<PullRequestBlocker, 'base-missing' | 'auth'>, string> = localized(() => ({
   'not-github': t('PullRequest.blocker.notGithub'),
   'detached-head': t('PullRequest.blocker.detachedHead'),
-  auth: t('PullRequest.blocker.auth'),
   'head-is-default': t('PullRequest.blocker.headIsDefault'),
   'existing-pr': t('PullRequest.blocker.existingPr'),
   dirty: t('PullRequest.blocker.dirty'),
@@ -85,20 +100,46 @@ const PULL_REQUEST_BLOCKER_TEXT: Record<Exclude<PullRequestBlocker, 'base-missin
 // Why the branch cannot have a pull request opened, or what is done instead: a start branch
 // missing from the remote names the default branch taken in its place. gitlab: core opens merge
 // requests on GitLab too (pull-requests-gitlab), so "not on GitHub" is not the whole of it.
-export function pullRequestBlockerText(eligibility: Pick<PullRequestEligibility, 'blocker' | 'base' | 'baseFallback'> & Partial<Pick<PullRequestEligibility, 'repo'>>, { gitlab = false }: { gitlab?: boolean } = {}): string {
+export function pullRequestBlockerText(eligibility: Pick<PullRequestEligibility, 'blocker' | 'base' | 'baseFallback'> & Partial<Pick<PullRequestEligibility, 'repo'>>, { gitlab = false, cnb = false, at = HERE }: { gitlab?: boolean; cnb?: boolean; at?: HostPlace } = {}): string {
   if (eligibility.blocker === null) return ''
   if (eligibility.blocker === 'base-missing') return t('PullRequest.blocker.baseMissing', { base: eligibility.base ?? '', fallback: eligibility.baseFallback ?? '' })
   const onGitLab = eligibility.repo?.host === 'gitlab'
+  if (eligibility.blocker === 'not-github' && cnb) return t('PullRequest.blocker.notHostedCnb')
+  if (eligibility.blocker === 'auth' && eligibility.repo?.host === 'cnb') return t('PullRequest.blocker.authCnb')
   if (eligibility.blocker === 'not-github' && gitlab) return t('PullRequest.blocker.notHosted')
-  if (eligibility.blocker === 'auth' && onGitLab) return t('PullRequest.blocker.authGitlab')
+  if (eligibility.blocker === 'auth') return onGitLab ? t('PullRequest.blocker.authGitlab', at) : t('PullRequest.blocker.auth', at)
   if (eligibility.blocker === 'existing-pr' && onGitLab) return t('PullRequest.blocker.existingMr')
   return PULL_REQUEST_BLOCKER_TEXT[eligibility.blocker]
 }
 
 const REASON_TEXT: Record<string, string> = localized(() => ({
-  'dsh-cli-missing': t('Readiness.missing'),
+  'plugins-unreadable': t('PluginRecords.refused'),
+  'plugins-all-off': t('PluginSettings.refusedAllOff'),
+  'checkin-stale': t('PluginCheckin.stale'),
+  'checkin-account': t('PluginCheckin.identity'),
+  'checkin-off': t('PluginCheckin.turnedOff'),
+  'checkin-unavailable': t('PluginCheckin.gone'),
+  'webhook-limit': t('Webhook.limit'),
+  'webhook-storage': t('Webhook.storage'),
+  'webhook-url': t('Webhook.invalid'),
+  'webhook-secret': t('Webhook.invalidSecret'),
+  'webhook-paused': t('Webhook.paused'),
+  'webhook-missing': t('Webhook.missing'),
+  'webhook-unavailable': t('Webhook.missing'),
+  'markdown-url-invalid': t('AgentMarkdown.urlInvalid'),
+  'markdown-url-not-file': t('AgentMarkdown.urlNotFile'),
+  'markdown-url-too-large': t('AgentMarkdown.tooLarge'),
+  'markdown-url-not-text': t('AgentMarkdown.urlNotText'),
+  'markdown-folder-invalid': t('AgentMarkdown.folderInvalid'),
+  'markdown-folder-rate-limited': t('AgentMarkdown.folderRateLimited'),
+  'markdown-folder-not-found': t('AgentMarkdown.folderNotFound'),
+  'chat-catalog-empty': t('labels.chatCatalogEmpty'),
+  'dsh-catalog-empty': t('labels.dshCatalogEmpty'),
+  'dsh-catalog-no-api-key': t('labels.dshCatalogNoApiKey'),
+  'dsh-cli-missing': t('Readiness.state.missing'),
   'dsh-standalone-cli-required': t('environmentText.standaloneCliRequired'),
-  'dsh-version-probe-failed': t('Readiness.probe-failed'),
+  'dsh-version-probe-failed': t('Readiness.state.probe-failed'),
+  'dsh-pnpm-store-mismatch': t('labels.dshPnpmStoreMismatch'),
   'dsh-runtime-install-failed': t('labels.dshRuntimeInstallFailed'),
   'dsh-runtime-missing': t('labels.dshRuntimeMissing'),
   'squad-read-only-unsupported': t('squad.readOnlyUnsupported'),
@@ -120,9 +161,15 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   ...Object.fromEntries(Object.entries(SOURCE_FAILURE_TEXT).map(([code, text]) => [`source-${code}`, text])),
   ...Object.fromEntries(Object.entries(PULL_REQUEST_FAILURE_TEXT).map(([code, text]) => [`pull-request-${code}`, text])),
   ...Object.fromEntries(Object.entries(PULL_REQUEST_BLOCKER_TEXT).map(([code, text]) => [`pull-request-${code}`, text])),
+  'pull-request-draft-unsupported': t('PullRequest.draftUnsupportedCnb'),
   'pull-request-not-github': t('PullRequest.blocker.notHosted'),
   'pull-request-base-missing': t('PullRequest.blocker.baseMissingShort'),
   'pull-requests-unavailable': t('PullRequest.unavailable'),
+  'pull-request-not-here': t('PullRequest.notHere'),
+  'pull-request-link-elsewhere': t('PullRequest.linkElsewhere'),
+  'pull-request-watch-unavailable': t('PullRequest.watch.unavailable'),
+  'pull-request-watched-elsewhere': t('PullRequest.watch.elsewhere'),
+  'pull-request-push-elsewhere': t('PullRequest.watch.pushElsewhere'),
   'source-already-imported': t('labels.thisIssueHasAlreadyBeenImportedAsA'),
   'attachment-not-text': t('DiscussionAttachments.invalidText'),
   'attachment-not-image': t('labels.onlyPngJpegGifAndWebpImagesAre'),
@@ -159,6 +206,7 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'task-active': t('labels.taskIsNotCompletedOrCancelled'),
   'conversation-open': t('labels.conversationInUseArchiveOrDeleteBeforeCleaning'),
   'delegation-open': t('labels.delegationOpen'),
+  'delegation-running': t('labels.delegationRunning'),
   'delegation-dirty': t('labels.delegationDirty'),
   'delegation-worktree-unavailable': t('labels.delegationWorktreeUnavailable'),
   'worktree-root-unsupported': t('labels.worktreeRootUnsupported'),
@@ -168,11 +216,31 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'agent-call-redirect-not-running': t('labels.redirectNotRunning'),
   'agent-call-redirect-read-only': t('labels.redirectReadOnly'),
   'agent-call-redirect-parent-gone': t('labels.redirectParentGone'),
+  'agent-call-follow-up-open': t('labels.followUpOpen'),
+  'agent-call-follow-up-stopped': t('labels.followUpStopped'),
+  'agent-call-follow-up-worktree-stopped': t('labels.followUpWorktreeStopped'),
+  'agent-call-follow-up-undelivered': t('labels.followUpUndelivered'),
+  'agent-call-follow-up-parent-gone': t('labels.followUpParentGone'),
+  'agent-call-follow-up-cannot-delegate': t('labels.followUpCannotDelegate'),
+  'agent-call-follow-up-member-gone': t('labels.followUpMemberGone'),
+  'agent-call-follow-up-agent-gone': t('labels.followUpAgentGone'),
+  'agent-call-follow-up-not-callable': t('labels.followUpNotCallable'),
+  'agent-call-follow-up-read-only': t('labels.followUpReadOnly'),
+  'agent-call-follow-up-agent-reads': t('labels.followUpAgentReads'),
+  'agent-call-follow-up-fenced': t('labels.followUpFenced'),
+  'agent-call-follow-up-limit': t('labels.followUpLimit'),
+  'agent-call-follow-up-moved': t('labels.followUpMoved'),
+  'agent-call-follow-up-worktree-gone': t('labels.followUpWorktreeGone'),
+  'agent-call-follow-up-worktree-merged': t('labels.followUpWorktreeMerged'),
+  'agent-call-follow-up-worktree-unclear': t('labels.followUpWorktreeUnclear'),
+  'agent-call-follow-up-quota': t('labels.followUpQuota'),
+  'agent-call-follow-up-full': t('labels.followUpFull'),
   'worktree-not-git': t('labels.eachProjectMustBeAGitRepositoryTo'),
   'worktree-locked': t('labels.lockedWithGitWorktreeLock'),
   'worktree-unreadable': t('labels.cannotReadItsGitStatus'),
   'worktree-dirty': t('labels.hasUncommittedChanges'),
   'worktree-alone': t('labels.hasCommitsNotReachableFromAnotherReference'),
+  'worktree-nested': t('labels.holdsOtherWorktrees'),
   'worktree-not-found': t('labels.worktreeNotFoundItMayHaveBeenDeleted'),
   'worktree-in-use': t('labels.agentIsWorkingInThisDirectory'),
   'uncommitted-changes': t('labels.commitOrStashUncommittedChangesFirst'),
@@ -199,6 +267,9 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'daemon-unavailable': t('labels.terminalDaemonIsNotRunningPnpmDevDaemon'),
   'port-process-changed': t('labels.serviceStoppedOrPortOwnershipChangedRefreshAnd'),
   'port-process-protected': t('PortsPanel.thisIsAnAgentProcessAndCannotBe'),
+  'devices-off': t('DevicePanel.off'),
+  'device-not-found': t('DevicePanel.notFound'),
+  'device-component-needed': t('DevicePanel.componentNeeded'),
   'command-not-found': t('labels.agentCommandClaudeOrCodexNotFoundInstall'),
   'command-needs-shell': t('labels.thisWindowsCommandRequiresCmdAntumiStartsAgents'),
   'opencode-upgrade-required': t('labels.openCodeUpgradeRequired'),
@@ -230,6 +301,8 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'coding-rule-native-not-found': t('labels.codingRuleNativeNotFound'),
   'coding-rule-native-too-large': t('labels.codingRuleNativeTooLarge'),
   'skills-invalid-url': t('labels.onlyHttpsGitRepositoryUrlsAreAccepted'),
+  'skills-invalid-folder': t('SkillsSettingsSection.invalidFolder'),
+  'skills-folder-unreadable': t('SkillsSettingsSection.folderUnreadable'),
   'skills-already-installed': t('labels.thisRepositoryIsAlreadyInstalled'),
   'cc-switch-not-found': t('CcSwitchImport.notFound'),
   'cc-switch-read-failed': t('CcSwitchImport.readFailed'),
@@ -238,10 +311,24 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'skills-none-found': t('labels.noUsableSkillsFoundSkillsNameSkillMd'),
   'skills-search-failed': t('labels.skillMarketSearchFailed'),
   'skills-unknown': t('labels.skillRepositoryNotFound'),
+  'skills-plugin-owned': t('labels.skillsFromPlugin'),
   'skills-nothing-to-rollback': t('labels.noVersionToRollBackTo'),
   'skills-bad-commit': t('labels.commitNotFoundInRepositoryCheckForUpdates'),
   'skills-name-conflict': t('labels.twoRepositoriesContainSkillsWithTheSameName'),
   'skills-too-large': t('labels.skillFileIsTooLarge'),
+  // What a skill written out of this conversation must pass before the library takes it in.
+  'skills-no-frontmatter': t('labels.skillNeedsFrontmatter'),
+  'skills-invalid-frontmatter': t('labels.skillFrontmatterInvalid'),
+  'skills-invalid-name': t('labels.skillNameInvalid'),
+  'skills-invalid-description': t('labels.skillDescriptionInvalid'),
+  'skills-empty-body': t('labels.skillBodyEmpty'),
+  'skills-unsafe-command': t('labels.skillCommandUnsafe'),
+  'skills-unclosed-code': t('labels.skillCodeFenceOpen'),
+  'skills-secret': t('labels.skillSecret'),
+  'skills-learned-managed': t('labels.skillLearnedManaged'),
+  'skills-not-learned': t('labels.skillNotLearned'),
+  'skills-summarize-unavailable': t('labels.skillSummarizeUnavailable'),
+  'skills-corrupt': t('labels.skillCorrupt'),
   'mcp-unavailable': t('labels.thisCoreCannotManageMcpServers'),
   'mcp-unknown': t('labels.mcpServerNotFound'),
   'mcp-name-taken': t('labels.anMcpServerWithThisNameAlreadyExists'),
@@ -252,6 +339,8 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'mcp-import-unsupported': t('labels.thisServerCannotBeImported'),
   'chat-starting': t('labels.agentIsStillStartingWaitBeforeSending'),
   'chat-busy': t('labels.agentIsStillProcessingThePreviousMessage'),
+  // The old gateway holds the last provider's key until it exits, so a switch waits for it.
+  'provider-route-busy': t('labels.previousProviderGatewayStillRunning'),
   'chat-image-too-large': t('labels.claudeCodeAcceptsImagesUpTo5mb'),
   'chat-idle': t('labels.noTurnIsCurrentlyRunning'),
   'chat-request-gone': t('labels.thisRequestIsNoLongerAwaitingAnAnswer'),
@@ -261,6 +350,7 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'browser-tab-not-found': t('labels.tabHasBeenClosed'),
   'browser-not-watching': t('labels.openThisConversationSBrowserPanelFirst'),
   'browser-user-driving': t('labels.youAreControllingThisTab'),
+  'browser-web-pages-only': t('labels.tabOfAnotherComputerOpensOnlyWebPages'),
   'browser-ref-not-found': t('labels.elementIsNoLongerOnThePage'),
   'chat-not-running': t('labels.thisConversationSAgentIsNotRunningIn'),
   'chat-session': t('labels.thisIsNotATerminalPanelShellAnd'),
@@ -296,6 +386,7 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'task-redone': t('labels.aSuccessorTaskAlreadyContinuesThisTaskIt'),
   'task-conversation': t('labels.thisConversationBelongsToATaskContinueFrom'),
   'managed-workspace': t('labels.conversationsWithoutAProjectRunInAntumiS'),
+  'worktree-conversation': t('labels.worktreeConversation'),
   'conversation-project-fixed': t('labels.conversationProjectFixed'),
   'chat-unavailable': t('labels.thisCoreDoesNotSupportChat'),
   'dependencies-unfinished': t('labels.dependenciesAreUnfinishedOnlyPlanningIsAvailable'),
@@ -336,9 +427,13 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'routine-home-read-only': t('labels.routineHomeReadOnly'),
   'routine-invalid-schedule': t('labels.recurringRuleHasNoTimeSpecified'),
   'routine-no-prompt': t('labels.routineNeedsInstructionsOrAnImage'),
+  'routine-precheck-no-project': t('labels.routinePrecheckNoProject'),
+  'precheck-not-passed': t('labels.precheckNotPassed'),
+  'precheck-unavailable': t('labels.precheckUnavailable'),
   'agent-lost': t('labels.agentExitedWithoutLeavingAResult'),
   'task-started': t('labels.taskHasAlreadyStarted'),
   'task-finished': t('labels.taskIsNoLongerRunning'),
+  'wake-archived': t('labels.conversationArchived'),
   'user-continued': t('labels.youResumedThisConversationYourself'),
   'plan-answered': t('labels.planAnsweredBeforeItsTime'),
   'agent-changed': t('labels.conversationHandedOffToAnotherAgent'),
@@ -358,16 +453,23 @@ const REASON_TEXT: Record<string, string> = localized(() => ({
   'memory-secret': t('labels.memorySecret'),
   'memory-off': t('labels.memoryOff'),
   'memory-not-found': t('labels.memoryNotFound'),
+  'memory-undone': t('labels.memoryUndone'),
+  'memory-history-not-found': t('labels.memoryHistoryNotFound'),
   'memory-forget-held': t('labels.memoryForgetHeld'),
   'memory-project-unreadable': t('labels.memoryProjectUnreadable')
 }))
 
 // Reasons whose message says what went wrong in the agent's own words, kept after the summary.
 const REASON_WITH_DETAIL: Record<string, string> = localized(() => ({
+  'markdown-url-failed': t('AgentMarkdown.urlFailed'),
+  'device-failed': t('DevicePanel.failed'),
   'channel-project-not-recent': t('labels.channelProjectNotRecent'),
   'channel-wecom-duplicate': t('labels.channelWecomDuplicate'),
+  'channel-not-connected': t('labels.channelNotConnected'),
   'channel-credential-invalid': t('labels.channelCredentialInvalid'),
   'pull-request-cut-loose-open': t('PullRequest.cutLooseOpen'),
+  // core's own words name the member.
+  'squad-member-mode-unsupported': t('squad.memberModeUnsupported'),
   'skills-none-found': t('labels.noUsableSkillsFoundSkillsNameSkillMd'),
   'skills-name-conflict': t('labels.twoRepositoriesContainSkillsWithTheSameName'),
   'skills-invalid-selection': t('labels.skillSelectionInvalid'),
@@ -376,8 +478,15 @@ const REASON_WITH_DETAIL: Record<string, string> = localized(() => ({
   'worktree-root-not-directory': t('labels.worktreeRootNotDirectory'),
   'worktree-root-in-home': t('labels.worktreeRootInHome'),
   'worktree-root-in-git': t('labels.worktreeRootInGit'),
+  'worktree-root-not-ignored': t('labels.worktreeRootNotIgnored'),
+  'worktree-root-in-worktree': t('labels.worktreeRootInWorktree'),
   'worktree-root-unwritable': t('labels.worktreeRootUnwritable'),
   'chat-start-failed': t('labels.agentCouldNotStartInChatMode'),
+  // What the agent printed, cut to a line; the rest is under 查看详情.
+  'chat-catalog-exited': t('labels.chatCatalogExited'),
+  'chat-catalog-failed': t('labels.chatCatalogFailed'),
+  'chat-catalog-spawn-failed': t('labels.chatCatalogSpawnFailed'),
+  'chat-catalog-timeout': t('labels.chatCatalogTimeout'),
   'cli-version-unreadable': t('labels.cliVersionUnreadable'),
   'chat-session-lost': t('labels.agentSOriginalSessionNoLongerExists'),
   'branch-switch-busy': t('labels.failedToSwitchBranch'),
@@ -399,12 +508,12 @@ const REASON_WITH_DETAIL: Record<string, string> = localized(() => ({
 
 export function reasonText(reason: string, fallback: string): string {
   const summary = REASON_WITH_DETAIL[reason]
-  if (summary) return fallback && fallback !== reason ? `${summary}：${fallback}` : summary
+  if (summary) return fallback && fallback !== reason ? labelValue(summary, fallback) : summary
   return REASON_TEXT[reason] ?? fallback
 }
 
 function clock(date: Date): string {
-  return date.toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit', hour12: false })
+  return date.toLocaleTimeString(getLanguage(), { hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 export function timeOfDay(ms: number): string {
@@ -414,19 +523,26 @@ export function timeOfDay(ms: number): string {
 // "9月25日 09:28": this app's timestamps are recent enough that the year is noise.
 export function dayAndTime(ms: number): string {
   const date = new Date(ms)
-  if (getLocale() === 'en') return `${date.toLocaleDateString('en', { month: 'short', day: 'numeric' })} ${clock(date)}`
-  return t('labels.dateAndTime', { value1: date.getMonth() + 1, value2: date.getDate(), value3: clock(date) })
+  return `${date.toLocaleDateString(getLanguage(), { month: 'short', day: 'numeric' })} ${clock(date)}`
+}
+
+// "12月19日 周六", "Sat, Dec 19": a day with its weekday, set apart by a space where the language
+// would run them together (Chinese writes 12月19日周六).
+export function dayWithWeekday(date: Date): string {
+  const parts = new Intl.DateTimeFormat(getLanguage(), { month: 'short', day: 'numeric', weekday: 'short' }).formatToParts(date)
+  return parts.map((part, index) => {
+    const before = parts[index - 1]
+    const touching = before !== undefined && (part.type === 'weekday' || before.type === 'weekday') && /[\p{L}\p{N}]$/u.test(before.value) && /^[\p{L}\p{N}]/u.test(part.value)
+    return touching ? ` ${part.value}` : part.value
+  }).join('')
 }
 
 // A day and time in a chat, with the year once it is not this one: a conversation can go on for
 // longer than the rest of the app's timestamps.
 export function chatDayAndTime(ms: number, now = Date.now()): string {
-  const year = new Date(ms).getFullYear()
-  if (getLocale() === 'en' && year !== new Date(now).getFullYear()) {
-    const date = new Date(ms)
-    return `${date.toLocaleDateString('en', { year: 'numeric', month: 'short', day: 'numeric' })} ${clock(date)}`
-  }
-  return year === new Date(now).getFullYear() ? dayAndTime(ms) : t('labels._2502', { year: year, value2: dayAndTime(ms) })
+  const date = new Date(ms)
+  if (date.getFullYear() === new Date(now).getFullYear()) return dayAndTime(ms)
+  return `${date.toLocaleDateString(getLanguage(), { year: 'numeric', month: 'short', day: 'numeric' })} ${clock(date)}`
 }
 
 // A chat message's time: the time alone today, and the day too before that, so a conversation

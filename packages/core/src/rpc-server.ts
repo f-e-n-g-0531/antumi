@@ -2,13 +2,19 @@ import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, WebSocket } from 'ws'
-import { ZodError } from 'zod'
+import type { ZodError } from 'zod'
 import {
+  agentDescriptor,
+  type AgentKind,
+  type Task,
   LEGACY_USAGE_WINDOW_KINDS,
   MOBILE_NOTIFICATIONS,
   RPC_ERROR,
+  RPC_MAX_FRAME_BYTES,
   mobileMayCall,
   type MobileAccess,
+  webMayCall,
+  webMayHear,
   RpcRequest,
   isRpcMethod,
   rpcSchemas,
@@ -37,13 +43,27 @@ export type Connection = {
   onClose(listener: () => void): () => void
   // A paired phone's connection, declared in system.hello by the gateway: from then on core holds
   // it to MOBILE_METHODS for this access, and sends it only MOBILE_NOTIFICATIONS.
-  mobile?: { deviceId: string; access: MobileAccess }
+  // `revoked` is set the moment its device is removed: the gateway closes the link only once the
+  // phone has its last answer, and until then core takes nothing more from it.
+  mobile?: { deviceId: string; access: MobileAccess; revoked?: boolean }
+  // A signed-in browser's connection, declared in system.hello by the web gateway: from then on core
+  // holds it to webMayCall and webMayHear. `revoked` once it is signed out: nothing more is taken from it.
+  web?: { deviceId: string; revoked?: boolean }
   // Antumi's MCP server for a locked-down conversation: it may call that conversation's tools and nothing else.
   channelTools?: { conversationId: string }
   // Ends the connection from core's side, as when its phone is revoked.
   close?(): void
   // What the client said it reads beyond the protocol version (system.hello `reads`).
   reads?: ReadonlySet<string>
+}
+
+export function readsAgent(connection: Connection, agent: AgentKind | null | undefined): boolean {
+  const required = agent && agentDescriptor(agent).clientRead
+  return !required || connection.reads?.has(required) === true
+}
+
+export function readsTask(connection: Connection, task: Pick<Task, 'agent' | 'plan'>): boolean {
+  return readsAgent(connection, task.agent) && readsAgent(connection, task.plan?.agent)
 }
 
 // Holds a connection, for good, to the tools of one conversation opened for a chat platform's
@@ -87,8 +107,19 @@ function tokenMatches(url: string | undefined, token: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
-function errorFrame(id: number | null, code: number, message: string, reason?: string): string {
-  const data = reason ? { reason } : undefined
+// Whether a system.hello says who is calling, which a browser's page may not: its gateway already has.
+function namesClient(params: unknown): boolean {
+  return typeof params === 'object' && params !== null && 'client' in params
+}
+
+// The request's own params failed their schema. A ZodError a handler throws is about data core
+// holds, not what the client sent, so it is logged as an internal error rather than echoed back.
+class InvalidParams {
+  constructor(readonly error: ZodError) {}
+}
+
+function errorFrame(id: number | null, code: number, message: string, reason?: string, payload?: unknown): string {
+  const data = reason ? { reason, ...(payload !== undefined ? { payload } : {}) } : undefined
   return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message, data } })
 }
 
@@ -96,12 +127,16 @@ export function startRpcServer(options: {
   port: number
   token: string
   handlers: RpcHandlers
+  // Tests lower it to exercise an oversized frame; the real server keeps the protocol ceiling.
+  maxPayload?: number
 }): Promise<RpcServer> {
   const { handlers, token } = options
   const connections = new Set<Connection>()
 
   function dispatch<M extends RpcMethod>(method: M, raw: unknown, connection: Connection) {
-    return handlers[method](rpcSchemas[method].params.parse(raw ?? {}), connection)
+    const params = rpcSchemas[method].params.safeParse(raw ?? {})
+    if (!params.success) throw new InvalidParams(params.error)
+    return handlers[method](params.data, connection)
   }
 
   async function handleFrame(text: string, connection: Connection): Promise<string> {
@@ -119,9 +154,18 @@ export function startRpcServer(options: {
     if (!isRpcMethod(method)) {
       return errorFrame(id, RPC_ERROR.methodNotFound, `unknown method ${method}`)
     }
+    if (connection.mobile?.revoked) {
+      return errorFrame(id, RPC_ERROR.rejected, 'This phone is no longer paired', 'mobile-revoked')
+    }
     // Before any handler: a phone's request that its device may not make never reaches one.
     if (connection.mobile && !mobileMayCall(method, connection.mobile.access)) {
       return errorFrame(id, RPC_ERROR.rejected, `${method} is not available on this phone`, 'mobile-not-allowed')
+    }
+    if (connection.web?.revoked) {
+      return errorFrame(id, RPC_ERROR.rejected, 'This browser is no longer signed in', 'web-revoked')
+    }
+    if (connection.web && (!webMayCall(method) || (method === 'system.hello' && namesClient(params)))) {
+      return errorFrame(id, RPC_ERROR.rejected, `${method} is not available in a browser`, 'web-not-allowed')
     }
     if (connection.channelTools && !CHANNEL_TOOLS_METHODS.has(method)) {
       return errorFrame(id, RPC_ERROR.rejected, `${method} is not available to a channel's tools`, 'channel-tools-only')
@@ -134,11 +178,11 @@ export function startRpcServer(options: {
       }
       return frame
     } catch (error) {
-      if (error instanceof ZodError) {
-        return errorFrame(id, RPC_ERROR.invalidParams, error.message, 'invalid-params')
+      if (error instanceof InvalidParams) {
+        return errorFrame(id, RPC_ERROR.invalidParams, error.error.message, 'invalid-params')
       }
       if (error instanceof Rejection) {
-        return errorFrame(id, RPC_ERROR.rejected, error.message, error.reason)
+        return errorFrame(id, RPC_ERROR.rejected, error.message, error.reason, error.payload)
       }
       console.error(`[antumi-core] ${method} failed`, error)
       return errorFrame(id, RPC_ERROR.internal, 'internal error')
@@ -147,10 +191,12 @@ export function startRpcServer(options: {
 
   // Loopback only, and every client must present the token from core.json:
   // any web page can open ws://127.0.0.1, so the port alone is not a boundary.
+  // The ceiling only bounds a runaway local client; a config transfer file
+  // travels as one frame and carries the user's whole home settings.
   const wss = new WebSocketServer({
     host: '127.0.0.1',
     port: options.port,
-    maxPayload: 4 * 1024 * 1024,
+    maxPayload: options.maxPayload ?? RPC_MAX_FRAME_BYTES,
     verifyClient: ({ req }: { req: IncomingMessage }) => tokenMatches(req.url, token)
   })
 
@@ -168,7 +214,8 @@ export function startRpcServer(options: {
       browsing: new Set(),
       usageKinds: new Set(LEGACY_USAGE_WINDOW_KINDS),
       notify: (name, params) => {
-        if (connection.mobile && !MOBILE_NOTIFICATIONS.has(name)) return
+        if (connection.mobile && (connection.mobile.revoked || !MOBILE_NOTIFICATIONS.has(name))) return
+        if (connection.web && (connection.web.revoked || !webMayHear(name))) return
         if (connection.channelTools) return
         const frame = JSON.stringify({ jsonrpc: '2.0', method: name, params })
         if (connection.mobile && Buffer.byteLength(frame) > MAX_FRAME_BYTES) return
@@ -184,9 +231,22 @@ export function startRpcServer(options: {
     socket.on('message', (data) => {
       void handleFrame(data.toString(), connection).then(send)
     })
+    // A frame over the ceiling makes ws emit here; without a listener the unhandled error
+    // would take core down with it. The close that follows cleans the connection up.
+    socket.on('error', (error) => {
+      console.error('[antumi-core] socket error', error)
+    })
     socket.on('close', () => {
       connections.delete(connection)
-      closeListeners.forEach((listener) => listener())
+      // One failing listener must not crash core or skip cleanup for the rest.
+      for (const listener of closeListeners) {
+        try {
+          listener()
+        } catch (error) {
+          console.error('[antumi-core] close listener failed', error)
+        }
+      }
+      closeListeners.clear()
     })
   })
 

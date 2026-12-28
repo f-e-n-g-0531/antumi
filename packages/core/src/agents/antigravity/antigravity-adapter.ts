@@ -11,12 +11,14 @@ import { antigravityAgyCliDialect, antigravityDialect, antigravityProviderDialec
 import { readAntigravityUsage } from './antigravity-usage'
 import { antigravityInstallation, antigravityServer, requireAntigravity } from './antigravity-runtime'
 import { antigravityBrowserEnv } from './antigravity-browser'
-import { AntigravityBackend, AntigravityRuntimeMode, ANTIGRAVITY_STRIPPED_ENV, activeAntigravityBackend, agyCliCommand, agyCliEnv, backendDataDir, detectAntigravityRuntime, ensureOAuthSettings, requireAgyCli, requireAgyCliInfo, setAntigravityRuntimeMode } from './antigravity-backend'
+import { AntigravityBackend, AntigravityRuntimeMode, ANTIGRAVITY_STRIPPED_ENV, activeAntigravityBackend, agyCliCommand, agyCliEnv, backendDataDir, detectAntigravityRuntime, effectiveGeminiHome, ensureOAuthSettings, requireAgyCli, requireAgyCliInfo, setAntigravityRuntimeMode } from './antigravity-backend'
 import { syncForAntigravityBackendSwitch } from './antigravity-credentials'
 import { Rejection } from '../../rejection'
 import { antigravityProviderCommand, prepareAntigravityProvider, antigravityProviderModels, antigravityProviderOptions, matchAntigravityProviderModel } from './antigravity-provider'
+import { readAntigravityTurnRequests } from './antigravity-turn-metrics'
 
 const CATALOG_TIMEOUT_MS = 60_000
+const AGY_COLD_START_RETRY_DELAYS_MS = [500, 1000, 2000] as const
 
 // The registry's Linux launch: started as root without it, the server drops to nobody.
 const args = (): string[] => process.platform === 'linux' ? ['--uid='] : []
@@ -94,6 +96,7 @@ export const antigravity: AgentAdapter = {
     ]
   },
   transcripts: antigravityTranscripts(),
+  usageTranscripts: { format: 'antigravity', home: effectiveGeminiHome },
   createDriver: (stageId, options) => new AcpDriver(options.providerModels ? antigravityProviderDialect : dialectForBackend(options.backend), stageId, options.providerModels ? antigravityProviderOptions(options) : options),
   // Antumi's MCP servers and the user's go in session/new; extra projects ride in the first
   // prompt's note, as its session takes no additional directories.
@@ -112,8 +115,8 @@ export const antigravity: AgentAdapter = {
   startTimeoutMs: 360_000,
   mcpApproval: 'antumi',
   catalog: antigravityCatalog,
-  partialStageCatalog: true,
   detect: detectAntigravityRuntime,
+  detectChecksDefaultSignIn: true,
   usage: readAntigravityUsage,
   accounts: antigravityAccounts,
   signedIn: (home) => antigravityAccountSignedIn(home),
@@ -139,13 +142,19 @@ export const antigravity: AgentAdapter = {
       }
       return { command: await requireAntigravity(), env: antigravityBrowserEnv() }
     },
-    ready: async () => {}
+    ready: async () => {},
+    startRetry: {
+      delaysMs: (launch, error) => {
+        if (launch.backend !== 'agy-cli' && !launch.provider) return undefined
+        if (error.reason !== 'chat-start-failed' || error.permanent) return undefined
+        return AGY_COLD_START_RETRY_DELAYS_MS
+      }
+    }
   },
   turns: { serialized: true, stopAfterCancel: { cancelGraceMs: 3000, termGraceMs: 2000 }, retryByRestart: true, denialAsMessage: true },
   optionsFromState: true,
-  // Both backends list its Flash models as gemini-<version>-flash, the agy CLI adding effort suffixes.
+  turnRequests: readAntigravityTurnRequests,
   driverQuick: {
-    models: [/-flash$/, /flash/],
     cleanup: async (sessionId, { backend, home }) => {
       const parsed = AntigravityBackend.safeParse(backend)
       await removeAntigravitySession(sessionId, parsed.success ? parsed.data : await activeAntigravityBackend(), home)

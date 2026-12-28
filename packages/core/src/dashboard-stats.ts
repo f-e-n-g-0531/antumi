@@ -1,4 +1,4 @@
-import { AGENT_KINDS, DASHBOARD_HISTORY_DAYS, type AgentKind, type DashboardDay, type DashboardModel, type DashboardStats, type DashboardTotals } from '@antumi/protocol'
+import { AGENT_KINDS, DASHBOARD_HISTORY_DAYS, type AgentKind, type DashboardDay, type DashboardModel, type DashboardStats, type DashboardTotals, type SmallModelTotals } from '@antumi/protocol'
 import type { AgentRun } from './agent-run-store'
 import type { TurnRow } from './chat-turn-store'
 import { median } from './median'
@@ -6,7 +6,7 @@ import { smallModelTotals, type SmallModelSummary } from './small-model-store'
 
 const DAY_MS = 86_400_000
 
-export type DashboardOptions = { range: number; timeZone: string; now: number; includeTitleCosts?: boolean; includeMemoryCosts?: boolean; includeDanmakuCosts?: boolean }
+export type DashboardOptions = { range: number; timeZone: string; now: number; includeTitleCosts?: boolean; includeMemoryCosts?: boolean; includeDanmakuCosts?: boolean; includePromptEnhanceCosts?: boolean }
 
 // A task run counts on the day it ended, when its tokens were known; one still going counts nowhere.
 // Turns are free conversations' only: a task chat's turns are its run, which counts already.
@@ -17,7 +17,7 @@ export function summarizeDashboard(runs: readonly AgentRun[], turns: readonly Tu
   const current = new Set(history.slice(-options.range))
   const previous = new Set(history.slice(-options.range * 2, -options.range))
   const ended = runs.flatMap((run) => (run.endedAt === null ? [] : [{ run, day: dayOf(run.endedAt), endedAt: run.endedAt }]))
-  const jobDays = (jobs ?? []).flatMap((job) => job.endedAt === null || (job.kind === 'title' && !options.includeTitleCosts) || (job.kind === 'memory' && !options.includeMemoryCosts) || (job.kind === 'danmaku' && !options.includeDanmakuCosts) ? [] : [{ job, day: dayOf(job.endedAt) }])
+  const jobDays = (jobs ?? []).flatMap((job) => job.endedAt === null || (job.kind === 'title' && !options.includeTitleCosts) || (job.kind === 'memory' && !options.includeMemoryCosts) || (job.kind === 'danmaku' && !options.includeDanmakuCosts) || (job.kind === 'promptEnhance' && !options.includePromptEnhanceCosts) ? [] : [{ job, day: dayOf(job.endedAt) }])
   const quick = jobDays.filter(({ job }) => job.kind !== 'helper')
   const counted = turns.map((turn) => ({ turn, day: dayOf(turn.endedAt) }))
 
@@ -58,9 +58,16 @@ export function summarizeDashboard(runs: readonly AgentRun[], turns: readonly Tu
     models: byModel(now.runs, now.turns, now.quick),
     ...(jobs ? { smallModels: {
       current: smallModelTotals(now.jobs), previous: smallModelTotals(before.jobs),
-      kinds: (['translation', 'commitMessage', 'pullRequest', 'helper', ...options.includeTitleCosts ? ['title'] as const : [], ...options.includeMemoryCosts ? ['memory'] as const : [], ...options.includeDanmakuCosts ? ['danmaku'] as const : []] as const).map((kind) => ({ kind, ...smallModelTotals(now.jobs.filter((job) => job.kind === kind)) }))
+      plugins: pluginTotals(now.jobs),
+      kinds: (['translation', 'commitMessage', 'pullRequest', 'helper', ...options.includeTitleCosts ? ['title'] as const : [], ...options.includeMemoryCosts ? ['memory'] as const : [], ...options.includeDanmakuCosts ? ['danmaku'] as const : [], ...options.includePromptEnhanceCosts ? ['promptEnhance'] as const : []] as const).map((kind) => ({ kind, ...smallModelTotals(now.jobs.filter((job) => job.kind === kind)) }))
     } } : {})
   }
+}
+
+function pluginTotals(jobs: readonly SmallModelSummary[]): Array<SmallModelTotals & { plugin: string }> {
+  const byPlugin = new Map<string, SmallModelSummary[]>()
+  for (const job of jobs) if (job.plugin) byPlugin.set(job.plugin, [...byPlugin.get(job.plugin) ?? [], job])
+  return [...byPlugin].map(([plugin, list]) => ({ plugin, ...smallModelTotals(list) }))
 }
 
 // The earliest instant summarizeDashboard can count, with a day to spare for any time zone.

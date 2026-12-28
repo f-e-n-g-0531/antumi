@@ -1,13 +1,14 @@
 import { z } from 'zod'
 import { ModelProviderId } from './model-provider-id'
-import { AgentProfile, DelegationMode } from './agent-profile'
+import { AgentProfile, AgentCallWorkspace, AgentCallWorktree } from './agent-profile'
 import { AgentKind } from './agent'
-import { agentMode, heldMode } from './agent-permissions'
+import { agentMode } from './agent-permissions'
 import { agentDescriptor } from './agents'
-import { ChatPermissionMode } from './chat'
-import { defaultStartMode, leastAskingMode } from './unattended-permission'
+import { ChatPermissionMode, COMMON_PERMISSION_MODES } from './chat'
+import { handedOutMode, modeWithin, workingMode } from './delegation-policy'
+import { agentBypassMode, defaultStartMode, restorePermissionMode, leastAskingMode } from './unattended-permission'
 
-export const SQUAD_TOOL_NAMES = { roster: 'antumi_squad_roster', dispatch: 'antumi_squad_dispatch', finish: 'antumi_squad_finish' } as const
+export const SQUAD_TOOL_NAMES = { roster: 'antumi_squad_roster', dispatch: 'antumi_squad_dispatch', steer: 'antumi_squad_steer', finish: 'antumi_squad_finish', addMember: 'antumi_squad_add_member' } as const
 
 export const SquadMember = z.object({
   profileId: z.string().uuid().nullable().optional(),
@@ -19,6 +20,7 @@ export const SquadMember = z.object({
   model: z.string().trim().min(1).max(200).nullable().default(null),
   effort: z.string().trim().min(1).max(200).nullable().default(null),
   role: z.string().trim().max(2000).default(''),
+  // Not read for the leader, who works in the team's mode.
   capability: z.enum(['readOnly', 'develop']).default('readOnly'),
   // What a develop member works in, of the modes its agent offers before a start (feature
   // squad-member-modes); none lets core pick (squadMemberMode). The leader and read-only members
@@ -27,21 +29,32 @@ export const SquadMember = z.object({
 })
 export type SquadMember = z.infer<typeof SquadMember>
 
-// A team is its lead and at least one other; the most it holds, the lead included (#278 raised it
-// from 5). A client older than the core it reads squads from refuses a team above its own limit.
+// A team is its lead and at least one other, with no upper limit: running members are held to the
+// process limits instead. A client from before (limit 8) refuses a larger team it reads from core.
 export const MIN_SQUAD_MEMBERS = 2
-export const MAX_SQUAD_MEMBERS = 8
+
+export const SquadCrest = z.enum(['atom', 'eye', 'ship', 'gear', 'code', 'hive', 'knight', 'eagle', 'castle', 'brush', 'crystal', 'spark', 'compass', 'planet', 'telescope', 'crown', 'phoenix', 'wings'])
+export type SquadCrest = z.infer<typeof SquadCrest>
+
+export const SquadBadge = z.object({
+  // Older clients still render the matching plain icon.
+  crest: SquadCrest.optional(),
+  icon: z.enum(['Rocket', 'ShieldCheck', 'Orbit', 'Zap', 'Mountain', 'Telescope', 'Gem', 'Blocks', 'Compass', 'Bot', 'Feather', 'FlaskConical', 'CodeXml', 'Cpu', 'Layers', 'Coffee', 'Sparkles', 'Globe', 'Fish', 'Waves', 'Anchor', 'Crown', 'Flame', 'Leaf']),
+  color: z.enum(['blue', 'purple', 'teal', 'orange', 'red', 'pink', 'green', 'yellow'])
+})
+export type SquadBadge = z.infer<typeof SquadBadge>
 
 export const SquadFields = z.object({
+  badge: SquadBadge.optional(),
   name: z.string().trim().min(1).max(200),
   description: z.string().trim().max(2000).default(''),
   instructions: z.string().trim().max(10000).default(''),
-  members: z.array(SquadMember).min(MIN_SQUAD_MEMBERS).max(MAX_SQUAD_MEMBERS),
+  members: z.array(SquadMember).min(MIN_SQUAD_MEMBERS),
   leaderId: z.string().uuid()
 }).superRefine((squad, ctx) => {
-  const leader = squad.members.find((member) => member.id === squad.leaderId)
-  if (!leader || leader.capability !== 'readOnly') ctx.addIssue({ code: 'custom', message: '队长必须是只读成员', params: { reason: 'squad-leader-read-only' }, path: ['leaderId'] })
-  if (!squad.members.some((member) => member.capability === 'develop')) ctx.addIssue({ code: 'custom', message: '至少需要一名开发成员', params: { reason: 'squad-developer-required' }, path: ['members'] })
+  // The leader may edit and a team need not have a developer: the user holds each to its part
+  // through the team's and members' instructions.
+  if (!squad.members.some((member) => member.id === squad.leaderId)) ctx.addIssue({ code: 'custom', message: '队长必须是团队成员', params: { reason: 'squad-leader-missing' }, path: ['leaderId'] })
   if (new Set(squad.members.map((member) => member.id)).size !== squad.members.length || new Set(squad.members.map((member) => member.name.toLowerCase())).size !== squad.members.length) ctx.addIssue({ code: 'custom', message: '成员标识和名称不能重复', params: { reason: 'squad-member-duplicate' }, path: ['members'] })
 })
 export type SquadFields = z.input<typeof SquadFields>
@@ -65,18 +78,12 @@ export function agentSupportsSquadPlanning(agent: AgentKind, backend?: string | 
   return modes.includes('plan')
 }
 
-export type SquadReadOnlyIssue = { memberId: string; memberName: string; agent: AgentKind; leader: boolean }
+export type SquadReadOnlyIssue = { memberId: string; memberName: string; agent: AgentKind }
 
+// Read-only members on an agent kind without a read-only mode. The leader is not one of them.
 export function squadReadOnlyIssues(squad: Pick<Squad, 'members' | 'leaderId'>): SquadReadOnlyIssue[] {
-  const issues: SquadReadOnlyIssue[] = []
-  for (const member of squad.members) {
-    const leader = member.id === squad.leaderId
-    if ((!leader && member.capability !== 'readOnly') || agentSupportsReadOnly(member.agent)) continue
-    const issue = { memberId: member.id, memberName: member.name, agent: member.agent, leader }
-    if (leader) issues.unshift(issue)
-    else issues.push(issue)
-  }
-  return issues
+  return squad.members.filter((member) => member.id !== squad.leaderId && member.capability === 'readOnly' && !agentSupportsReadOnly(member.agent))
+    .map((member) => ({ memberId: member.id, memberName: member.name, agent: member.agent }))
 }
 
 export const SquadWork = z.object({
@@ -90,6 +97,18 @@ export const SquadWork = z.object({
   error: z.string().nullable(),
   delivered: z.boolean(),
   retryOf: z.string().uuid().nullable().optional(),
+  // Where a develop work may edit, as the leader claimed it (feature squad-parallel-develop): works
+  // whose claims do not overlap run at once; none (or absent, from before) holds the whole worktree.
+  workspace: AgentCallWorkspace.optional(),
+  worktree: AgentCallWorktree.optional(),
+  changedFiles: z.array(z.string()).optional(),
+  changedFilesTruncated: z.boolean().optional(),
+  scope: z.array(z.string()).nullable().optional(),
+  // The user handed the failed work it retries to another agent in the same conversation (feature
+  // squad-member-handoff): its start hands the chat over from `from`, with the user's note. A saved
+  // agent's member keeps its skills and MCP servers, but for those the new agent cannot take
+  // (skippedSkills, skippedMcpServers, by name).
+  handoff: z.object({ from: AgentKind, note: z.string().max(10000), skippedSkills: z.array(z.string()).optional(), skippedMcpServers: z.array(z.string()).optional() }).optional(),
   createdAt: z.number(),
   updatedAt: z.number()
 })
@@ -102,17 +121,27 @@ export const SquadRun = z.object({
   leaderConversationId: z.string().uuid().nullable(),
   state: z.enum(['running', 'paused', 'review', 'cancelled']),
   // The team's mode: the one it was started or switched to, else its widest developer's. Its leader
-  // and read-only members work no wider (readerMode), and develop members without a mode of their
+  // and read-only members work no wider (squadReaderMode), and develop members without a mode of their
   // own in it.
   permissionMode: ChatPermissionMode,
   // What each develop member works in, by member id, settled when the run starts (feature
   // squad-member-modes), and any member's the user switched in its conversation since (feature
   // squad-member-mode-switch); absent from runs before, whose developers all work in permissionMode.
   memberModes: z.record(z.string(), ChatPermissionMode.catch('ask')).optional(),
+  // Explicit choices in this run survive a later grant. Older runs did not track them.
+  manualMemberIds: z.array(z.string()).optional(),
+  // Only advertised for an independent run the desktop user may grant in place.
+  canGrantBypass: z.boolean().optional(),
   allowBypass: z.boolean(),
   summary: z.string().nullable(),
-  openingPending: z.object({ setup: z.boolean(), worktrees: z.array(z.string()).optional(), handoffPath: z.string().nullable().optional() }).nullable().optional(),
-  delivery: z.object({ id: z.string(), workIds: z.array(z.string().uuid()), text: z.string() }).nullable().default(null),
+  openingPending: z.object({
+    setup: z.boolean(), worktrees: z.array(z.string()).optional(), handoffPath: z.string().nullable().optional(),
+    automaticSource: z.boolean().optional()
+  }).nullable().optional(),
+  delivery: z.object({
+    id: z.string(), workIds: z.array(z.string().uuid()), text: z.string(),
+    wakeRetry: z.object({ failures: z.number().int().positive(), retryAt: z.number().nullable() }).optional()
+  }).nullable().default(null),
   works: z.array(SquadWork),
   createdAt: z.number(),
   updatedAt: z.number()
@@ -125,19 +154,35 @@ export type SquadPlanRef = z.infer<typeof SquadPlanRef>
 // The modes all of a team's developers share: what a core from before squad-member-modes starts
 // and switches a team in.
 export function squadModes(squad: Pick<Squad, 'members'>, allowBypass = false): ChatPermissionMode[] {
-  return ChatPermissionMode.options.filter((mode) => mode !== 'plan' && mode !== 'readOnly' && (mode !== 'bypass' || allowBypass)
+  return COMMON_PERMISSION_MODES.filter((mode) => mode !== 'plan' && mode !== 'readOnly' && (mode !== 'bypass' || allowBypass)
     && squad.members.filter((member) => member.capability === 'develop').every((member) => agentDescriptor(member.agent).startModes.includes(mode) || (mode === 'bypass' && agentDescriptor(member.agent).capabilities.bypass)))
+}
+
+// What a squad's leader or its read-only work runs in: the run's mode, so neither asks more than a
+// developing member would, or the next one down its agent has. Read-only work is held to reading by
+// its instructions; the leader by whatever the user wrote for it.
+export function squadReaderMode(agent: AgentKind, mode: string, allowBypass: boolean): ChatPermissionMode {
+  const { startModes, capabilities } = agentDescriptor(agent)
+  return ChatPermissionMode.parse(handedOutMode({ caller: mode, allowsBypass: allowBypass, offered: [...startModes, ...(capabilities.bypass ? [agentBypassMode(agent)] : [])] }))
 }
 
 // What a team can be started or switched to as a whole: each developer without a mode of its own
 // takes it as far as its agent goes (squadMemberMode), so its developers need not share one.
 export function squadTeamModes(allowBypass = false): ChatPermissionMode[] {
-  return ChatPermissionMode.options.filter((mode) => mode !== 'plan' && mode !== 'readOnly' && (mode !== 'bypass' || allowBypass))
+  return COMMON_PERMISSION_MODES.filter((mode) => mode !== 'plan' && mode !== 'readOnly' && (mode !== 'bypass' || allowBypass))
+}
+
+// Whether a developer may work in this mode, as its agent names it (DeepSeek Harness has its own
+// names): one that edits, and everything allowed only with leave.
+export function squadTakesMode(mode: string, allowBypass = false): boolean {
+  const common = workingMode(mode)
+  return common !== null && (common !== 'bypass' || allowBypass)
 }
 
 // The team's mode where none was named: its widest developer's.
 export function squadTeamMode(memberModes: readonly ChatPermissionMode[]): ChatPermissionMode {
-  return (['bypass', 'auto', 'acceptEdits', 'ask'] as const).find((mode) => memberModes.includes(mode)) ?? 'ask'
+  const common = memberModes.map(workingMode)
+  return (['bypass', 'auto', 'acceptEdits', 'ask'] as const).find((mode) => common.includes(mode)) ?? 'ask'
 }
 
 // A develop member's own mode: the one the user set on the saved agent it is, else the one picked
@@ -148,13 +193,16 @@ export function squadMemberOwnMode(member: Pick<SquadMember, 'permissionMode' | 
 
 // What a develop member works in, the first of: its own mode; the team's (named by a client from
 // before members had modes, or by the conversation that handed the team out); either one as far as
-// its agent goes, never wider. Else the one its agent asks least in, else asking.
+// its agent goes (modeWithin). With neither, the one its agent asks least in, else asking.
 // offered: the modes its agent starts in where it runs, bypass only with leave.
 export function squadMemberMode(member: Pick<SquadMember, 'agent' | 'permissionMode' | 'profile'>, offered: readonly ChatPermissionMode[], team?: ChatPermissionMode | null): ChatPermissionMode {
   for (const mode of [squadMemberOwnMode(member), team]) {
-    const named = DelegationMode.safeParse(mode)
-    const held = named.success ? heldMode({ delegationMode: named.data }, offered) : null
-    if (held) return held
+    const common = mode ? workingMode(mode) : null
+    if (!mode || !common) continue
+    const native = restorePermissionMode(member.agent, mode)
+    if (offered.includes(native)) return native
+    const within = modeWithin(common, offered)
+    if (within) return within
   }
   return leastAskingMode(member.agent, offered) ?? (offered.includes('ask') ? 'ask' : defaultStartMode(member.agent, offered))
 }

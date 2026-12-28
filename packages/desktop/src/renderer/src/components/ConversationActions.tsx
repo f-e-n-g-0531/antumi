@@ -1,34 +1,46 @@
 import { editAgentProfile, openAgentProfile } from './AgentProfiles'
 import { t } from '../i18n'
-import { agentDescriptor, canReuseConversation, ChatPermissionMode, type AgentKind, type ChatReference, type ChatImage, type ChatItem, type Conversation } from '@antumi/protocol'
-import { openBeside, openConversationDraft, perform, readsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, selectTask, showView, useConversationArchiveSupported, useConversationPinSupported, useCore } from '../core-store'
+import { agentDescriptor, canReuseConversation, ChatPermissionMode, conversationCrashed, conversationLink, holdsPullRequests, isHelper, isLocked, MAX_TASK_REPOS, shortTaskId, withoutAddedContext, type AgentKind, type ChatReference, type ChatImage, type ChatItem, type Conversation, type RpcConnection, type RpcResult, type Terminal } from '@antumi/protocol'
+import { loadAgentProfiles, openBeside, openConversationDraft, perform, readsByInstruction, reusableAgentAccount, reusableAgentProfile, selectConversation, selectTask, showView, stopTerminals, useConversationArchiveSupported, useConversationPinSupported, useCore, useHostKey } from '../core-store'
+import { showError, useWindow } from '../window-store'
 import { performStart } from '../start-report'
 import { proposeHandoff } from '../chat-handoff'
-import { agentLabel } from '../labels'
+import { agentLabel, reasonText } from '../labels'
 import { offerDraft } from '../chat-drafts'
 import { saidText } from '../chat-state'
 import { confirmQuota } from './AgentQuota'
 import { ContextMenu, MenuItem, type MenuPoint } from './ContextMenu'
-import { ArchiveIcon, ArrowUpIcon, CopyIcon, HandoffIcon, PencilIcon, PinIcon, SplitIcon, SquadIcon, StopIcon, TrashIcon } from './icons'
+import { PluginCommandMenuItems } from './PluginCommandMenuItems'
+import { ArchiveIcon, ArrowUpIcon, BoltIcon, ContinueIcon, CopyIcon, HandoffIcon, LinkIcon, PencilIcon, PinIcon, SplitIcon, SquadIcon, StopIcon, TrashIcon } from './icons'
+import { conversationFailureKeys, dismissPetFailures } from '../pet-dismissed-failures'
 import { EMPTY_DRAFT, saveComposerDraft } from '../composer-drafts'
 import { keepInitialMessage, sendInitialMessage } from '../initial-messages'
 import { PRIMARY_KEY_LABEL } from '../shortcut-keys'
 import { currentInstalledAgents, otherInstalledAgent, useInstalledAgents } from '../installed-agents'
-import { askConfirm, askConfirmWithOption } from '../confirm-dialog'
-import { cleanAway, worktreesToOffer } from '../conversation-worktrees'
+import { askConfirm, askConfirmWithOption, askConfirmWithOptions } from '../confirm-dialog'
+import { cleanAway, worktreesToOffer, worktreesToOfferByOwner } from '../conversation-worktrees'
 import { refreshWorktrees } from '../worktree-store'
-import { usePreferences } from '../preferences'
+import { useHostPreferences } from '../host-preferences'
 import { pinAgent } from '../pinned-agents'
+import { useConversationPullRequestsSupported } from '../pull-requests'
+import { openAddPullRequest } from './AddPullRequestDialog'
 import { sourceProject } from '../project-choices'
+import { projectColorKey } from '../project-colors'
+import { projectAdditionalFolders } from '../project-settings'
+import { coreOf, hostOf } from '../hosts'
+import { onHost } from '../host-links'
+import { hostPlace } from '../host-place'
+import type { HostKey } from '../../../shared/backend-location'
 
 // Every way into a handoff ends in the conversation's composer, with the agent picked there (by
 // default the other one here), to be sent from it with whatever the user adds.
 export function beginHandoff(conversation: Conversation, agent?: AgentKind): void {
-  const state = useCore.getState()
+  const host = hostOf(conversation.id)
+  const state = coreOf(host).getState()
   const from = (conversation.taskId ? state.tasks[conversation.taskId]?.agent : null) ?? conversation.agent
-  const target = agent ?? otherInstalledAgent(from, currentInstalledAgents())
+  const target = agent ?? otherInstalledAgent(from, currentInstalledAgents(host))
   if (!target) {
-    useCore.setState({ error: t('ConversationActions.onlyWasFoundOnThisComputerInstallAnother', { value1: agentLabel(from) }) })
+    useWindow.setState({ error: t('ConversationActions.onlyWasFoundOnThisComputerInstallAnother', { ...hostPlace(host ?? 'local'), value1: agentLabel(from) }) })
     return
   }
   proposeHandoff(conversation.id, target)
@@ -39,50 +51,79 @@ export function beginHandoff(conversation: Conversation, agent?: AgentKind): voi
 }
 
 // A new conversation opens as a page its first message starts.
-export function newConversation(projects?: readonly string[]): void {
-  openConversationDraft(projects)
+export function newConversation(host: HostKey, projects?: readonly string[]): void {
+  openConversationDraft(host, projects)
 }
 
-// A project's group may lead with a chat in one of its worktrees; its ＋ starts in the project itself.
-export async function newConversationInProject(project: string): Promise<void> {
-  const { rpc } = useCore.getState()
-  newConversation([rpc ? await sourceProject(rpc, project) : project])
+// A project's group may lead with a chat in one of its worktrees; its ＋ starts in the project itself,
+// carrying any extra source folders saved for it.
+export async function newConversationInProject(host: HostKey, project: string): Promise<void> {
+  const { rpc } = coreOf(host).getState()
+  const primary = rpc ? await sourceProject(rpc, project) : project
+  const seen = new Set([projectColorKey(primary)])
+  const extras = projectAdditionalFolders(host, project).filter((folder) => {
+    const key = projectColorKey(folder)
+    if (!key || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  newConversation(host, [primary, ...extras].slice(0, MAX_TASK_REPOS))
 }
 
 export function useReuseConversationSupported(): boolean {
   return useCore((state) => state.rpc?.features.includes('conversation-configuration') ?? false)
 }
 
-export async function newConversationFrom(conversation: Conversation): Promise<void> {
+async function reusableConfiguration(conversation: Conversation) {
+  const host = hostOf(conversation.id)
   if (!canReuseConversation(conversation)) return
-  const configuration = await perform((rpc) => rpc.call('conversations.configuration', { id: conversation.id }))
-  if (!configuration) return
-  const state = useCore.getState()
+  const { rpc } = coreOf(host).getState()
+  const configuration = await perform(host, (rpc) => rpc.call('conversations.configuration', { id: conversation.id }))
+  if (!configuration || !rpc || coreOf(host).getState().rpc !== rpc) return
+  const retryingProfiles = Boolean(configuration.profileId && coreOf(host).getState().agentProfilesUnavailable)
+  if (retryingProfiles && !await loadAgentProfiles(host, rpc)) {
+    if (coreOf(host).getState().rpc === rpc) showError(t('ConversationActions.savedAgentUnavailable'))
+    return
+  }
+  const state = coreOf(host).getState()
+  if (state.rpc !== rpc) return
   const profile = reusableAgentProfile(state.agentProfiles, configuration.profileId, configuration.agent)
-  const previous = state.conversationDraftFrom
-  if (previous) saveComposerDraft(previous.key, EMPTY_DRAFT)
-  const key = `new-from:${crypto.randomUUID()}`
-  openConversationDraft(configuration.projectPaths, null, { key, title: conversation.title, configuration }, profile?.id ?? null)
+  if (retryingProfiles && !profile) {
+    showError(t('labels.profileNotFound'))
+    return
+  }
+  return { configuration, state, profile }
 }
 
-export function deferredStartSupported(): boolean {
-  return useCore.getState().rpc?.features.includes('deferred-conversation-start') ?? false
+export async function newConversationFrom(conversation: Conversation): Promise<void> {
+  const host = hostOf(conversation.id)
+  const reusable = await reusableConfiguration(conversation)
+  if (!reusable) return
+  const { configuration, profile } = reusable
+  const previous = useWindow.getState().conversationDraftFrom
+  if (previous) saveComposerDraft(previous.key, EMPTY_DRAFT)
+  const key = `new-from:${crypto.randomUUID()}`
+  openConversationDraft(host, configuration.projectPaths, null, { key, title: conversation.title, configuration }, profile?.id ?? null)
+}
+
+export function deferredStartSupported(host: HostKey | null): boolean {
+  return coreOf(host).getState().rpc?.features.includes('deferred-conversation-start') ?? false
 }
 
 // A conversation core just made, opened on its first message. Created with deferStart, it shows
 // the message at once while the agent starts; an older core started it already. Resolves whether
 // the message is in its hands, so the input it came from knows to clear.
-export async function openWithFirstMessage(created: Conversation, text: string, images: readonly ChatImage[], deferred: boolean, references?: ChatReference[]): Promise<boolean> {
-  const { rpc } = useCore.getState()
+export async function openWithFirstMessage(host: HostKey | null, created: Conversation, text: string, images: readonly ChatImage[], deferred: boolean, references?: ChatReference[]): Promise<boolean> {
+  const { rpc } = coreOf(host).getState()
   if (deferred && rpc) {
     keepInitialMessage(created.id, text, images, references)
-    useCore.setState((state) => ({ conversations: { ...state.conversations, [created.id]: created } }))
+    coreOf(host).setState((state) => ({ conversations: { ...state.conversations, [created.id]: created } }))
     selectConversation(created.id)
-    void sendInitialMessage(created.id, rpc)
+    void sendInitialMessage(host, created.id, rpc)
     return true
   }
   const ids = images.map((image) => image.id)
-  const sent = await perform((rpc) => rpc.call('conversations.send', { id: created.id, text, ...(rpc.features.includes('chat-references') ? { references } : {}), ...(ids.length ? { images: ids } : {}) }))
+  const sent = await perform(host, (rpc) => rpc.call('conversations.send', { id: created.id, text, ...(rpc.features.includes('chat-references') ? { references } : {}), ...(ids.length ? { images: ids } : {}) }))
   selectConversation(created.id)
   return sent !== null
 }
@@ -90,91 +131,170 @@ export async function openWithFirstMessage(created: Conversation, text: string, 
 // The composer's other send: the message opens a new conversation on this one's settings, read in
 // core as the button in the header reads them, while this one keeps running.
 export async function sendToNewConversation(conversation: Conversation, text: string, images: readonly ChatImage[], references?: ChatReference[]): Promise<boolean> {
-  if (!canReuseConversation(conversation)) return false
-  const configuration = await perform((rpc) => rpc.call('conversations.configuration', { id: conversation.id }))
-  if (!configuration) return false
+  const host = hostOf(conversation.id)
+  const reusable = await reusableConfiguration(conversation)
+  if (!reusable) return false
+  const { configuration, profile, state } = reusable
   const { agent, projectPaths } = configuration
-  const state = useCore.getState()
-  const profile = reusableAgentProfile(state.agentProfiles, configuration.profileId, agent)
   const modelProvider = profile ? profile.modelProvider ?? null : configuration.modelProvider ?? null
   const providerChanged = Boolean(profile && (profile.modelProvider ?? null) !== (configuration.modelProvider ?? null))
   const model = providerChanged ? profile?.model ?? null : configuration.model
   const effort = providerChanged ? profile?.effort ?? null : configuration.effort
   const account = reusableAgentAccount(state.accounts, agent, configuration.account, modelProvider)
   // A start on a provider spends its plan, not the agent's own quota.
-  if (!modelProvider && !await confirmQuota(agent)) return false
-  const options = useCore.getState().rpc?.features.includes('chat-options') ?? false
+  if (!modelProvider && !await confirmQuota(host, agent, model, account)) return false
+  const options = coreOf(host).getState().rpc?.features.includes('chat-options') ?? false
   const mode = ChatPermissionMode.safeParse(configuration.permissionMode)
   // An older core fences one that only reads in its agent's read-only mode; a newer one tells it.
   const fenced = profile?.capability === 'readOnly' && !readsByInstruction(state.rpc?.features)
   const permissionMode = fenced ? agentDescriptor(agent).readOnlyMode : mode.success ? mode.data : undefined
-  const deferred = deferredStartSupported()
-  const created = await perform((rpc) => rpc.call('conversations.create', {
-    agent,
-    projectPaths,
-    ...(deferred ? { deferStart: true, ...(rpc.features.includes('deferred-workspace') ? { deferWorkspace: true } : {}) } : {}),
-    ...startOptions(),
-    ...(options ? { ...(permissionMode ? { permissionMode } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : {}),
-    ...(modelProvider ? { modelProvider } : {}),
-    ...(profile ? { profileId: profile.id } : {}),
-    ...(account ? { account } : {})
-  }))
-  return created ? openWithFirstMessage(created, text, images, deferred, references) : false
+  const deferred = deferredStartSupported(host)
+  const created = await perform(host, async (rpc) => {
+    const current = coreOf(host).getState()
+    if (rpc !== state.rpc || rpc !== current.rpc || (profile && current.agentProfiles[profile.id] !== profile)) return null
+    if (account && !reusableAgentAccount(current.accounts, agent, account, modelProvider)) {
+      showError(t('ConversationDraft.accountChanged'))
+      return null
+    }
+    return rpc.call('conversations.create', {
+      agent,
+      projectPaths,
+      ...(deferred ? { deferStart: true, ...(rpc.features.includes('deferred-workspace') ? { deferWorkspace: true } : {}) } : {}),
+      ...startOptions(host),
+      ...(options ? { ...(permissionMode ? { permissionMode } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : {}),
+      ...(modelProvider ? { modelProvider } : {}),
+      ...(profile ? { profileId: profile.id } : {}),
+      ...(account ? { account } : {})
+    })
+  })
+  return created ? openWithFirstMessage(host, created, text, images, deferred, references) : false
 }
 
 // A new conversation holding this one's chat up to a message, opened once core has it. A fork
 // before one of the user's messages leaves that message in the new chat's input, to change or send.
 export async function forkConversation(id: string, item: ChatItem): Promise<void> {
-  const forked = await perform((rpc) => rpc.call('conversations.fork', { id, stageId: item.stageId, itemId: item.id }))
+  const host = hostOf(id)
+  const forked = await perform(host, (rpc) => rpc.call('conversations.fork', { id, stageId: item.stageId, itemId: item.id }))
   if (!forked) return
-  if (item.kind === 'user') offerDraft(forked.id, { text: item.text, images: item.images, references: item.references })
+  // What plugins added goes, as in an edit in place: sent from the new input, it is asked afresh.
+  if (item.kind === 'user') offerDraft(forked.id, { ...withoutAddedContext(item.text, item.references), images: item.images })
   selectConversation(forked.id)
 }
 
 // What a start tells core: that it may offer bypass, which an older core does not take.
-export function startOptions(): { allowBypass?: boolean } {
-  const options = useCore.getState().rpc?.features.includes('chat-options') ?? false
+export function startOptions(host: HostKey | null): { allowBypass?: boolean } {
+  const options = coreOf(host).getState().rpc?.features.includes('chat-options') ?? false
   return options ? { allowBypass: true } : {}
 }
 
 export async function continueConversation(id: string) {
-  const agent = useCore.getState().conversations[id]?.agent
-  if (agent && !await confirmQuota(agent)) return null
-  return performStart(() => id, (rpc) => rpc.call('conversations.continue', { id, ...startOptions() }))
+  const host = hostOf(id)
+  const state = coreOf(host).getState()
+  const before = state.conversations[id]
+  const failureKeys = before ? conversationFailureKeys(before, state.workFailure) : []
+  if (before && !await confirmQuota(host, before.agent)) return null
+  const started = await performStart(host, () => id, (rpc) => rpc.call('conversations.continue', { id, ...startOptions(host) }))
+  if (started && failureKeys.length > 0) void dismissPetFailures(failureKeys)
+  return started
 }
 
 export function stopConversation(id: string) {
-  return perform((rpc) => rpc.call('conversations.stop', { id }))
+  const host = hostOf(id)
+  return perform(host, (rpc) => rpc.call('conversations.stop', { id }))
+}
+
+export function copyConversationId(conversationId: string): void {
+  void navigator.clipboard.writeText(conversationId).catch(() => {})
+}
+
+export function copyConversationLink(conversationId: string): void {
+  void navigator.clipboard.writeText(conversationLink(conversationId)).catch(() => {})
 }
 
 export function renameConversation(id: string, title: string) {
-  return perform((rpc) => rpc.call('conversations.rename', { id, title }))
+  const host = hostOf(id)
+  return perform(host, (rpc) => rpc.call('conversations.rename', { id, title }))
 }
 
 export function pinConversation(id: string, pinned: boolean) {
-  return perform((rpc) => rpc.call('conversations.setPinned', { id, pinned }))
+  const host = hostOf(id)
+  return perform(host, (rpc) => rpc.call('conversations.setPinned', { id, pinned }))
 }
 
 // Archiving one with a worktree of its own asks first, offering to clean that worktree as well:
-// archived, the work is done, and taking it out lays the worktree out again from its branch.
+// archived, the work is done, and taking it out lays the worktree out again from its branch. So
+// does one whose agent left commands running, which may be a server the user still wants.
 export async function archiveConversation(id: string, archived: boolean) {
-  const worktrees = archived ? await worktreesToOffer(id) : []
-  let clean = false
-  if (worktrees.length > 0) {
-    const answer = await askConfirmWithOption({ message: t('ConversationActions.archiveThisConversationWithItsWorktree'), confirm: t('ConversationActions.archive'), option: { label: t('ConversationActions.alsoCleanItsWorktree'), checked: true } })
-    if (!answer) return null
-    clean = answer.option
+  const host = hostOf(id)
+  // Its members are put away with it: their worktrees and commands are offered too.
+  const impact = archived ? await retireImpact(host, [id]) : null
+  // Core refuses it while delegations run; say so before asking anything.
+  if (impact && impact.runningDelegates > 0) {
+    showError(reasonText('delegation-running', ''))
+    return null
   }
-  const result = await perform((rpc) => rpc.call('conversations.setArchived', { id, archived }))
-  if (result && clean) await cleanAway(worktrees)
+  const delegates = impact?.delegates ?? []
+  const offered = archived ? await worktreesToOfferByOwner(host, [id], delegates) : { own: [], delegated: [] }
+  const worktrees = [...offered.own, ...offered.delegated]
+  const terminals = archived ? liveTerminals(host, [id, ...delegates]) : []
+  let clean = false
+  let stop = false
+  if (worktrees.length > 0 || terminals.length > 0) {
+    const options = [
+      ...(worktrees.length > 0 ? [{ label: offered.own.length > 0 ? cleanWorktreesLabel(worktrees.length) : t('ConversationActions.alsoCleanWorktrees', { count: worktrees.length }), checked: true }] : []),
+      ...(terminals.length > 0 ? [{ label: t('ConversationActions.alsoStopItsTerminals', { count: terminals.length }), checked: true }] : [])
+    ]
+    // Only its own worktrees are laid out again when it is taken out; its members' are not.
+    const message = offered.own.length > 0 ? t('ConversationActions.archiveThisConversationWithItsWorktree')
+      : worktrees.length > 0 ? t('ConversationActions.archiveThisConversationWithDelegateWorktrees')
+        : t('ConversationActions.archiveThisConversationWithTerminals')
+    const ticked = await askConfirmWithOptions({ message, confirm: t('ConversationActions.archive'), options })
+    if (!ticked) return null
+    clean = worktrees.length > 0 && ticked[0] === true
+    stop = terminals.length > 0 && ticked[options.length - 1] === true
+  }
+  const result = await perform(host, (rpc) => rpc.call('conversations.setArchived', { id, archived }))
+  if (result && stop) stopTerminals(terminals)
+  if (result && clean) await cleanAway(host, worktrees)
   // Taking it out may have laid its worktrees out again.
-  else if (result && !archived) refreshWorktrees(0)
+  else if (result && !archived) refreshWorktrees(host, 0)
   return result
 }
 
-// What deleting them also deletes: the conversations they delegated to go with them.
-async function delegatesNote(ids: readonly string[]): Promise<string> {
-  const rpc = useCore.getState().rpc
+// The commands the conversations' agents started that are still running.
+function liveTerminals(host: HostKey | null, ids: readonly string[]): Terminal[] {
+  const owners = new Set(ids)
+  return coreOf(host).getState().terminals.filter((terminal) => terminal.conversationId != null && owners.has(terminal.conversationId) && !terminal.exited)
+}
+
+function cleanWorktreesLabel(count: number): string {
+  return count > 1 ? t('ConversationActions.alsoCleanWorktrees', { count }) : t('ConversationActions.alsoCleanItsWorktree')
+}
+
+// What else archiving or deleting them touches, as core counts it; null from a core too old to say.
+async function retireImpact(host: HostKey | null, ids: readonly string[]): Promise<RpcResult<'conversations.retireImpact'> | null> {
+  const rpc = coreOf(host).getState().rpc
+  if (!rpc?.features.includes('conversation-retire-impact')) return null
+  return rpc.call('conversations.retireImpact', { ids: [...ids] }).catch(() => null)
+}
+
+// What deleting them also does, a sentence a line, and the members that go with them.
+async function deleteImpact(host: HostKey | null, ids: readonly string[]): Promise<{ note: string; delegates: string[] }> {
+  const impact = await retireImpact(host, ids)
+  if (!impact) return { note: await delegatesNote(host, ids), delegates: [] }
+  const { delegates, runningDelegates, dispatched, terminals } = impact
+  const sentences = [
+    ...(delegates.length > 0 ? [t('ConversationActions.alsoDeletesItsDelegates', { count: delegates.length })] : []),
+    ...(delegates.length > 0 && runningDelegates > 0 ? [t('ConversationActions.delegatesStillRunning', { count: runningDelegates })] : []),
+    ...(terminals > 0 ? [t('ConversationActions.stopsItsTerminals', { count: terminals })] : []),
+    ...(dispatched > 0 ? [t('ConversationActions.dispatchedKeepRunning', { count: dispatched })] : [])
+  ]
+  return { note: sentences.length > 0 ? `\n\n${sentences.join('\n')}` : '', delegates }
+}
+
+// A core without retireImpact: the conversations they delegated to go with them.
+async function delegatesNote(host: HostKey | null, ids: readonly string[]): Promise<string> {
+  const rpc = coreOf(host).getState().rpc
   if (!rpc?.features.includes('agent-profiles')) return ''
   const all = await rpc.call('conversations.list', { includeTasks: true, includeDelegates: true }).catch(() => [])
   const parents = new Set(ids)
@@ -182,42 +302,81 @@ async function delegatesNote(ids: readonly string[]): Promise<string> {
   return count > 0 ? `\n\n${t('ConversationActions.alsoDeletesItsDelegates', { count })}` : ''
 }
 
-// Several at once, asked once; resolves how many went. One core refuses stops the rest, and says why.
+function byHost(ids: readonly string[]): Map<HostKey, string[]> {
+  const hosts = new Map<HostKey, string[]>()
+  for (const id of ids) {
+    const host = hostOf(id)
+    if (host) hosts.set(host, [...(hosts.get(host) ?? []), id])
+  }
+  return hosts
+}
+
+// One after another on each host, all hosts at once: one core refuses stops the rest of its own host
+// only, and each that did says why. Resolves how many went.
+async function onEachHost(ids: readonly string[], act: (rpc: RpcConnection, id: string) => Promise<unknown>, after?: (host: HostKey, done: number) => Promise<unknown>): Promise<number> {
+  const failures: string[] = []
+  const counts = await Promise.all([...byHost(ids)].map(async ([host, its]) => {
+    let done = 0
+    for (const id of its) {
+      if ((await perform(host, (rpc) => act(rpc, id), (message) => failures.push(onHost(host, message)))) === null) break
+      done++
+    }
+    await after?.(host, done)
+    return done
+  }))
+  if (failures.length > 0) showError(failures.join('\n'))
+  return counts.reduce((sum, count) => sum + count, 0)
+}
+
+// Several at once, asked once however many hosts they are on; resolves how many went.
 export async function deleteConversations(ids: readonly string[]): Promise<number> {
   if (ids.length === 0) return 0
-  const worktrees = await worktreesToOffer(...ids)
-  const delegates = await delegatesNote(ids)
-  const message = t('ConversationActions.deleteConversations', { count: ids.length }) + delegates
+  const worktrees = new Map<HostKey, string[]>()
+  const notes = await Promise.all([...byHost(ids)].map(async ([host, its]) => {
+    const { note, delegates } = await deleteImpact(host, its)
+    worktrees.set(host, await worktreesToOffer(host, its, delegates))
+    return note
+  }))
+  const message = t('ConversationActions.deleteConversations', { count: ids.length }) + notes.join('')
+  const count = [...worktrees.values()].flat().length
   let clean = false
-  if (worktrees.length > 0) {
-    const answer = await askConfirmWithOption({ message, confirm: t('ChatCommandSettings.delete'), danger: true, option: { label: t('ConversationActions.alsoCleanTheirWorktrees', { count: worktrees.length }), checked: true } })
+  if (count > 0) {
+    const answer = await askConfirmWithOption({ message, confirm: t('ChatCommandSettings.delete'), danger: true, option: { label: t('ConversationActions.alsoCleanTheirWorktrees', { count }), checked: true } })
     if (!answer) return 0
     clean = answer.option
   } else if (!await askConfirm({ message, confirm: t('ChatCommandSettings.delete'), danger: true })) {
     return 0
   }
-  let deleted = 0
-  for (const id of ids) {
-    if ((await perform((rpc) => rpc.call('conversations.delete', { id }))) === null) break
-    deleted++
-  }
-  if (deleted > 0 && clean) await cleanAway(worktrees)
-  return deleted
+  return onEachHost(ids, (rpc, id) => rpc.call('conversations.delete', { id }), async (host, deleted) => {
+    const its = worktrees.get(host) ?? []
+    if (deleted > 0 && clean && its.length > 0) await cleanAway(host, its)
+  })
+}
+
+// Several at once, asked once.
+export async function archiveConversations(ids: readonly string[]): Promise<number> {
+  if (ids.length === 0 || !await askConfirm({ message: t('ConversationActions.archiveConversations', { count: ids.length }), confirm: t('ConversationActions.archive') })) return 0
+  return onEachHost(ids, (rpc, id) => rpc.call('conversations.setArchived', { id, archived: true }))
 }
 
 export async function deleteConversation(conversation: Conversation): Promise<boolean> {
-  const worktrees = await worktreesToOffer(conversation.id)
-  const delegates = await delegatesNote([conversation.id])
+  const host = hostOf(conversation.id)
+  const { note, delegates } = await deleteImpact(host, [conversation.id])
+  const worktrees = await worktreesToOffer(host, [conversation.id], delegates)
+  const request = {
+    message: (worktrees.length > 0 ? t('ConversationActions.deleteThisConversationWithItsWorktree') : t('ConversationActions.deleteThisConversationAndItsChatHistoryProject')) + note,
+    confirm: t('ChatCommandSettings.delete'), danger: true, focusConfirm: true
+  }
   let clean = false
   if (worktrees.length > 0) {
-    const answer = await askConfirmWithOption({ message: t('ConversationActions.deleteThisConversationWithItsWorktree') + delegates, confirm: t('ChatCommandSettings.delete'), danger: true, option: { label: t('ConversationActions.alsoCleanItsWorktree'), checked: true } })
+    const answer = await askConfirmWithOption({ ...request, option: { label: cleanWorktreesLabel(worktrees.length), checked: true } })
     if (!answer) return false
     clean = answer.option
-  } else if (!await askConfirm({ message: t('ConversationActions.deleteThisConversationAndItsChatHistoryProject') + delegates, confirm: t('ChatCommandSettings.delete'), danger: true })) {
+  } else if (!await askConfirm(request)) {
     return false
   }
-  const deleted = (await perform((rpc) => rpc.call('conversations.delete', { id: conversation.id }))) !== null
-  if (deleted && clean) await cleanAway(worktrees)
+  const deleted = (await perform(host, (rpc) => rpc.call('conversations.delete', { id: conversation.id }))) !== null
+  if (deleted && clean) await cleanAway(host, worktrees)
   return deleted
 }
 
@@ -233,13 +392,17 @@ export function ConversationContextMenu({ conversation, at, onClose, onRename, o
   // Opens what it was delegated, forked or drafted from, while that is still there.
   onOpenSource?: (() => void) | null
 }) {
+  const host = useHostKey()
   const pick = (action: () => void) => () => {
     onClose()
     action()
   }
   // Offered only while another agent is installed to take the work.
   const other = otherInstalledAgent(conversation.agent, useInstalledAgents())
-  const pinnable = useConversationPinSupported() && !conversation.taskId
+  // A chat-platform conversation is changed from its agent, and a helper's title is fixed: core refuses both.
+  const locked = isLocked(conversation)
+  const helper = isHelper(conversation)
+  const pinnable = useConversationPinSupported() && !conversation.taskId && !locked
   const pinned = conversation.pinnedAt != null
   // A delegated agent's conversation goes with its caller's: it is neither put away nor handed off alone.
   const member = Boolean(conversation.parentConversationId)
@@ -247,29 +410,47 @@ export function ConversationContextMenu({ conversation, at, onClose, onRename, o
   const archived = conversation.archivedAt != null
   const busy = conversation.chat?.turn === 'running' || conversation.chat?.turn === 'awaiting'
   const profilesSupported = useCore((state) => state.rpc?.features.includes('agent-profiles') ?? false)
+  const learnedSupported = useCore((state) => state.rpc?.features.includes('skills-learned') ?? false)
   const savedProfile = useCore((state) => conversation.profile && state.agentProfiles[conversation.profile.id] ? conversation.profile.id : null)
-  const pinnedAgents = usePreferences((state) => state.pinnedAgentIds)
+  const pinnedAgents = useHostPreferences((state) => state.pinnedAgentIds)
   const profileArchived = useCore((state) => savedProfile ? state.agentProfiles[savedProfile]?.archivedAt !== null : true)
   const reusable = useReuseConversationSupported() && canReuseConversation(conversation)
-  const handoff = other && !archived && !member
+  // A saved agent and a helper keep their agent; core refuses to hand them off, so the menu does not offer it.
+  const handoff = other && !archived && !member && !conversation.profile && !helper
+  // Delegated members and group members are removed with what owns them.
+  const deletable = !member && !conversation.squadRunId
+  const pullable = useConversationPullRequestsSupported() && !archived && !conversation.taskId && holdsPullRequests(conversation)
+  const restartable = !archived && !member && !conversation.taskId && !conversation.discussionId && !conversation.squadRunId && !locked && !conversation.starting && !conversation.preparing && conversationCrashed(conversation)
   return (
     <ContextMenu at={at} label={t('ConversationActions.actionsForConversation', { value1: conversation.title })} onClose={onClose}>
       {split && <MenuItem label={split === 'right' ? t('ConversationActions.openInRightSplitPane') : t('ConversationActions.openInOtherPane')} icon={<SplitIcon />} hint={t('ConversationActions.click', { PRIMARY_KEY_LABEL: PRIMARY_KEY_LABEL })} onSelect={pick(() => openBeside(conversation.id))} />}
       {onOpenSource && <MenuItem label={t('ConversationList.openSource')} icon={<ArrowUpIcon />} onSelect={pick(onOpenSource)} />}
       {pinnable && !archived && <MenuItem label={pinned ? t('ConversationActions.unpin') : t('ConversationActions.pin')} icon={<PinIcon />} onSelect={pick(() => void pinConversation(conversation.id, !pinned))} />}
-      <MenuItem label={t('ConversationActions.rename')} icon={<PencilIcon />} onSelect={pick(onRename)} />
+      {!locked && !helper && <MenuItem label={t('ConversationActions.rename')} icon={<PencilIcon />} onSelect={pick(onRename)} />}
+      <MenuItem label={t('ConversationActions.copyConversationLink')} icon={<LinkIcon />} onSelect={pick(() => copyConversationLink(conversation.id))} />
+      <MenuItem label={t('ConversationActions.copyConversationId')} icon={<CopyIcon />} hint={`${shortTaskId(conversation.id)}…`} onSelect={pick(() => copyConversationId(conversation.id))} />
       {/* A chat with an agent the user saved leads to that agent; saving it again would only copy it
           without its skills or servers. A direct call's stand-in profile is saved nowhere: it may be. */}
-      {profilesSupported && savedProfile && <MenuItem label={t('AgentProfiles.editAgent')} icon={<SquadIcon />} onSelect={pick(() => openAgentProfile(savedProfile))} />}
-      {profilesSupported && savedProfile && !profileArchived && <MenuItem label={t(pinnedAgents.includes(savedProfile) ? 'AgentProfiles.unpinFromSidebar' : 'AgentProfiles.pinToSidebar')} icon={<PinIcon />} onSelect={pick(() => pinAgent(savedProfile, !pinnedAgents.includes(savedProfile)))} />}
-      {profilesSupported && !savedProfile && canReuseConversation(conversation) && <MenuItem label={t('AgentProfiles.saveFromConversation')} icon={<SquadIcon />} onSelect={pick(() => editAgentProfile({ name: conversation.title.slice(0, 60), agent: conversation.agent, model: conversation.chatOptions?.model ?? null, effort: conversation.chatOptions?.effort ?? null, modelProvider: conversation.modelProvider ?? null, capability: conversation.workspaceReadOnly || conversation.planOnly ? 'readOnly' : 'develop', instructions: conversation.profile?.instructions ?? '' }))} />}
-      {(reusable || handoff || conversation.sessionId) && <>
+      {profilesSupported && savedProfile && <MenuItem label={t('AgentProfiles.details')} icon={<SquadIcon />} onSelect={pick(() => openAgentProfile(host, savedProfile))} />}
+      {profilesSupported && savedProfile && !profileArchived && <MenuItem label={t(pinnedAgents.includes(savedProfile) ? 'AgentProfiles.unpinFromSidebar' : 'AgentProfiles.pinToSidebar')} icon={<PinIcon />} onSelect={pick(() => pinAgent(host, savedProfile, !pinnedAgents.includes(savedProfile)))} />}
+      {profilesSupported && !savedProfile && canReuseConversation(conversation) && <MenuItem label={t('AgentProfiles.saveFromConversation')} icon={<SquadIcon />} onSelect={pick(() => editAgentProfile(host, { name: conversation.title.slice(0, 60), agent: conversation.agent, model: conversation.chatOptions?.model ?? null, effort: conversation.chatOptions?.effort ?? null, modelProvider: conversation.modelProvider ?? null, capability: conversation.workspaceReadOnly || conversation.planOnly ? 'readOnly' : 'develop', instructions: conversation.profile?.instructions ?? '' }))} />}
+      {pullable && <MenuItem label={t('PullRequest.add')} icon={<LinkIcon />} onSelect={pick(() => openAddPullRequest(conversation.id))} />}
+      {learnedSupported && !locked && !helper && !archived && !member && !conversation.squadRunId && <MenuItem label={t('ConversationActions.summarizeToSkill')} icon={<BoltIcon />} onSelect={pick(() => { selectConversation(conversation.id); void perform(host, (rpc) => rpc.call('skills.summarizeConversation', { id: conversation.id })) })} />}
+      {(reusable || handoff || conversation.sessionId || restartable) && <>
         <div className="menu-separator" role="separator" />
         {reusable && <MenuItem label={t('ConversationActions.newWithSameConfiguration')} icon={<CopyIcon />} onSelect={pick(() => void newConversationFrom(conversation))} />}
         {handoff && <MenuItem label={t('ConversationActions.handOff')} icon={<HandoffIcon />} onSelect={pick(onHandoff)} />}
+        {restartable && (
+          <MenuItem
+            label={t('ConversationActions.restartConversation')}
+            icon={<ContinueIcon />}
+            onSelect={pick(() => void continueConversation(conversation.id))}
+          />
+        )}
         {conversation.sessionId && <MenuItem label={t('ConversationActions.stopConversation')} icon={<StopIcon />} onSelect={pick(() => void stopConversation(conversation.id))} />}
       </>}
-      <div className="menu-separator" role="separator" />
+      <PluginCommandMenuItems place="conversation" target={{ kind: 'conversation', id: conversation.id }} onClose={onClose} />
+      {(archivable || deletable) && <div className="menu-separator" role="separator" />}
       {archivable && (
         <MenuItem
           label={archived ? t('ArchivedBar.unarchive') : t('ConversationActions.archive')}
@@ -279,7 +460,7 @@ export function ConversationContextMenu({ conversation, at, onClose, onRename, o
           onSelect={pick(() => void archiveConversation(conversation.id, !archived))}
         />
       )}
-      <MenuItem label={t('ConversationActions.deleteConversation')} icon={<TrashIcon />} danger onSelect={pick(() => void deleteConversation(conversation))} />
+      {deletable && <MenuItem label={t('ConversationActions.deleteConversation')} icon={<TrashIcon />} danger onSelect={pick(() => void deleteConversation(conversation))} />}
     </ContextMenu>
   )
 }

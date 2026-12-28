@@ -1,6 +1,10 @@
 import { PROVIDER_KEY_ENV, PROVIDER_MARK_ENV, providerChatModels, type ProviderLaunch } from '../../provider-launch'
 
-export const codexProviderModels = (provider: Pick<ProviderLaunch, 'models' | 'defaultModel'>) => providerChatModels(provider, (model) => model.id)
+export const codexFastTier = { id: 'priority', name: 'Fast', description: '' }
+
+export const codexProviderModels = (provider: Pick<ProviderLaunch, 'models' | 'defaultModel'>) =>
+  providerChatModels(provider, (model) => model.id).map((model, index) =>
+    provider.models[index]?.fast ? { ...model, serviceTiers: [codexFastTier] } : model)
 
 // Codex on a provider: a model provider of its own in config overrides, under a name fixed by the
 // provider's id, so a thread resumed later finds it again. It reads the key from the variable the
@@ -10,7 +14,10 @@ export const codexProviderModels = (provider: Pick<ProviderLaunch, 'models' | 'd
 export function codexProviderLaunch(provider: ProviderLaunch, model: string | undefined): { args: string[]; env: Record<string, string> } {
   const name = `antumi-${provider.providerId}`
   const chosen = model ?? provider.defaultModel
-  const entry = { name, base_url: provider.endpoint.baseUrl, env_key: PROVIDER_KEY_ENV, wire_api: 'responses' }
+  const entry = {
+    name, base_url: provider.endpoint.baseUrl, env_key: PROVIDER_KEY_ENV, wire_api: 'responses',
+    ...(provider.codexWebSocket && { supports_websockets: true })
+  }
   const headers = Object.entries(provider.headers)
   const httpHeaders = headers.length ? `,http_headers={${headers.map(([name, value]) => `${JSON.stringify(name)}=${JSON.stringify(value)}`).join(',')}}` : ''
   const table = `{${Object.entries(entry).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(',')},requires_openai_auth=false${httpHeaders}}`

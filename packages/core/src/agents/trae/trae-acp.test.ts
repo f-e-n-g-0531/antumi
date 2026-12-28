@@ -32,6 +32,19 @@ const receive = (driver: AcpDriver, frame: unknown) => driver.apply({ dir: 'in',
 const send = (driver: AcpDriver, frame: unknown) => driver.apply({ dir: 'out', at: 99, frame })
 
 describe('TRAE CLI ACP', () => {
+  it('offers only skills with the native inline hint and sends their text verbatim', () => {
+    const driver = opened(session)
+    receive(driver, { method: 'session/update', params: { sessionId: driver.providerSessionId(), update: {
+      sessionUpdate: 'available_commands_update', availableCommands: [
+        { name: 'inspect', description: 'Review code', input: { hint: 'optional skill instructions' } },
+        { name: 'compact', description: 'Compact context' }
+      ]
+    } } })
+    expect(items(driver, 'state').at(-1)?.commands).toMatchObject([{ kind: 'skill', inline: true }, { kind: 'command' }])
+    const text = '帮我使用 $inspect 请检查'
+    expect(driver.send(text).wire).toMatchObject({ params: { prompt: [{ text }] } })
+  })
+
   it('opens a session, says it takes forms, and maps its four modes', () => {
     expect(session[0]!.frame).toMatchObject({ method: 'initialize', params: { clientCapabilities: { elicitation: { form: {} } } } })
     const driver = opened(session)
@@ -74,22 +87,23 @@ describe('TRAE CLI ACP', () => {
     ])
   })
 
-  it('asks a form question with its choices, leaves out the free-text field, and answers with the label picked', () => {
+  it('asks a form question with its choices, maps the custom free-text field, and answers with the label picked', () => {
     const driver = replay(question)
     expect(driver.failure()).toBeNull()
     const asked = items(driver, 'question')[0]!
-    expect(asked).toMatchObject({ resolution: 'answered', answers: { question_0: ['Blue'] }, questions: [{ id: 'question_0', header: 'Color', question: 'Which color?', multiSelect: false, options: [{ id: 'Red', label: 'Red' }, { id: 'Blue', label: 'Blue' }] }] })
+    expect(asked).toMatchObject({ resolution: 'answered', answers: { question_0: ['Blue'] }, questions: [{ id: 'question_0', header: 'Color', question: 'Which color?', multiSelect: false, freeTextField: 'question_0_custom', options: [{ id: 'Red', label: 'Red' }, { id: 'Blue', label: 'Blue' }] }] })
     expect(question.find((record) => record.dir === 'out' && record.frame.id === question.find((one) => one.frame.method === 'elicitation/create')?.frame.id)?.frame.result).toEqual({ action: 'accept', content: { question_0: 'Blue' } })
     expect(items(driver, 'tool')).toMatchObject([{ name: 'AskUserQuestion', status: 'done' }])
   })
 
-  it('refuses an answer the form did not offer, and declines or cancels as ACP says to', () => {
+  it('accepts custom answers via the free-text field, refuses unknown choices, and declines or cancels as ACP says to', () => {
     const driver = opened(question)
     send(driver, driver.send('ask').logged)
     receive(driver, { jsonrpc: '2.0', id: 'q1', method: 'elicitation/create', params: { mode: 'form', sessionId: '00000000-0000-7000-8000-000000000001', message: 'Which color?', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', title: 'Color', oneOf: [{ const: 'Red', title: 'Red' }, { const: 'Blue', title: 'Blue' }] }, question_0_custom: { type: 'string', title: 'Other' } } } } })
     const asked = items(driver, 'question')[0]!
-    expect(asked.questions.map((one) => one.id)).toEqual(['question_0'])
+    expect(asked.questions).toMatchObject([{ id: 'question_0', freeTextField: 'question_0_custom' }])
     expect(() => driver.respond(asked.requestId, { decision: 'allow', answers: { question_0: ['Green'] } })).toThrow()
+    expect(driver.respond(asked.requestId, { decision: 'allow', answers: { question_0_custom: ['Green'] } })).toEqual([{ jsonrpc: '2.0', id: 'q1', result: { action: 'accept', content: { question_0_custom: 'Green' } } }])
     expect(driver.respond(asked.requestId, { decision: 'deny' })).toEqual([{ jsonrpc: '2.0', id: 'q1', result: { action: 'decline' } }])
     expect(driver.interrupt()).toContainEqual({ jsonrpc: '2.0', id: 'q1', result: { action: 'cancel' } })
   })
@@ -172,5 +186,23 @@ describe('TRAE CLI ACP', () => {
       expect(items(failed, 'turn').at(-1)).toMatchObject({ state: 'failed' })
       expect(items(failed, 'usageLimit')).toHaveLength(0)
     }
+  })
+
+  // TRAE can answer a failed prompt with a bare "Internal error" and put the cause in its data.
+  it('keeps the detail of an Internal error, and takes a spent quota in its data as a usage limit', () => {
+    const stop = (data: unknown) => {
+      const driver = opened(session)
+      const prompt = driver.send('go')
+      send(driver, prompt.logged)
+      receive(driver, { jsonrpc: '2.0', id: (prompt.logged as { id: string }).id, error: { code: -32603, message: 'Internal error', data } })
+      return driver
+    }
+    const detailed = stop({ details: 'upstream model returned 502' })
+    expect(items(detailed, 'turn').at(-1)).toMatchObject({ state: 'failed', error: 'Internal error：upstream model returned 502' })
+    expect(items(detailed, 'usageLimit')).toHaveLength(0)
+    const spent = stop({ trae_error_info: 'usageLimitExceeded' })
+    expect(items(spent, 'turn').at(-1)).toMatchObject({ state: 'failed', error: 'Internal error（usageLimitExceeded）' })
+    expect(items(spent, 'usageLimit')).toMatchObject([{ status: 'waiting', resetsAt: null }])
+    expect(items(stop(undefined), 'turn').at(-1)).toMatchObject({ state: 'failed', error: 'Internal error' })
   })
 })

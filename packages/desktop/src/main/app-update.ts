@@ -13,6 +13,7 @@ const Release = z.object({
   html_url: z.string().url(),
   draft: z.boolean(),
   prerelease: z.boolean(),
+  published_at: z.string().nullish(),
   assets: z.array(Asset)
 })
 export type Release = z.infer<typeof Release>
@@ -176,7 +177,7 @@ export class AppUpdater {
     const asset = release && installerFor(release, this.options.platform, this.options.arch, this.options.linuxPackage)
     if (!release || !asset || this.busy() || this.state.status === 'checking' || !this.state.canInstall) return
     // A dialog can outlive a check or retry in another window. Its consent covers only the shown sessions.
-    if (confirmed && (this.options.platform !== 'win32' || this.state.status !== 'error' || this.state.error !== 'agents-running'
+    if (confirmed && ((this.options.platform !== 'win32' && this.options.platform !== 'darwin') || this.state.status !== 'error' || this.state.error !== 'agents-running'
       || !this.hasDownload(asset) || !confirmed.length || confirmed.length !== this.state.blockers.length
       || this.state.blockers.some((b) => !confirmed.includes(b.sessionId)))) return
     try {
@@ -290,7 +291,7 @@ export class AppUpdater {
     this.set({
       status: asset && this.hasDownload(asset) ? 'ready' : 'available',
       canInstall,
-      latest: { version: versionOf(release), notes: (release.body ?? '').slice(0, NOTES_LIMIT), page: release.html_url, download: asset?.browser_download_url ?? null }
+      latest: { version: versionOf(release), notes: (release.body ?? '').slice(0, NOTES_LIMIT), page: release.html_url, ...(release.published_at ? { publishedAt: release.published_at } : {}), download: asset?.browser_download_url ?? null }
     })
   }
 
@@ -369,6 +370,9 @@ export class AppUpdater {
     await rm(file, { force: true })
     const response = await this.options.fetch(asset.browser_download_url, { headers: { 'user-agent': `Antumi/${this.options.current}` } })
     if (!response.ok || !response.body) throw new Error('download-failed')
+    // A release read from the Atom feed has no asset size; its download response still carries one.
+    const length = Number(response.headers.get('content-length'))
+    const total = asset.size > 0 ? asset.size : Number.isFinite(length) && length > 0 ? length : 0
     const hash = createHash('sha256')
     const out = createWriteStream(file)
     let received = 0
@@ -381,7 +385,7 @@ export class AppUpdater {
         hash.update(value)
         received += value.byteLength
         if (!out.write(value)) await new Promise((resolve) => out.once('drain', resolve))
-        const progress = asset.size > 0 ? Math.min(1, received / asset.size) : 0
+        const progress = total > 0 ? Math.min(1, received / total) : 0
         if (progress - shown >= 0.01) {
           shown = progress
           this.set({ progress })

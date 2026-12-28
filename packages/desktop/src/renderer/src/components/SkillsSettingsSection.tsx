@@ -1,22 +1,33 @@
-import { t, tr } from '../i18n'
+import { getLanguage, t } from '../i18n'
 import { useId, useRef, useState, type FormEvent } from 'react'
 import { AGENT_KINDS, agentDescriptor, knowledgeBaseSkillRefs, skillRepositoryUrl, type RecommendedSkillRepo, type SkillRepo, type SkillSearchResult } from '@antumi/protocol'
 import { useEffect } from 'react'
-import { perform, useCore } from '../core-store'
+import { setChatSettings, useCore, usePerform, useHostKey } from '../core-store'
+import { useWindow } from '../window-store'
+import { canPickFolder, pickFolder } from '../desktop-bridge'
 import { agentLabel } from '../labels'
-import { Segmented, SettingsGroup } from './SettingsControls'
+import { Segmented, SettingsGroup, SettingsRow, Toggle } from './SettingsControls'
 import { SkillActivationDialog } from './SkillActivationDialog'
 import { SkillRepoSettings } from './SkillRepoSettings'
 import { SettingsEmptyState } from './SettingsEmptyState'
 import { LocalSkillsList } from './LocalSkillsList'
 import { BoltIcon } from './icons'
+import { GitInstallHint } from './GitInstallHint'
+import { useWorkbuddyPluginsTab, WORKBUDDY_PLUGINS_TAB, WorkbuddyPlugins } from './WorkbuddyPlugins'
+import { useGitMissing } from '../git-requirement'
+import { useHostPlace } from '../host-place'
 
 // Available installation routes, after the installed library.
-export type SkillAddTab = 'recommended' | 'search' | 'url'
-type SkillTab = 'installed' | 'local' | SkillAddTab
+export type SkillAddTab = 'recommended' | 'search' | 'url' | 'folder'
+type SkillTab = 'installed' | 'local' | SkillAddTab | typeof WORKBUDDY_PLUGINS_TAB
 
-export function skillAddTabs(options: { recommended: boolean; search: boolean }): SkillAddTab[] {
-  return [...(options.recommended ? ['recommended' as const] : []), ...(options.search ? ['search' as const] : []), 'url' as const]
+export function skillAddTabs(options: { recommended: boolean; search: boolean; folder: boolean }): SkillAddTab[] {
+  const tabs: SkillAddTab[] = []
+  if (options.recommended) tabs.push('recommended')
+  if (options.search) tabs.push('search')
+  tabs.push('url')
+  if (options.folder) tabs.push('folder')
+  return tabs
 }
 
 // Keep the chosen tab when it is still offered; otherwise the first one, which is the richest.
@@ -24,7 +35,8 @@ export function activeSkillAddTab(tabs: readonly SkillAddTab[], tab: SkillAddTab
   return tabs.includes(tab) ? tab : tabs[0] ?? 'url'
 }
 
-function RecommendedRow({ repo, installed, canManage, onManage }: { repo: RecommendedSkillRepo; installed: SkillRepo | undefined; canManage: boolean; onManage: (id: string) => void }) {
+function RecommendedRow({ repo, installed, canManage, blocked, onManage }: { repo: RecommendedSkillRepo; installed: SkillRepo | undefined; canManage: boolean; blocked: boolean; onManage: (id: string) => void }) {
+  const perform = usePerform()
   const [busy, setBusy] = useState(false)
   const install = async () => {
     setBusy(true)
@@ -34,9 +46,11 @@ function RecommendedRow({ repo, installed, canManage, onManage }: { repo: Recomm
     <li className="settings-skill-repo">
       <div className="settings-project">
         <span className="settings-project-name">{repo.name}</span>
-        <span className="settings-project-path mono" title={repo.url}>{repo.url}</span>
         <span className="muted">{repo.license}</span>
-        {installed ? <><span className="muted">{t('InstalledAgentsSettings.installed')}</span>{canManage && <button type="button" className="button" onClick={() => onManage(installed.id)}>{t('SkillsSettingsSection.configure')}</button>}</> : <button type="button" className="button" disabled={busy} onClick={() => void install()}>{busy ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>}
+        <span className="skill-repo-actions">
+          {installed ? <><span className="muted">{t('InstalledAgentsSettings.installed')}</span>{canManage && <button type="button" className="button" onClick={() => onManage(installed.id)}>{t('SkillsSettingsSection.configure')}</button>}</> : <button type="button" className="button" disabled={busy || blocked} onClick={() => void install()}>{busy ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>}
+        </span>
+        <span className="settings-project-path mono" title={repo.url}>{repo.url}</span>
       </div>
       <p className="settings-note">{repo.description}</p>
       <div className="settings-skill-chips">
@@ -47,7 +61,8 @@ function RecommendedRow({ repo, installed, canManage, onManage }: { repo: Recomm
 }
 
 // One skills.sh hit: the repository a skill lives in, installed over the same git path as the rest.
-function SearchRow({ result, installed, canManage, onManage }: { result: SkillSearchResult; installed: SkillRepo | undefined; canManage: boolean; onManage: (id: string) => void }) {
+function SearchRow({ result, installed, canManage, blocked, onManage }: { result: SkillSearchResult; installed: SkillRepo | undefined; canManage: boolean; blocked: boolean; onManage: (id: string) => void }) {
+  const perform = usePerform()
   const [busy, setBusy] = useState(false)
   const install = async () => {
     setBusy(true)
@@ -57,11 +72,13 @@ function SearchRow({ result, installed, canManage, onManage }: { result: SkillSe
     <li className="settings-skill-repo">
       <div className="settings-project">
         <span className="settings-project-name">{result.source}</span>
+        {result.installs > 0 && <span className="muted">{t('SkillsSettingsSection.installsCount', { value1: result.installs.toLocaleString(getLanguage()) })}</span>}
+        <span className="skill-repo-actions">
+          {installed
+            ? <><span className="muted">{t('InstalledAgentsSettings.installed')}</span>{canManage && <button type="button" className="button" onClick={() => onManage(installed.id)}>{t('SkillsSettingsSection.configure')}</button>}</>
+            : <button type="button" className="button" disabled={busy || blocked} onClick={() => void install()}>{busy ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>}
+        </span>
         <span className="settings-project-path mono" title={result.url}>{result.url}</span>
-        {result.installs > 0 && <span className="muted">{t('SkillsSettingsSection.installsCount', { value1: result.installs.toLocaleString() })}</span>}
-        {installed
-          ? <><span className="muted">{t('InstalledAgentsSettings.installed')}</span>{canManage && <button type="button" className="button" onClick={() => onManage(installed.id)}>{t('SkillsSettingsSection.configure')}</button>}</>
-          : <button type="button" className="button" disabled={busy} onClick={() => void install()}>{busy ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>}
       </div>
       {result.skills.length > 0 && (
         <div className="settings-skill-chips">
@@ -75,7 +92,8 @@ function SearchRow({ result, installed, canManage, onManage }: { result: SkillSe
 // Search skills.sh and install from its hits. The registry finds the repository; installing it
 // clones and pins the whole thing, exactly like a recommendation or a hand-typed URL. Clearing
 // drops the query and the hits, and ignores a search that was already in flight.
-function SearchMarket({ repos, canManage, onManage }: { repos: readonly SkillRepo[]; canManage: boolean; onManage: (id: string) => void }) {
+function SearchMarket({ repos, canManage, blocked, onManage }: { repos: readonly SkillRepo[]; canManage: boolean; blocked: boolean; onManage: (id: string) => void }) {
+  const perform = usePerform()
   const [query, setQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [results, setResults] = useState<SkillSearchResult[] | null>(null)
@@ -112,7 +130,7 @@ function SearchMarket({ repos, canManage, onManage }: { repos: readonly SkillRep
       <p className="settings-note">{t('SkillsSettingsSection.resultsFromSkillsShInstallsTheWholeRepository')}</p>
       {results !== null && (results.length === 0
         ? <p className="settings-empty">{t('SkillsSettingsSection.noMatchingSkillsFound')}</p>
-        : <ul className="settings-project-list">{results.map((result) => <SearchRow key={result.url} result={result} installed={installedRepo(result)} canManage={canManage} onManage={onManage} />)}</ul>)}
+        : <ul className="settings-project-list">{results.map((result) => <SearchRow key={result.url} result={result} installed={installedRepo(result)} canManage={canManage} blocked={blocked} onManage={onManage} />)}</ul>)}
     </>
   )
 }
@@ -120,16 +138,27 @@ function SearchMarket({ repos, canManage, onManage }: { repos: readonly SkillRep
 // Agent Skills Antumi installs for its agents, a card each: what is installed and pinned where,
 // what Antumi suggests that is not installed yet, and any other repository by its address.
 export function SkillsSettingsSection() {
+  const at = useHostPlace()
+  const host = useHostKey()
+  const perform = usePerform()
   const connected = useCore((s) => s.connection === 'connected')
   const searchSupported = useCore((s) => s.rpc?.features.includes('skills-search') ?? false)
   const managed = useCore((s) => s.rpc?.features.includes('skills-activation') ?? false)
   const localSupported = useCore((s) => s.rpc?.features.includes('skills-local') ?? false)
+  const folderSupported = useCore((s) => s.rpc?.features.includes('skills-import-folder') ?? false)
   const base = useCore((s) => s.chatSettings?.knowledgeBase ?? null)
   const repos = useCore((s) => s.skillRepos)
+  const productHelpEnabled = useCore((s) => s.chatSettings?.productHelpEnabled)
+  const [savingProductHelp, setSavingProductHelp] = useState(false)
+  // The library keeps every skill in git, so without it nothing can be added.
+  const gitMissing = useGitMissing()
   const [recommended, setRecommended] = useState<RecommendedSkillRepo[] | null>(null)
   const [url, setUrl] = useState('')
   const [installing, setInstalling] = useState(false)
-  const [tab, setTab] = useState<SkillTab>('installed')
+  const workbuddyPlugins = useWorkbuddyPluginsTab()
+  const requested = useWindow((s) => s.settingsSection)
+  const [tab, setTab] = useState<SkillTab>(requested === WORKBUDDY_PLUGINS_TAB ? WORKBUDDY_PLUGINS_TAB : 'installed')
+  useEffect(() => { if (requested === WORKBUDDY_PLUGINS_TAB) setTab(WORKBUDDY_PLUGINS_TAB) }, [requested])
   const [managing, setManaging] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
   const tabLabelId = useId()
@@ -137,7 +166,7 @@ export function SkillsSettingsSection() {
 
   useEffect(() => {
     if (connected) void perform((rpc) => rpc.call('skills.recommended', {})).then((found) => setRecommended(found ?? []))
-  }, [connected])
+  }, [connected, perform])
 
   const install = async (event: FormEvent) => {
     event.preventDefault()
@@ -153,28 +182,56 @@ export function SkillsSettingsSection() {
     }
   }
 
+  const importFolder = async () => {
+    setInstalling(true)
+    try {
+      const saved = await perform(async (rpc) => {
+        const path = await pickFolder(host, undefined, t('SkillsSettingsSection.chooseSkillFolder'))
+        if (!path) return null
+        return repos.find((repo) => repo.url === path) ?? rpc.call('skills.importFolder', { path })
+      })
+      if (saved) onManage(saved.id)
+    } finally {
+      setInstalling(false)
+    }
+  }
+
   if (!connected) return <p className="settings-empty">{t('ChatCommandSettings.connectToAntumiCoreToView')}</p>
   // Which agents take a bundle is the descriptors' to say.
   const takers = AGENT_KINDS.filter((kind) => agentDescriptor(kind).capabilities.skills).map(agentLabel)
   const others = AGENT_KINDS.filter((kind) => !agentDescriptor(kind).capabilities.skills).map(agentLabel)
   const suggested = recommended ?? []
-  const tabs = skillAddTabs({ recommended: suggested.length > 0, search: searchSupported })
-  const active = tab === 'installed' || (tab === 'local' && localSupported) ? tab : activeSkillAddTab(tabs, tab === 'local' ? tabs[0] ?? 'url' : tab)
+  const tabs = skillAddTabs({ recommended: suggested.length > 0, search: searchSupported, folder: folderSupported && canPickFolder() })
+  const active = tab === 'installed' || (tab === 'local' && localSupported) || (tab === WORKBUDDY_PLUGINS_TAB && workbuddyPlugins) ? tab
+    : activeSkillAddTab(tabs, tab === 'local' || tab === WORKBUDDY_PLUGINS_TAB ? tabs[0] ?? 'url' : tab)
   const current = repos.find((repo) => repo.id === managing)
   const fallback = knowledgeBaseSkillRefs(base)
   const installedLabel = repos.length > 0 ? t('SkillsSettingsSection.installed', { value1: repos.length }) : t('InstalledAgentsSettings.installed')
   const visible = repos.filter((repo) => [repo.plugin?.name, repo.id, repo.url, ...repo.skills.flatMap((skill) => [skill.name, skill.description])].some((value) => value?.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase())))
-  const tabOptions = tabs.map((value) => ({
-    value,
-    label: value === 'recommended' ? t('AgentPicker.recommended') : value === 'search' ? t('SkillsSettingsSection.searchTheSkillMarket') : t('SkillsSettingsSection.installFromAnotherRepository')
-  }))
+  const labels = {
+    recommended: t('AgentPicker.recommended'),
+    search: t('SkillsSettingsSection.searchTheSkillMarket'),
+    url: t('SkillsSettingsSection.installFromAnotherRepository'),
+    folder: t('SkillsSettingsSection.importFolder')
+  }
+  const tabOptions = tabs.map((value) => ({ value, label: labels[value] }))
   return (
     <div className="skills-library">
       <div className="settings-skill-tabs">
         <span id={tabLabelId} hidden>{t('SkillsSettingsSection.skills')}</span>
-        <Segmented<SkillTab> labelId={tabLabelId} value={active} options={[{ value: 'installed', label: installedLabel }, ...(localSupported ? [{ value: 'local' as const, label: t('SkillsSettingsSection.localTab') }] : []), ...tabOptions]} onChange={setTab} />
+        <Segmented<SkillTab> labelId={tabLabelId} value={active} options={[{ value: 'installed', label: installedLabel }, ...(localSupported ? [{ value: 'local' as const, label: t('SkillsSettingsSection.localTab', at) }] : []), ...tabOptions, ...(workbuddyPlugins ? [{ value: WORKBUDDY_PLUGINS_TAB, label: t('WorkbuddyPlugins.title') }] : [])]} onChange={setTab} />
       </div>
       <div hidden={active !== 'installed'}>
+      {productHelpEnabled !== undefined && (
+        <SettingsGroup>
+          <SettingsRow label={t('ProductHelp.setting')} description={t('ProductHelp.settingDescription')} control={(labelId) => (
+            <Toggle labelId={labelId} checked={productHelpEnabled} disabled={savingProductHelp} onChange={(enabled) => {
+              setSavingProductHelp(true)
+              void setChatSettings(host, { productHelpEnabled: enabled }).finally(() => setSavingProductHelp(false))
+            }} />
+          )} />
+        </SettingsGroup>
+      )}
       <SettingsGroup>
         {repos.length === 0 ? <SettingsEmptyState icon={<BoltIcon />} title={t('SkillsSettingsSection.emptyTitle')} actions={<button type="button" className="button primary" onClick={() => setTab(tabs[0] ?? 'url')}>{tabOptions[0]?.label}</button>}>
           {t('SkillsSettingsSection.emptyHint')}
@@ -191,19 +248,33 @@ export function SkillsSettingsSection() {
       </SettingsGroup>
       </div>
       {active === 'local' && <SettingsGroup><LocalSkillsList repos={repos} fallback={fallback} /></SettingsGroup>}
-      <div hidden={active === 'installed' || active === 'local'}>
+      {active === WORKBUDDY_PLUGINS_TAB && <SettingsGroup><WorkbuddyPlugins /></SettingsGroup>}
+      <div hidden={active === 'installed' || active === 'local' || active === WORKBUDDY_PLUGINS_TAB}>
       <SettingsGroup>
+        {gitMissing && (
+          <p className="environment-fix">
+            <span>{t('SkillsSettingsSection.needsGit')}</span>
+            <GitInstallHint />
+          </p>
+        )}
         {active === 'recommended' && (
           <ul className="settings-project-list">
-            {suggested.map((repo) => <RecommendedRow key={repo.url} repo={repo} installed={repos.find((each) => skillRepositoryUrl(each.url) === skillRepositoryUrl(repo.url))} canManage={managed} onManage={onManage} />)}
+            {suggested.map((repo) => <RecommendedRow key={repo.url} repo={repo} installed={repos.find((each) => skillRepositoryUrl(each.url) === skillRepositoryUrl(repo.url))} canManage={managed} blocked={gitMissing} onManage={onManage} />)}
           </ul>
         )}
-        {searchSupported && <div hidden={active !== 'search'}><SearchMarket repos={repos} canManage={managed} onManage={onManage} /></div>}
+        {searchSupported && <div hidden={active !== 'search'}><SearchMarket repos={repos} canManage={managed} blocked={gitMissing} onManage={onManage} /></div>}
+        {active === 'folder' && (
+          <SettingsRow
+            label={t('SkillsSettingsSection.chooseSkillFolder')}
+            description={t('SkillsSettingsSection.folderHint')}
+            control={() => <button type="button" className="button primary" disabled={installing || gitMissing} onClick={() => void importFolder()}>{installing ? t('McpSettingsSection.importing') : t('ChatProjects.chooseFolder')}</button>}
+          />
+        )}
         {active === 'url' && (
           <>
             <form className="settings-skill-install" onSubmit={(event) => void install(event)}>
               <input className="input mono" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://github.com/<owner>/<repo>" aria-label={t('SkillsSettingsSection.repositoryUrl')} spellCheck={false} autoComplete="off" />
-              <button type="submit" className="button" disabled={installing || !url.trim()}>{installing ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>
+              <button type="submit" className="button" disabled={installing || gitMissing || !url.trim()}>{installing ? t('SkillsSettingsSection.installing') : t('SettingsPage.install')}</button>
             </form>
             <p className="settings-note">{t('SkillsSettingsSection.onlyHttpsUrlsTheRepositoryMustContainSkills')}</p>
           </>
@@ -212,7 +283,11 @@ export function SkillsSettingsSection() {
       </SettingsGroup>
       </div>
       <details className="settings-disclosure"><summary>{t('SkillsSettingsSection.activationHelp')}</summary>
-        <p className="settings-note">{tr('SkillsSettingsSection.pinnedToTheInstalledCommitPreviewChangesBefore', { value1: [takers.length > 0 && t('SkillsSettingsSection.supported', { value1: takers.join('、') }), others.length > 0 && t('SkillsSettingsSection.notSupportedYet', { value1: others.join('、') })].filter(Boolean).join('；') })}</p>
+        <p className="settings-note">
+          {t('SkillsSettingsSection.pinnedToTheInstalledCommitPreviewChangesBefore')}
+          {takers.length > 0 && <><br />{t('SkillsSettingsSection.supported', { value1: takers.join(t('labels.listSeparator')) })}</>}
+          {others.length > 0 && <><br />{t('SkillsSettingsSection.notSupportedYet', { value1: others.join(t('labels.listSeparator')) })}</>}
+        </p>
       </details>
       {managed && current && <SkillActivationDialog key={current.id} repo={current} repos={repos} fallback={fallback} onClose={() => setManaging(null)} onManage={setManaging} />}
     </div>

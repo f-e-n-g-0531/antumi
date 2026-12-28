@@ -6,7 +6,10 @@ import { MarkdownThemePack, MAX_THEME_PACKS, exportMarkdownTheme, importMarkdown
 import { markdownThemeCss, MAX_THEME_CSS } from '../markdown-theme-css'
 import { usePreferences } from '../preferences'
 import { askConfirm } from '../confirm-dialog'
+import { refusalText, usePluginLooks } from '../plugin-looks'
+import { useMarkdownThemePacks } from '../markdown-theme-choices'
 import { communityThemeUpdate, installCommunityTheme, type CommunityTheme } from '../community-theme-catalog'
+import { ChatPicker } from './ChatPicker'
 
 function download(pack: MarkdownThemePack) {
   const url = URL.createObjectURL(new Blob([exportMarkdownTheme(pack)], { type: 'application/json' }))
@@ -33,7 +36,9 @@ function palettePair() {
 export function MarkdownThemeLibrary({ onPreview }: { onPreview: (pack: MarkdownThemePack | null) => void }) {
   const packs = usePreferences((state) => state.markdownThemePacks)
   const selection = usePreferences((state) => state.markdownTheme)
-  const selected = resolveMarkdownTheme(selection, packs)
+  const pluginThemes = usePluginLooks((state) => state.themes)
+  const refusedThemes = usePluginLooks((state) => state.refused).filter((each) => each.kind === 'theme')
+  const selected = resolveMarkdownTheme(selection, useMarkdownThemePacks())
   const [draft, setDraft] = useState<MarkdownThemePack | null>(null)
   const [message, setMessage] = useState('')
   const [tab, setTab] = useState<'mine' | 'community'>('mine')
@@ -118,15 +123,21 @@ export function MarkdownThemeLibrary({ onPreview }: { onPreview: (pack: Markdown
       <button type="button" className="button ghost" onClick={() => download(each)}>{t('MarkdownTheme.export')}</button>
       <button type="button" className="button ghost" disabled={Boolean(draft)} onClick={() => void remove(each)}>{t('MarkdownTheme.remove')}</button>
     </div>)}
+    {tab === 'mine' && pluginThemes.map((each) => <div className="markdown-library-row" key={`${each.plugin?.id}:${each.id}`} data-from-plugin="">
+      <div><strong>{each.name}</strong><span>{each.plugin ? t('PluginLooks.fromPlugin', { name: each.plugin.name }) : ''}{each.license && ` · ${each.license}`}</span><span>{t('PluginLooks.themeNote')}</span></div>
+    </div>)}
+    {tab === 'mine' && refusedThemes.map((each) => <p key={`${each.plugin}:${each.path}`} className="settings-note palette-refused" role="status">{t('PluginLooks.refusedTheme', { plugin: each.pluginName, path: each.path, reason: refusalText(each) })}</p>)}
     {draft && <div className="markdown-theme-editor">
       <p className="settings-note">{t('MarkdownTheme.draftHint')}</p>
       <label>{t('MarkdownTheme.name')}<input className="input" value={draft.name} maxLength={80} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label>
       <label>{t('MarkdownTheme.author')}<input className="input" value={draft.author} maxLength={80} onChange={(event) => setDraft({ ...draft, author: event.target.value })} /></label>
       <label>{t('MarkdownTheme.summary')}<input className="input" value={draft.description} maxLength={240} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
-      <label>{t('MarkdownTheme.base')}<select className="input" value={draft.base} onChange={(event) => {
-        const base = MARKDOWN_THEMES.find((each) => each === event.target.value)
-        if (base) setDraft({ ...draft, base })
-      }}>{MARKDOWN_THEMES.map((each) => <option key={each} value={each}>{MARKDOWN_THEME_LABEL[each].name}</option>)}</select></label>
+      <div className="markdown-theme-field">{t('MarkdownTheme.base')}<ChatPicker label={t('MarkdownTheme.base')} value={draft.base} placeholder="" size="field" placement="below"
+        options={MARKDOWN_THEMES.map((each) => ({ value: each, label: MARKDOWN_THEME_LABEL[each].name }))}
+        onChange={(value) => {
+          const base = MARKDOWN_THEMES.find((each) => each === value)
+          if (base) setDraft({ ...draft, base })
+        }} /></div>
       <label className="markdown-theme-override"><input type="checkbox" checked={Boolean(draft.primary)} onChange={(event) => setDraft({ ...draft, primary: event.target.checked ? palettePair() : undefined })} />{t('MarkdownTheme.primary')}</label>
       {draft.primary && <div className="markdown-theme-fields">
         <label>{t('SettingsPage.light')}<input type="color" value={draft.primary.light} onChange={(event) => setDraft({ ...draft, primary: { light: event.target.value, dark: draft.primary?.dark ?? event.target.value } })} /></label>

@@ -1,9 +1,9 @@
 {
   "name": "@antumi/plugin-sdk",
-  "version": "0.8.0",
+  "version": "0.24.0",
   "description": "Build standalone Antumi plugins with sources and pages",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "engines": {
     "node": ">=22.13"
   },
@@ -15,11 +15,16 @@
     "./page": {
       "types": "./dist/types/plugin-sdk/src/page-bridge.d.ts",
       "import": "./dist/page.js"
+    },
+    "./testing": {
+      "types": "./dist/types/plugin-sdk/src/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"

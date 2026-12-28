@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { StyleSheet, Text, TextInput, View } from 'react-native'
-import { CameraView, useCameraPermissions } from 'expo-camera'
 import * as Clipboard from 'expo-clipboard'
-import { Camera, ClipboardPaste, ShieldCheck } from 'lucide-react-native'
-import { decodePairingCode } from '@antumi/protocol'
-import { Button, Card, Screen, confirmTap } from '../components/ui'
+import { useIsFocused } from '@react-navigation/native'
+import { ClipboardPaste, ShieldCheck } from 'lucide-react-native'
+import { decodePairingCode, decodeWebScanLink } from '@antumi/protocol'
+import { QrScanner } from '../components/qr-scanner'
+import { Button, Card, NetworkPermissionHelp, Screen, confirmTap } from '../components/ui'
 import { t } from '../i18n'
-import { pop, useNavigation, type Route } from '../navigation'
-import { pair } from '../session'
+import { pop, push, useNavigation, type Route } from '../navigation'
+import { pair, useSession } from '../session'
 import { mono, radius, space, type, useTheme } from '../theme'
 
 function CodeBoxes({ code }: { code: string }) {
@@ -26,17 +27,21 @@ function CodeBoxes({ code }: { code: string }) {
 export function PairScreen({ route }: { route: Extract<Route, { name: 'pair' }> }) {
   const opened = route.link
   const theme = useTheme()
-  const [permission, requestPermission] = useCameraPermissions()
   const [link, setLink] = useState(opened ?? '')
   const [code, setCode] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [connectFailed, setConnectFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const pending = useRef<AbortController | null>(null)
+  const focused = useIsFocused()
+  const locked = useSession((s) => s.locked)
+  const active = focused && !locked
 
   const start = async (text: string) => {
     if (pending.current) return
     if (!decodePairingCode(text)) {
       setError(t('notAPairingCode'))
+      setConnectFailed(false)
       return
     }
     const attempt = new AbortController()
@@ -44,6 +49,7 @@ export function PairScreen({ route }: { route: Extract<Route, { name: 'pair' }> 
     confirmTap()
     setBusy(true)
     setError(null)
+    setConnectFailed(false)
     const failed = await pair(text, setCode, route, attempt.signal)
     if (pending.current !== attempt || useNavigation.getState().stack.at(-1) !== route) return
     setBusy(false)
@@ -51,17 +57,28 @@ export function PairScreen({ route }: { route: Extract<Route, { name: 'pair' }> 
     if (failed) {
       setCode(null)
       setError(failed)
+      setConnectFailed(true)
     }
+  }
+
+  // A web page's sign-in code read here opens where it belongs.
+  const scanned = (text: string) => {
+    if (decodeWebScanLink(text)) {
+      pop()
+      push({ name: 'webSignIn', link: text })
+    } else void start(text)
   }
 
   useLayoutEffect(() => () => {
     pending.current?.abort()
     pending.current = null
-  }, [route])
+    setBusy(false)
+    setCode(null)
+  }, [route, active])
 
   useEffect(() => {
-    if (opened) void start(opened)
-  }, [route])
+    if (opened && active) void start(opened)
+  }, [route, active])
 
   if (code) {
     return (
@@ -79,22 +96,7 @@ export function PairScreen({ route }: { route: Extract<Route, { name: 'pair' }> 
   return (
     <Screen title={t('pairTitle')} onBack={() => pop()}>
       <Text style={[type.secondary, { color: theme.textMuted }]}>{t('scanHint')}</Text>
-      <View style={[styles.camera, { backgroundColor: theme.raised }]}>
-        {permission?.granted ? (
-          <>
-            <CameraView style={StyleSheet.absoluteFill} facing="back" barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : ({ data }) => void start(data)} />
-            <View style={styles.frame} pointerEvents="none">
-              {(['tl', 'tr', 'bl', 'br'] as const).map((corner) => <View key={corner} style={[styles.corner, styles[corner]]} />)}
-            </View>
-          </>
-        ) : (
-          <View style={styles.cameraOff}>
-            <Camera size={30} color={theme.textMuted} strokeWidth={1.6} />
-            <Text style={[type.secondary, styles.centered, { color: theme.textMuted }]}>{permission && !permission.canAskAgain ? t('cameraDenied') : t('cameraNeeded')}</Text>
-            <Button label={t('allowCamera')} onPress={() => void requestPermission()} />
-          </View>
-        )}
-      </View>
+      <QrScanner active={active} busy={busy} onScan={scanned} />
       <View style={styles.or}>
         <View style={[styles.line, { backgroundColor: theme.border }]} />
         <Text style={[type.caption, { color: theme.text3 }]}>{t('orPaste')}</Text>
@@ -114,11 +116,11 @@ export function PairScreen({ route }: { route: Extract<Route, { name: 'pair' }> 
       </View>
       <Button label={t('pair')} kind="primary" wide busy={busy} disabled={!link.trim()} onPress={() => void start(link)} />
       {error ? <Text style={[type.secondary, styles.centered, { color: theme.danger }]}>{error}</Text> : null}
+      {error && connectFailed ? <NetworkPermissionHelp wide /> : null}
     </Screen>
   )
 }
 
-const CORNER = 28
 const styles = StyleSheet.create({
   centered: { textAlign: 'center' },
   codeCard: { alignItems: 'center', paddingVertical: space.xxl, gap: space.lg },
@@ -127,14 +129,6 @@ const styles = StyleSheet.create({
   box: { width: 42, height: 54, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
   gap: { marginLeft: space.md },
   digit: { fontFamily: mono, fontSize: 26, fontWeight: '700' },
-  camera: { height: 320, borderRadius: radius.xl, overflow: 'hidden' },
-  cameraOff: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: space.md, padding: space.xxl },
-  frame: { position: 'absolute', top: 48, left: 48, right: 48, bottom: 48 },
-  corner: { position: 'absolute', width: CORNER, height: CORNER, borderColor: '#FFFFFF' },
-  tl: { top: 0, left: 0, borderTopWidth: 3, borderLeftWidth: 3, borderTopLeftRadius: 10 },
-  tr: { top: 0, right: 0, borderTopWidth: 3, borderRightWidth: 3, borderTopRightRadius: 10 },
-  bl: { bottom: 0, left: 0, borderBottomWidth: 3, borderLeftWidth: 3, borderBottomLeftRadius: 10 },
-  br: { bottom: 0, right: 0, borderBottomWidth: 3, borderRightWidth: 3, borderBottomRightRadius: 10 },
   or: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   line: { flex: 1, height: StyleSheet.hairlineWidth },
   field: { flexDirection: 'row', alignItems: 'center', borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, paddingLeft: space.md },

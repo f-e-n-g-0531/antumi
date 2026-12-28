@@ -45,9 +45,28 @@ describe('what a conversation handed out', () => {
     expect([running?.sentBack, review?.sentBack, older?.sentBack, done?.sentBack]).toEqual(['再加一个 sub(a, b)', '再加一个 sub(a, b)', undefined, undefined])
   })
 
+  it('shows an accepted team as completed with nothing left to review', () => {
+    const teams = [{ ...teamCall('review'), completed: true }]
+    expect(handedOutItems({ teams })).toMatchObject([{ state: 'completed', waits: 'ended' }])
+  })
+
   it('reads a team that waits or is paused as waiting on the user', () => {
     const [awaiting, paused, review] = handedOutItems({ teams: [teamCall('awaiting'), teamCall('paused'), teamCall('review')] })
     expect([awaiting?.waits, paused?.waits, review?.waits]).toEqual(['owner', 'owner', 'review'])
+  })
+})
+
+describe('a team lately accepted', () => {
+  it('is named once as one to ask for more, under its own tool', () => {
+    const done = { ...teamCall('review'), completed: true, version: 1 }
+    const items = handedOutItems({ teams: [done], recent: [done] })
+    const first = workNote(items, null)
+    expect(first?.text).toContain('antumi_team_message')
+    expect(first?.text).toContain(done.id)
+    expect(first?.text).not.toContain('antumi_agent_steer')
+    expect(workNote(items, first!.signature)).toBeNull()
+    const again = { ...done, version: 2 }
+    expect(workNote(handedOutItems({ teams: [again], recent: [again] }), first!.signature)?.text).toContain(done.id)
   })
 })
 
@@ -105,5 +124,39 @@ describe('the note a caller\'s message carries', () => {
     expect(withoutWorkNote(sent)).toBe('接着做')
     expect(withoutMessageNotes(sent)).toBe('接着做')
     expect(withoutWorkNote(`引用：${sent}`)).toBe(`引用：${sent}`)
+  })
+})
+
+describe('a member lately done, in that note', () => {
+  const done = (over: Partial<HandedOutItem> = {}) => item({ kind: 'agent', id: 'd', name: '审阅', title: '审登录', state: 'completed', waits: 'ended', doneGo: 0, ...over })
+
+  it('is read off the calls named recent alone', () => {
+    const calls = [agentCall('completed', { attempt: 2 }), agentCall('completed', { id: uuid(9) })]
+    expect(handedOutItems({ calls, recent: [calls[0]!] }).map((each) => each.doneGo)).toEqual([2, undefined])
+  })
+
+  it('is named once, with how to ask it for more, and again only once done anew', () => {
+    const first = workNote([done()], '[["agent","d","running"]]')
+    expect(first?.text).toContain('用 antumi_agent_steer 带 callId 发给它')
+    expect(first?.text).toContain('- 审阅：审登录（callId d）')
+    expect(workNote([done()], first!.signature)).toBeNull()
+    // Something else changing does not say it again.
+    const other = workNote([done(), item({ id: 'b' })], first!.signature)
+    expect(other?.text).toContain('在进行')
+    expect(other?.text).not.toContain('callId d')
+    expect(workNote([done(), item({ id: 'b' })], other!.signature)).toBeNull()
+    // At work on a follow-up it runs; done again, it is named again.
+    const running = workNote([done({ waits: 'running', doneGo: undefined })], first!.signature)
+    expect(running?.text).toContain('在进行')
+    expect(workNote([done({ doneGo: 1 })], running!.signature)?.text).toContain('最近完成')
+  })
+
+  it('goes unsaid once no longer recent', () => {
+    expect(workNote([done({ doneGo: undefined })], '[["agent","d","done#0"]]')).toBeNull()
+  })
+
+  it('names the latest few', () => {
+    const text = workNote(Array.from({ length: 7 }, (_each, index) => done({ id: `d${index}`, updatedAt: index })), null)?.text ?? ''
+    expect([...text.matchAll(/callId (d\d)/g)].map((match) => match[1])).toEqual(['d6', 'd5', 'd4', 'd3', 'd2'])
   })
 })

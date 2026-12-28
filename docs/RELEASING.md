@@ -12,13 +12,24 @@
 
 ## 版本号规则
 
-[语义化版本](https://semver.org/lang/zh-CN/)，1.0 之前：
+桌面端从 0.24.0 的下一版起按日期编号：`年.月.当月第几版`，第三位从 0 开始，和哪天发的无关。
 
-- `CHANGELOG.md` 的「未发布」里有 `### 破坏性改动` → 升第二位，第三位归零：`0.19.1` → `0.20.0`。
-- 其他情况（新功能、改进、修复）→ 升第三位：`0.19.1` → `0.19.2`。
-- 预发布在后面加后缀：`0.19.2-beta.1`、`0.19.2-beta.2`。带 `-` 的版本在 GitHub 上标为 Pre-release，不会成为 Latest。
+- 12 月的第一版是 `2026.12.0`，之后是 `2026.12.1`、`2026.12.2`，同一天发几版也照样加 1；换月归零：`2027.1.0`。
+- 月份不补零：`2027.01.0` 不是合法的版本号，Release 工作流会拒绝。
+- 预发布在后面加后缀：`2027.1.1-beta.1`、`2027.1.1-beta.2`，转正后是 `2027.1.1`；转正时已经跨月，也沿用原来的号。带 `-` 的版本在 GitHub 上标为 Pre-release，不会成为 Latest。
+- 只有 Git 标签带 `v`（`v2026.12.0`），`package.json`、更新日志和安装包都不带。
+- 版本号不再说明有没有不兼容的改动，所以 `### 破坏性改动` 必须写全：谁受影响、要做什么。
+- 不能再发 `0.x` 或 `1.0`：它们比日期版本号小，用户收不到更新。
 
-`PROTOCOL_VERSION`（`packages/protocol/src/rpc.ts`）和 `DAEMON_PROTOCOL_VERSION` 是通信协议的版本号，单独计数，**发版时不要动**。只有改了协议的那次提交才升它们。
+这个月已经发过的最后一个正式版（没有输出就从 `.0` 开始）：
+
+```bash
+git ls-remote --tags --refs origin "v$(date +%Y.%-m).*" | sed 's#.*/v##' | grep -v -e '-' | sort -V | tail -1
+```
+
+`PROTOCOL_VERSION`（`packages/protocol/src/rpc.ts`）和 `DAEMON_PROTOCOL_VERSION` 是通信协议的版本号，单独计数，**发版时不要动**。只有改了协议的那次提交才升它们。`PROTOCOL_VERSION` 比上个正式版高时，「未发布」里必须有 `### 破坏性改动`。
+
+`PLUGIN_INTERFACE_VERSION`（`packages/protocol/src/plugin-engines.ts`）是插件的 `engines.antumi` 对照的版本，同样单独计数，**发版时不要动**，由给插件加东西的那次提交来升。
 
 当前版本：
 
@@ -37,7 +48,7 @@ pnpm dist:win    # → packages/desktop/dist/Antumi-<版本>-windows-x64.exe（m
 pnpm dist:linux  # → packages/desktop/dist/Antumi-<版本>-linux-x86_64.AppImage 和 -linux-amd64.deb（只能在 Linux 上打，要有 C++ 编译器和 python3）
 ```
 
-给 WSL 和远程服务器用的 Linux 后端（`resources/linux-backend/`，见 [WSL.md](WSL.md)、[REMOTE.md](REMOTE.md)）要在 Linux 上编，只有 Release 工作流打的包带着；本机 `dist:*` 打出来的没有，设置里也就不出现「运行位置」。
+给 WSL 和远程服务器用的后端包（`resources/linux-backend/`，见 [WSL.md](WSL.md)、[REMOTE.md](REMOTE.md)）：Linux 的要在 Linux 上编，Mac 的由 `pack-mac-backend.mjs` 打，只有 Release 工作流打的包带着；本机 `dist:*` 打出来的没有，设置里也就不出现「运行位置」。
 
 `<版本>` 取自 `packages/desktop/package.json`。耗时约 1–3 分钟。日志里出现 `skipped macOS application code signing … 0 valid identities found` 是正常的：没有 Apple 证书，App 走 ad-hoc 签名。
 
@@ -68,7 +79,7 @@ hdiutil verify dist/Antumi-<版本>-macos-arm64.dmg                             
 
 ### 1. 定版本号
 
-按[版本号规则](#版本号规则)，从 `CHANGELOG.md` 的「未发布」和当前版本算出新版本，下文记为 `X.Y.Z`。「未发布」下面没有任何条目时，没有可发布的内容，停下来问用户。
+按[版本号规则](#版本号规则)，从今天的日期和这个月已有的标签算出新版本，下文记为 `X.Y.Z`；正在测的预发布要转正时，去掉后缀即可。「未发布」下面没有任何条目时，没有可发布的内容，停下来问用户。
 
 ### 2. 改五个 `package.json` 的 `version`
 
@@ -80,7 +91,7 @@ hdiutil verify dist/Antumi-<版本>-macos-arm64.dmg                             
 - `packages/desktop/package.json`
 - `packages/protocol/package.json`
 
-`packages/plugin-sdk/package.json` 的 SDK 版本独立，**不要跟随应用版本修改**。四个推荐来源插件在独立的 `antumi-plugin-*` 仓库维护与发布，应用只维护 `packages/core/src/plugins-recommended.json` 中的推荐信息；不要将插件 ZIP 放入应用分发包。`pnpm-lock.yaml` 不记录上述五个应用包的版本号，不用改，也不用重新 `pnpm install`。
+`packages/plugin-sdk/package.json` 的 SDK 版本独立，**不要跟随应用版本修改**。来源插件在 `flyhero/antumi-plugins` 仓库维护与发布，应用只带一份插件市场快照 `packages/core/src/plugins-market-snapshot.json`；不要将插件 ZIP 放入应用分发包。快照的刷新见「发版前：刷新插件市场快照」。`pnpm-lock.yaml` 不记录上述五个应用包的版本号，不用改，也不用重新 `pnpm install`。
 
 一条命令改完（把 `X.Y.Z` 换成新版本），再核对：
 
@@ -89,11 +100,9 @@ node -e 'const fs=require("fs");for(const d of [".","packages/core","packages/da
 node -e 'for (const d of [".","packages/core","packages/daemon","packages/desktop","packages/protocol"]) console.log(d, require("./"+d+"/package.json").version)'
 ```
 
-两份 README 顶部的版本徽章是静态的（shields.io 读 GitHub 的动态徽章时常返回 520，图会裂），也要改成新版本（预发布版本号里的连字符要写成两个，如 `0.21.4--beta.1`，shields.io 把单个连字符当分隔符）：
+### 发版前：刷新插件市场快照
 
-```bash
-sed -i '' 's#badge/version-.*-blue#badge/version-X.Y.Z-blue#' README.md README.en.md
-```
+离线时市场显示 `packages/core/src/plugins-market-snapshot.json`，所以发版前把它和 `flyhero/antumi-plugins` 里的 `market/plugins.json` 对一遍：索引里已经列出的插件，快照里的条目换成索引里的那一条（钉住的版本、ZIP 哈希和访问清单），保留快照原有的 `previousRepositories`；索引里还没有的，保持快照里未钉版本的旧条目。改完跑 `pnpm test`，快照格式有测试检查，之后快照随其他文件一起提交。快照过时不会出错，只是离线时列出的版本旧一些。
 
 ### 3. 改 `CHANGELOG.md`
 
@@ -111,7 +120,9 @@ sed -i '' 's#badge/version-.*-blue#badge/version-X.Y.Z-blue#' README.md README.e
 
 发版前按 [AGENTS.md 的「Changelog」](../AGENTS.md#changelog) 过一遍条目：超出长度的精简成一两句，意思不变；别的不要改写。
 
-桌面端会把更新日志随安装包保存，按实际运行版本取对应段落：更新后首次启动展示前五条摘要，可展开完整说明，也可从「设置 → 更新 → 本次更新」重新打开。首次安装和降级不自动展示；已有安装首次使用这项功能时展示一次。没有对应版本说明的临时测试包不自动展示，「未发布」不会作为已发布说明。
+上次发版后市场新上架的第三方插件（看 `flyhero/antumi-plugins` 里 `market/plugins.json` 的提交记录），在版本段落最后加一节 `### 新插件`，每个一行：名称、一句话说明、作者的 GitHub 账号，如 `- Gitea：同步 Gitea 的 Issue。（作者 @cfeeling）`。没有就不写这一节。
+
+桌面端会把更新日志随安装包保存，按实际运行版本取对应段落：更新后首次启动展示前五条摘要，有破坏性改动时单独列在最前面，可展开完整说明，也可从「设置 → 更新 → 本次更新」重新打开。首次安装和降级不自动展示；已有安装首次使用这项功能时展示一次。没有对应版本说明的临时测试包不自动展示，「未发布」不会作为已发布说明。
 
 ### 4. 校验并提交
 
@@ -121,7 +132,7 @@ git add package.json packages/core/package.json packages/daemon/package.json pac
 git commit -m "build: release X.Y.Z" -m "Align the application and workspace package versions at X.Y.Z and record the accumulated changes in the changelog."
 ```
 
-提交里只能有这六个文件。需要安装包时，再按[本地打包](#本地打包)执行 `pnpm dist:mac`，此时不需要 `extraMetadata`，产物名就是新版本。
+提交里只能有这六个文件（刷新了市场快照时，快照单独先提交）。需要安装包时，再按[本地打包](#本地打包)执行 `pnpm dist:mac`，此时不需要 `extraMetadata`，产物名就是新版本。
 
 ### 5. 推送并发布（对外，先确认）
 

@@ -1,7 +1,8 @@
 import { localized, t, tr } from '../i18n'
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { RpcError, type ChangedFile, type Commit, type FileDiff, type FolderChanges, type RepoChanges, type RpcConnection } from '@antumi/protocol'
-import { revealChatEdit, useCore } from '../core-store'
+import { useCore } from '../core-store'
+import { revealChatEdit } from '../window-store'
 import type { ChatEdit } from '../inspector-file'
 import { changedFileTree, type ChangedFileNode } from '../changed-file-tree'
 import { setPreference, usePreferences, type Preferences } from '../preferences'
@@ -9,7 +10,7 @@ import { useSplitDiff } from '../diff-layout'
 import type { BranchTarget } from './BranchStatus'
 import { CommentableDiff, DiffCommentConversation } from './DiffComments'
 import { DiffLines } from './DiffLines'
-import { ArrowDownIcon, ArrowLeftIcon, ArrowUpIcon, BranchIcon, CheckIcon, ChevronRightIcon, CloseIcon, CodeIcon, DocumentIcon, FileChangesIcon, HandoffIcon, InboxIcon, ListIcon, MergeIcon, RefreshIcon, RulesIcon, SparkIcon, SquadIcon, TreeIcon } from './icons'
+import { ArrowDownIcon, ArrowLeftIcon, ArrowUpIcon, BranchIcon, CheckIcon, ChevronRightIcon, CloseIcon, CodeIcon, DocumentIcon, FileChangesIcon, HandoffIcon, InboxIcon, ListIcon, RefreshIcon, RulesIcon, SparkIcon, SquadIcon, TreeIcon } from './icons'
 import { PanelSeparator } from './PanelSeparator'
 import { ownsDiffNavigation, typingTarget, type DiffFileNavigation } from '../diff-file-navigation'
 import { isShortcut, useShortcutHint } from '../keyboard-shortcuts'
@@ -112,16 +113,15 @@ export function useChangedFiles(target: BranchTarget | null, updatedAt: number, 
   return files?.key === key ? files.files : null
 }
 
-export type InspectorTab = 'changes' | 'branch' | 'pullRequest' | 'source' | 'plan' | 'todos' | 'rules' | 'wire' | 'squad' | 'helper' | 'delegation'
+export type InspectorTab = 'changes' | 'branch' | 'source' | 'plan' | 'todos' | 'rules' | 'wire' | 'squad' | 'helper' | 'delegation'
 
-const TAB_LABEL: Record<InspectorTab, string> = localized(() => ({ changes: t('Inspector.changes'), branch: t('GitInspector.branches_1030'), pullRequest: t('PullRequest.tab'), source: t('SourceUpdates.tab'), plan: t('chatTools.plan'), todos: t('chatTools.toDos'), rules: t('CodingRules.inspectorTab'), wire: t('Inspector.rawData'), squad: t('ChatPlan.squad'), helper: t('HelperPanel.helper'), delegation: t('AgentProfiles.calls') }))
-const TAB_ICON: Record<InspectorTab, () => ReactNode> = { changes: FileChangesIcon, branch: BranchIcon, pullRequest: MergeIcon, source: InboxIcon, plan: DocumentIcon, todos: CheckIcon, rules: RulesIcon, wire: CodeIcon, squad: SquadIcon, helper: SparkIcon, delegation: HandoffIcon }
+const TAB_LABEL: Record<InspectorTab, string> = localized(() => ({ changes: t('Inspector.changes'), branch: t('GitInspector.branches_1030'), source: t('SourceUpdates.tab'), plan: t('chatTools.plan'), todos: t('chatTools.toDos'), rules: t('CodingRules.inspectorTab'), wire: t('Inspector.rawData'), squad: t('ChatPlan.squad'), helper: t('HelperPanel.helper'), delegation: t('AgentProfiles.calls') }))
+const TAB_ICON: Record<InspectorTab, () => ReactNode> = { changes: FileChangesIcon, branch: BranchIcon, source: InboxIcon, plan: DocumentIcon, todos: CheckIcon, rules: RulesIcon, wire: CodeIcon, squad: SquadIcon, helper: SparkIcon, delegation: HandoffIcon }
 export const GIT_TABS: readonly InspectorTab[] = ['changes', 'branch']
 
-export function InspectorPanel({ label, pullRequestsOnGitLab = false, ratio, onRatioChange, tabs = GIT_TABS, tab, onTab, fileCount, todoCount = 0, ruleCount = 0, sourceCount = 0, sourceUnread = 0, helperAwaiting = false, onRefresh, onClose, maximized = false, owner, children }: {
+export function InspectorPanel({ label, ratio, onRatioChange, tabs = GIT_TABS, tab, onTab, fileCount, todoCount = 0, ruleCount = 0, sourceCount = 0, sourceUnread = 0, helperAwaiting = false, onRefresh, onClose, maximized = false, owner, children }: {
   maximized?: boolean
   // The task's pull requests are GitLab's, so the tab says MR.
-  pullRequestsOnGitLab?: boolean
   // Above the tabs, whose it is where that is not plain: a split's column.
   owner?: ReactNode
   label: string
@@ -155,7 +155,7 @@ export function InspectorPanel({ label, pullRequestsOnGitLab = false, ratio, onR
           <div className="inspector-tabs" role="tablist" aria-label={t('ConversationView.inspector')}>
             {tabs.map((each) => {
               const Icon = TAB_ICON[each]
-              const tabLabel = each === 'pullRequest' && pullRequestsOnGitLab ? t('PullRequest.tabMr') : TAB_LABEL[each]
+              const tabLabel = TAB_LABEL[each]
               return (
                 <button key={each} type="button" role="tab" aria-label={tabLabel} data-tooltip={tabLabel} aria-selected={tab === each} onClick={() => onTab(each)}>
                   <Icon />

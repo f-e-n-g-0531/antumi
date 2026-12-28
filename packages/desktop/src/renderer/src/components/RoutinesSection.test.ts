@@ -1,10 +1,10 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
 import { createRpcClient, type Routine, type RpcConnection, type ScheduledRun } from '@antumi/protocol'
-import { useCore } from '../core-store'
-import { RoutinesSection } from './RoutinesSection'
+import { useWindow } from '../window-store'
+import { RoutinesSection, RoutineMenu } from './RoutinesSection'
+import { testCore, renderToStaticMarkup } from '../test-host'
 
 const captured = vi.hoisted(() => ({ nodes: [] as { type: unknown; props: Record<string, unknown> }[] }))
 
@@ -87,19 +87,20 @@ function connect() {
   const sent: Array<{ id: number; method: string; params: unknown }> = []
   const client = createRpcClient((frame) => sent.push(JSON.parse(frame)))
   const rpc: RpcConnection = { ...client, features: ['routines'], close: () => {}, closed: new Promise(() => {}) }
-  useCore.setState({ rpc, connection: 'connected' })
+  testCore.setState({ rpc, connection: 'connected' })
   return sent
 }
 
 beforeEach(() => {
-  useCore.setState(useCore.getInitialState(), true)
+  testCore.setState(testCore.getInitialState(), true)
+  useWindow.setState(useWindow.getInitialState(), true)
   captured.nodes = []
   vi.spyOn(Date, 'now').mockReturnValue(now)
 })
 
 describe('routine list controls', () => {
   it('shows automatic state separately from a one-time run', () => {
-    useCore.setState({ routines: [
+    testCore.setState({ routines: [
       routine(1),
       routine(2, { enabled: false, lastRun: failedRun() }),
       routine(3, { enabled: false, schedule: { kind: 'manual' }, nextRunAt: null })
@@ -122,7 +123,7 @@ describe('routine list controls', () => {
 
   it('sends distinct RPCs for the automatic switch and the one-time action', () => {
     const sent = connect()
-    useCore.setState({ routines: [routine(1)] })
+    testCore.setState({ routines: [routine(1)] })
     render()
 
     const toggle = node('input', '自动运行：任务1').onChange
@@ -137,5 +138,22 @@ describe('routine list controls', () => {
     run()
     expect(sent.map((request) => request.method)).toEqual(['routines.update', 'routines.runNow'])
     expect(sent[1]?.params).toEqual({ id: id(1) })
+  })
+
+  it('puts copying a rule in its more menu, ahead of deleting it', () => {
+    const onCopy = vi.fn()
+    const onDelete = vi.fn()
+    captured.nodes = []
+    const markup = renderToStaticMarkup(createElement(RoutineMenu, { onCopy, onDelete }))
+    expect(markup).toContain('复制')
+    expect(markup).toContain('删除')
+
+    const items = captured.nodes.filter((entry) => entry.type === 'button' && entry.props.role === 'menuitem')
+    expect(items.map((entry) => entry.props.className)).toEqual(['menu-item', 'menu-item menu-item-danger'])
+    const copy = items[0]?.props.onClick
+    if (typeof copy !== 'function') throw new Error('copy item has no click handler')
+    copy()
+    expect(onCopy).toHaveBeenCalledOnce()
+    expect(onDelete).not.toHaveBeenCalled()
   })
 })

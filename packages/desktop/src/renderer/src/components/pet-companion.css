@@ -15,7 +15,7 @@
   border-radius: 999px;
   background: var(--surface);
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -32,7 +32,7 @@
 
 .pet-status-badge[data-tone='warning'] {
   border-color: color-mix(in oklab, var(--warning) 45%, var(--border-2));
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .pet-status-badge[data-tone='danger'] {
@@ -158,7 +158,7 @@
   border-radius: 999px;
   background: var(--fill-2);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -169,7 +169,11 @@
 }
 
 .pet-hud-pill[data-tone='warning'] {
-  color: var(--warning);
+  color: var(--warning-text);
+}
+
+.pet-hud-pill[data-tone='danger'] {
+  color: var(--danger);
 }
 
 .pet-hud-pill[data-tone='muted'] {
@@ -223,7 +227,7 @@
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in oklab, var(--warning) 8%, transparent);
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .pet-hud-pending-banner svg {
@@ -247,7 +251,7 @@
   border: 1px solid color-mix(in oklab, var(--warning) 45%, transparent);
   border-radius: var(--radius-sm);
   background: var(--surface);
-  color: var(--warning);
+  color: var(--warning-text);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -289,25 +293,70 @@
 .pet-hud-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   width: 100%;
-  padding: 7px 8px;
-  border: 0;
   border-radius: var(--radius);
   background: transparent;
   color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
 }
 
 .pet-hud-row:hover {
   background: var(--fill);
 }
 
-.pet-hud-row:focus-visible {
+.pet-hud-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pet-hud-row[data-dismissible='true'] .pet-hud-row-main {
+  padding-right: 4px;
+}
+
+.pet-hud-row-main:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -1px;
+}
+
+.pet-hud-row-dismiss {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pet-hud-row-dismiss:hover {
+  background: var(--fill-2);
+  color: var(--text);
+}
+
+.pet-hud-row-dismiss:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.pet-hud-row-dismiss svg {
+  width: 12px;
+  height: 12px;
 }
 
 .pet-hud-row[data-state='awaiting_approval'],
@@ -318,6 +367,14 @@
 .pet-hud-row[data-state='awaiting_approval']:hover,
 .pet-hud-row[data-state='awaiting_input']:hover {
   background: color-mix(in oklab, var(--warning) 12%, transparent);
+}
+
+.pet-hud-row[data-state='failed'] {
+  background: color-mix(in oklab, var(--danger) 6%, transparent);
+}
+
+.pet-hud-row[data-state='failed']:hover {
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
 }
 
 .pet-hud-agent-ring {
@@ -388,7 +445,7 @@
   border-radius: var(--radius-xs);
   background: var(--fill-2);
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -398,7 +455,7 @@
   gap: 4px;
   min-width: 0;
   color: var(--text-3);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .pet-hud-row-agent,
@@ -421,7 +478,7 @@
   flex-shrink: 0;
   max-width: 96px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -438,7 +495,7 @@
 
 .pet-hud-row-state[data-state='awaiting_approval'],
 .pet-hud-row-state[data-state='awaiting_input'] {
-  color: var(--warning);
+  color: var(--warning-text);
   font-weight: 500;
 }
 
@@ -531,7 +588,7 @@
 .pet-permission-kind {
   display: grid;
   place-items: center;
-  color: var(--warning);
+  color: var(--warning-text);
   flex-shrink: 0;
 }
 
@@ -568,7 +625,7 @@
   align-items: center;
   gap: 5px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   min-width: 0;
 }
 
@@ -580,7 +637,8 @@
 }
 
 .pet-permission-agent .agent-mark,
-.pet-permission-agent svg {
+.pet-permission-agent svg,
+.pet-permission-agent .agent-avatar {
   width: 12px;
   height: 12px;
 }
@@ -609,6 +667,40 @@
   max-height: none;
   border: 0;
   border-radius: 0;
+}
+
+/* The pet body scrolls instead of the chat request. Leave room for the sticky
+   footer when the browser scrolls a focused option or denial input into view. */
+.pet-permission-body:has(.chat-approve-footer) {
+  scroll-padding-bottom: 80px;
+}
+
+.pet-permission-body :is(.chat-intervention, .chat-request):has(.chat-approve-footer) {
+  overflow: visible;
+}
+
+.pet-permission-body .chat-approve-footer {
+  bottom: 0;
+}
+
+/* A large pet near the middle of a short screen can leave only 120px.
+   Keep a choice and the submit button usable together, even with request tabs. */
+@container style(--pet-overlay-max-height < 200px) {
+  .pet-permission-card:has(.chat-approve-footer) :is(
+    .pet-permission-header, .chat-approve-footer, .chat-approve-option,
+    .chat-intervention-tab, .chat-intervention-count
+  ) {
+    padding-block: clamp(1px, (var(--pet-overlay-max-height) - 120px) / 6, 6px);
+    line-height: 1.1;
+  }
+
+  .pet-permission-body .chat-approve-option {
+    min-height: 36px;
+  }
+
+  .pet-permission-body:has(.chat-approve-footer) {
+    scroll-padding-bottom: 52px;
+  }
 }
 
 /* Event Notification Toast Bubble */
@@ -782,8 +874,8 @@
   padding: 0 5px;
   border-radius: 999px;
   background: color-mix(in oklab, var(--warning) 16%, transparent);
-  color: var(--warning);
-  font-size: 11px;
+  color: var(--warning-text);
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }

@@ -4,8 +4,10 @@ import type { Readable, Writable } from 'node:stream'
 import { antumiPaths, planLaunch } from '@antumi/protocol/node'
 import { CredentialStore } from './credential-store'
 import { McpHttpSession } from './mcp-http'
+import { renewSignIn } from './mcp-oauth'
 import { ReadOnlyToolFilter } from './mcp-read-only-filter'
 import { McpServerStore, type ResolvedMcpServer } from './mcp-servers'
+import { pluginEnvironment } from './plugin-process'
 import { GEMINI_RELAY_ENV } from './agents/antigravity/gemini-relay'
 import { PROVIDER_KEY_ENV, PROVIDER_MARK_ENV } from './provider-launch'
 
@@ -24,8 +26,8 @@ export async function runUserMcp(home: string, name: string, readOnly = false): 
   const server = store.resolve(name)
   if (!server) throw new Error(`Antumi 里没有名为 ${name} 的 MCP 服务器`)
   const filter = readOnly ? new ReadOnlyToolFilter() : null
-  if (server.transport.type === 'stdio') await runCommand(server.transport, filter)
-  else await bridge(server.transport, filter)
+  if (server.transport.type === 'stdio') await runCommand(server.transport, filter, server.pluginId !== undefined)
+  else await bridge(server, async () => { const fresh = new CredentialStore(paths.credentials); await fresh.load(); return fresh }, filter)
 }
 
 const writeLine = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`)
@@ -43,15 +45,17 @@ function agentMessage(line: string): Record<string, unknown> | null {
 }
 
 // What the user's server starts with of this launcher's environment. ELECTRON_RUN_AS_NODE is set
-// where the launcher runs as Antumi's bundled Node, which the server is not. An agent on a model
-// provider passes its environment on, the provider's key with it, which the server is not given;
-// nor where ZCode's file with the key is (zcode-provider.ts).
+// where the launcher runs as Antumi's bundled Node, which the server is not; UV_THREADPOOL_SIZE is
+// the launcher's own cap (mcp-command.ts), not the server's. An agent on a model provider passes
+// its environment on, the provider's key with it, which the server is not given; nor where ZCode's
+// file with the key is (zcode-provider.ts).
 export function serverEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const { ELECTRON_RUN_AS_NODE: _ours, ...rest } = env
+  const { ELECTRON_RUN_AS_NODE: _ours, UV_THREADPOOL_SIZE: _threads, ...rest } = env
   if (!rest[PROVIDER_MARK_ENV]) return rest
   for (const name of Object.values(GEMINI_RELAY_ENV)) delete rest[name]
   const {
     [PROVIDER_KEY_ENV]: _key, [PROVIDER_MARK_ENV]: _mark, ANTHROPIC_AUTH_TOKEN: _token, ANTHROPIC_API_KEY: _apiKey,
+    OPENAI_API_KEY: _openaiKey, OPENCODE_GO_API_KEY: _goKey, OPENCODE_ZEN_API_KEY: _zenKey, GOOGLE_API_KEY: _googleKey,
     GEMINI_API_KEY: _geminiKey, GOOGLE_GEMINI_BASE_URL: _geminiUrl,
     ZCODE_DATA_BASE_DIR: _data, ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: _providers, ZCODE_CLI_CREDENTIALS_FILE: _credentials,
     ...clean
@@ -59,8 +63,10 @@ export function serverEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return clean
 }
 
-function runCommand(transport: Extract<ResolvedMcpServer['transport'], { type: 'stdio' }>, filter: ReadOnlyToolFilter | null): Promise<void> {
-  const env = serverEnv(process.env)
+function runCommand(transport: Extract<ResolvedMcpServer['transport'], { type: 'stdio' }>, filter: ReadOnlyToolFilter | null, fromPlugin: boolean): Promise<void> {
+  // A plugin's script gets what its backend would with no variables declared (docs/PLUGINS.md), not
+  // the agent's environment, which holds the user's keys.
+  const env = fromPlugin ? pluginEnvironment([], process.env) : serverEnv(process.env)
   const cwd = transport.cwd ?? process.cwd()
   const launch = planLaunch(transport.command, transport.args, cwd, { ...env, ...transport.env })
   const child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: filter ? ['pipe', 'pipe', 'inherit'] : 'inherit', windowsHide: true })
@@ -111,9 +117,24 @@ function relay(input: Writable, output: Readable, filter: ReadOnlyToolFilter): v
 }
 
 // The agent's side is newline-delimited JSON-RPC on stdio, as for any command; each message goes
-// out as a request of its own, so a slow tool call holds up nothing else.
-async function bridge(transport: Extract<ResolvedMcpServer['transport'], { type: 'http' }>, filter: ReadOnlyToolFilter | null): Promise<void> {
-  const session = new McpHttpSession(transport.url, transport.headers)
+// out as a request of its own, so a slow tool call holds up nothing else. loadCredentials: the
+// credential file as it is now, to renew the server's sign-in from.
+async function bridge(server: ResolvedMcpServer, loadCredentials: () => Promise<CredentialStore>, filter: ReadOnlyToolFilter | null): Promise<void> {
+  const transport = server.transport
+  if (transport.type !== 'http') return
+  // The sign-in's token goes as the bearer token. Refused, it is renewed from the refresh token where the sign-in is kept; this
+  // process is not the only one to use that file, so it is read again before it is written.
+  let auth = transport.auth
+  // Requests run side by side and meet the refusal together; a refresh token that is used once is gone, so they share one renewal.
+  let renewing: Promise<boolean> | null = null
+  const session = new McpHttpSession(transport.url, () => ({ ...transport.headers, ...(auth ? { Authorization: `Bearer ${auth.access}` } : {}) }), fetch, () => {
+    const refused = auth?.access
+    if (!refused) return Promise.resolve(false)
+    renewing ??= renewSignIn(loadCredentials, server.name, refused)
+      .then((renewed) => { if (renewed) auth = renewed; return renewed !== null })
+      .finally(() => { renewing = null })
+    return renewing
+  })
   const write = (message: Record<string, unknown>) => writeLine(filter ? filter.fromServer(message) : message)
   const inFlight = new Set<Promise<void>>()
   for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {

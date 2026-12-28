@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { generate, parse, walk } from 'css-tree'
 import { describe, expect, it, vi } from 'vitest'
-import { liftMenuPopover, menuItems, menuPortalHost, originScrollers, placeContextMenu, placeSubmenu, shouldHandleMenuKey } from './ContextMenu'
+import { firstFocused, liftMenuPopover, menuItems, menuKeyTarget, menuPortalHost, originScrollers, placeContextMenu, placeSubmenu, shortcutTarget, shouldHandleMenuKey } from './ContextMenu'
 
 function menuElement({ isConnected = true, open = false } = {}) {
   return {
@@ -180,6 +180,12 @@ describe('placeContextMenu', () => {
     expect(placeContextMenu({ x: 240, y: 540 }, 'start', false, size, viewport)).toEqual({ x: 240, y: 420 })
   })
 
+  it('keeps the toggle button clear on either side of the menu', () => {
+    const at = { x: 240, y: 540, flipY: 508 }
+    expect(placeContextMenu(at, 'end', false, size, viewport)).toEqual({ x: 80, y: 388 })
+    expect(placeContextMenu(at, 'end', false, size, { ...viewport, height: 700 })).toEqual({ x: 80, y: 540 })
+  })
+
   it('leaves a gap when placing the menu above the point', () => {
     expect(placeContextMenu({ x: 240, y: 200 }, 'start', true, size, viewport)).toEqual({ x: 240, y: 76 })
   })
@@ -232,6 +238,19 @@ describe('lifted menu styles', () => {
       margin: '0',
       color: 'var(--text)'
     })
+  })
+
+  it('lifts the height cap for menus of actions, never for lists of choices', () => {
+    const css = parse(readFileSync(new URL('../styles.css', import.meta.url), 'utf8'))
+    const uncapped: string[] = []
+    walk(css, {
+      visit: 'Rule',
+      enter(rule) {
+        const selector = generate(rule.prelude)
+        if (selector.startsWith('.context-menu') && generate(rule.block).includes('max-height')) uncapped.push(selector)
+      }
+    })
+    expect(uncapped).toEqual(['.context-menu:not(:has(.chat-picker-item,.chat-projects-item))'])
   })
 
   it('keeps the model menu outer frame non-scrolling with a dedicated scroller above the fixed effort footer', () => {
@@ -309,7 +328,41 @@ describe('menuItems', () => {
 
     expect(found).toEqual([item])
     expect(queries).toEqual([
-      ':scope > [role^="menuitem"]:not(:disabled), :scope > [data-menu-scroll] > [role^="menuitem"]:not(:disabled), :scope > :not([role="menu"]) > [data-menu-group] > [role^="menuitem"]:not(:disabled)'
+      ':scope > [role^="menuitem"]:not(:disabled), :scope > [data-menu-scroll] > [role^="menuitem"]:not(:disabled), :scope > .menu-row > [role^="menuitem"]:not(:disabled), :scope > :not([role="menu"]) > [data-menu-group] > [role^="menuitem"]:not(:disabled)'
     ])
+  })
+})
+
+describe('the keyboard in a menu', () => {
+  const item = (role: string, checked?: boolean) => ({ getAttribute: (name: string) => name === 'role' ? role : checked === undefined ? null : String(checked) })
+
+  it('starts at the choice made, and at the first item where none is or the menu is of actions', () => {
+    const [one, two, three] = [item('menuitemradio', false), item('menuitemradio', true), item('menuitem')]
+    expect(firstFocused([one, two, three])).toBe(two)
+    expect(firstFocused([one, three])).toBe(one)
+    expect(firstFocused([three, one, two])).toBe(three)
+    expect(firstFocused([])).toBeUndefined()
+  })
+
+  it('goes round with the arrows and to the ends with Home and End', () => {
+    expect([0, 2, -1].map((from) => menuKeyTarget('ArrowDown', from, 3))).toEqual([1, 0, 0])
+    expect([0, 2, -1].map((from) => menuKeyTarget('ArrowUp', from, 3))).toEqual([2, 1, 2])
+    expect(menuKeyTarget('Home', 2, 3)).toBe(0)
+    expect(menuKeyTarget('End', 0, 3)).toBe(2)
+    expect(menuKeyTarget('a', 0, 3)).toBeNull()
+  })
+
+  it('matches single-key shortcuts case-insensitively and ignores modifiers, IME and text inputs', () => {
+    const pin = { id: 'pin', dataset: { menuShortcut: 'p' } }
+    const open = { id: 'open', dataset: { menuShortcut: 'o' } }
+    expect(shortcutTarget([pin, open], { key: 'p' })).toBe(pin)
+    expect(shortcutTarget([pin, open], { key: 'O' })).toBe(open)
+    expect(shortcutTarget([pin, open], { key: 'p', ctrlKey: true })).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'p', metaKey: true })).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'p', altKey: true })).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'p', isComposing: true })).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'p' }, 'INPUT')).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'p' }, 'TEXTAREA')).toBeNull()
+    expect(shortcutTarget([pin, open], { key: 'Enter' })).toBeNull()
   })
 })

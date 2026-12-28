@@ -1,7 +1,9 @@
-import { getLocale, localized, t, tr } from '../i18n'
-import { useCallback, useMemo, useState } from 'react'
+import { getLanguage, localized, t, tr } from '../i18n'
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
 import { AGENT_KINDS, TASK_STATUSES, type AgentKind } from '@antumi/protocol'
-import { useCore } from '../core-store'
+import { annualSeason } from '../annual-review'
+import { useCore, useHostKey } from '../core-store'
+import { dayKey } from '../day-key'
 import { DASHBOARD_RANGES, type DashboardRange } from '../dashboard-model'
 import { STATUS_LABEL } from '../labels'
 import { percent } from '../stat-format'
@@ -11,19 +13,25 @@ import { DashboardKpis } from './DashboardKpis'
 import { SmallModelStats } from './SmallModelStats'
 import { UsageDays } from './UsageDays'
 import { AgentUsage, TokenMix } from './UsageRings'
-import { UsageAccounts, UsageModels, useAccountName } from './UsageTables'
+import { UsageAccounts, UsageModels, UsageProjects, projectLabel, useAccountName } from './UsageTables'
 import { agentLabel } from '../labels'
-import { agentShares, mergeAccountDrill, mergeModelDrill, sameDrill, useDashboardReport, type UsageDrill } from '../usage-report'
-import { AgentIcon, RefreshIcon } from './icons'
+import { usageCardKinds } from '../usage-card'
+import { agentShares, mergeAccountDrill, mergeModelDrill, sameDrill, usageTokens, useDashboardReport, type UsageDrill } from '../usage-report'
+import { AgentIcon, RefreshIcon, ShareIcon } from './icons'
 import { ModelBreakdown } from './ModelBreakdown'
 import { Segmented } from './SettingsControls'
 import { StatusIcon } from './StatusIcon'
+
+// Loaded when first drawn: it brings the Markdown renderer, which a page of figures need not.
+const PluginOverviewCards = lazy(() => import('./PluginOverviewCards').then((module) => ({ default: module.PluginOverviewCards })))
+const AnnualReviewDialog = lazy(() => import('./AnnualReviewDialog').then((module) => ({ default: module.AnnualReviewDialog })))
+const UsageShareDialog = lazy(() => import('./UsageShareDialog').then((module) => ({ default: module.UsageShareDialog })))
 
 const SOURCE_OPTIONS = localized(() => [
   { value: 'all', label: t('UsageAnalytics.all') }, { value: 'antumi', label: 'Antumi' }, { value: 'external', label: t('UsageAnalytics.external') }
 ] as const)
 const RANGE_OPTIONS = localized(() => DASHBOARD_RANGES.map((range) => ({ value: String(range), label: t('DashboardPanel.days', { range }) })))
-const reportTime = (at: number) => new Intl.DateTimeFormat(getLocale(), { hour: '2-digit', minute: '2-digit', hour12: false }).format(at)
+const reportTime = (at: number) => new Intl.DateTimeFormat(getLanguage(), { hour: '2-digit', minute: '2-digit', hour12: false }).format(at)
 
 // What the tasks are now: the range does not apply, a task has no history of its statuses.
 function TaskStatuses() {
@@ -59,11 +67,12 @@ function TaskStatuses() {
   )
 }
 
-// What an agent's page is narrowed to further: one of its models or accounts.
+// What the page is narrowed to beyond an agent: a project, or one of the agent's models or accounts.
 function DrillChip({ drill, onClear }: { drill: UsageDrill; onClear: () => void }) {
+  const host = useHostKey()
   const name = useAccountName()
-  if (drill.agent === undefined || (drill.account === undefined && drill.model === undefined)) return null
-  const parts = [...(drill.account !== undefined ? [name(drill.agent, drill.account, drill.identity)] : []), ...(drill.model !== undefined ? [drill.model ?? t('UsageAnalytics.unknownModel')] : [])]
+  const parts = [...(drill.project !== undefined ? [projectLabel(host, drill.project)] : []), ...(drill.agent !== undefined && drill.account !== undefined ? [name(drill.agent, drill.account, drill.identity)] : []), ...(drill.model !== undefined ? [drill.model ?? t('UsageAnalytics.unknownModel')] : [])]
+  if (parts.length === 0) return null
   return (
     <span className="dashboard-drill">
       {parts.join(' · ')}
@@ -94,7 +103,11 @@ export function DashboardPanel() {
   const [drill, setDrill] = useState<UsageDrill>({})
   const updateDrill = useCallback((next: UsageDrill) => setDrill((current) => (sameDrill(current, next) ? current : next)), [])
   const { usageSupported, snapshot, statsError, loading, scanning, refresh } = useDashboardReport(range, drill)
+  const [sharing, setSharing] = useState(false)
+  const annual = useCore((state) => state.rpc?.features.includes('annual-review')) ? annualSeason(dayKey(new Date())) : null
+  const [reviewing, setReviewing] = useState<number | null>(null)
   const spent = snapshot?.usage ?? null
+  const shareable = snapshot !== null && usageCardKinds(snapshot).length > 0
   const days = snapshot ? snapshot.stats.days.slice(-snapshot.range) : []
   const empty = snapshot !== null && snapshot.stats.days.every((day) => day.runs === 0 && day.turns === 0 && (day.quickRequests ?? 0) === 0)
   const agents = useMemo(() => agentShares(spent?.models ?? []), [spent])
@@ -103,10 +116,11 @@ export function DashboardPanel() {
     <div className="dashboard-stats">
       <div className="dashboard-toolbar">
         <p className="muted">{snapshot && t('DashboardPanel.updated', { value1: reportTime(snapshot.at) })}</p>
+        {annual !== null && <button type="button" className="button" onClick={() => setReviewing(annual)}>{t('AnnualReview.heading', { year: String(annual) })}</button>}
         <DrillChip drill={drill} onClear={() => updateDrill({ source: drill.source, agent: drill.agent })} />
         {usageSupported && (
           <>
-            <AgentSwitch agents={snapshot?.usedAgents ?? []} value={drill.agent} onChange={(agent) => updateDrill({ source: drill.source, agent })} />
+            <AgentSwitch agents={snapshot?.usedAgents ?? []} value={drill.agent} onChange={(agent) => updateDrill({ source: drill.source, project: drill.project, agent })} />
             <Segmented
               labelId="dashboard-source"
               value={drill.source ?? 'all'}
@@ -126,6 +140,9 @@ export function DashboardPanel() {
         <button type="button" className="tool-button" aria-label={t('DashboardPanel.scanAndRefresh')} data-tooltip={t('DashboardPanel.scanAndRefresh')} disabled={busy} onClick={() => void refresh()}>
           <span className="dashboard-refresh" data-loading={busy || undefined}><RefreshIcon /></span>
         </button>
+        {usageSupported && (
+          <button type="button" className="tool-button" aria-label={t('UsageShare.title')} data-tooltip={t('UsageShare.title')} data-tooltip-side="top-end" disabled={!shareable} onClick={() => setSharing(true)}><ShareIcon /></button>
+        )}
       </div>
       {snapshot === null ? (
         <p className="dashboard-empty muted" role="status">{t(statsError ? 'DashboardPanel.failed' : 'DashboardPanel.loading')}</p>
@@ -143,7 +160,7 @@ export function DashboardPanel() {
           {spent && (
             <div className="dashboard-row">
               <TokenMix totals={spent.totals} />
-              <AgentUsage agents={agents} totals={spent.totals} onPick={(agent) => updateDrill({ source: drill.source, agent })} />
+              <AgentUsage agents={agents} totals={spent.totals} onPick={(agent) => updateDrill({ source: drill.source, project: drill.project, agent })} />
             </div>
           )}
           <div className="dashboard-row dashboard-row-wide">
@@ -156,6 +173,7 @@ export function DashboardPanel() {
                 const merged = mergeModelDrill(current, next)
                 return sameDrill(current, merged) ? current : merged
               })} />
+              {spent.projects && <UsageProjects projects={spent.projects} total={usageTokens(spent.totals)} onPick={(project) => setDrill((current) => current.project === project ? current : { ...current, project })} />}
               <UsageAccounts report={spent} drill={snapshot.drill} onDrill={(next) => setDrill((current) => {
                 const merged = mergeAccountDrill(current, next)
                 return sameDrill(current, merged) ? current : merged
@@ -167,6 +185,9 @@ export function DashboardPanel() {
           <ActivityHeatmap days={snapshot.stats.days} />
         </div>
       )}
+      <Suspense fallback={null}><PluginOverviewCards /></Suspense>
+      {reviewing !== null && <Suspense fallback={null}><AnnualReviewDialog year={reviewing} onClose={() => setReviewing(null)} /></Suspense>}
+      {sharing && snapshot && shareable && <Suspense fallback={null}><UsageShareDialog snapshot={snapshot} onClose={() => setSharing(false)} /></Suspense>}
     </div>
   )
 }

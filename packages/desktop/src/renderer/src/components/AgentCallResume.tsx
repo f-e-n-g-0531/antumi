@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { AgentCall, AgentCallResumeCheck, Conversation } from '@antumi/protocol'
 import { showAgentCalls } from '../agent-calls'
 import { useOccludesBrowser } from '../browser-occlusion'
-import { perform, useCore } from '../core-store'
+import { useCore, usePerform } from '../core-store'
 import { localized, t } from '../i18n'
 import { DelegationDialog } from './AgentDelegation'
 import { CloseIcon, WarningIcon } from './icons'
@@ -28,6 +28,7 @@ function delegatedAgain(call: AgentCall, profiles: Readonly<Record<string, unkno
 // turns the conversation took, and whether a later call already did the work. They may add a word
 // for the agent, or send the task again fresh instead.
 function ResumeDialog({ call, conversation, onClose, onAgain }: { call: AgentCall; conversation: Conversation; onClose(): void; onAgain(): void }) {
+  const perform = usePerform()
   useOccludesBrowser()
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -45,7 +46,7 @@ function ResumeDialog({ call, conversation, onClose, onAgain }: { call: AgentCal
     let current = true
     void perform((each) => each.call('agentCalls.resumeCheck', { id: conversation.id, callId: call.id })).then((found) => { if (current && found) setCheck(found) })
     return () => { current = false }
-  }, [rpc, conversation.id, call.id])
+  }, [rpc, conversation.id, call.id, perform])
   const resume = async () => {
     if (busy || !check || check.blocker) return
     setBusy(true)
@@ -69,7 +70,7 @@ function ResumeDialog({ call, conversation, onClose, onAgain }: { call: AgentCal
       <footer className="modal-footer">
         <button type="button" className="link-button delegation-history" disabled={busy} onClick={onAgain}>{t('AgentCallResume.again')}</button>
         <button type="button" className="button ghost" disabled={busy} onClick={onClose}>{t('ChatCommandSettings.cancel')}</button>
-        <button type="submit" className="button primary" disabled={busy || !check || check.blocker !== null}>{busy ? t('AgentProfiles.starting') : t('AgentCallResume.resume')}</button>
+        <button type="submit" className="button primary" disabled={busy || !check || check.blocker !== null}>{busy ? t('AgentProfiles.callState.starting') : t('AgentCallResume.resume')}</button>
       </footer>
     </form>
   </dialog>

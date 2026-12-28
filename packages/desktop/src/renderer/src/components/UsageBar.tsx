@@ -1,40 +1,51 @@
-import { getLocale, t, tr } from '../i18n'
+import { getLanguage, getLocale, t, tr } from '../i18n'
 import { useCallback, useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useOccludesBrowser } from '../browser-occlusion'
 import {
   AGENT_KINDS,
+  accountAuthState,
   accountUsage,
   agentAdvice,
   agentDescriptor,
+  onlyCap,
   quotaVerdict,
   scheduledQuotaReset,
   tightestWindow,
   usageAccount,
   usagePresentable,
+  usageWindowKey,
   windowPace,
   usageLevel,
   type AgentAccount,
   type AgentKind,
   type AgentUsage,
   type GlobalResets,
-  type ModelProvider,
+  type ResetSource,
   type ProviderPlanUsage,
   type QuotaAdvice,
+  type QuotaReading,
   type ResetCredit,
   type ResetCreditOutcome,
   type ResetCredits,
   type UsageForecast,
   type UsageWindow
 } from '@antumi/protocol'
-import { activateAccount, openUsageCard, refreshUsage, setSettingsOpen, spendResetCredit, useCore } from '../core-store'
+import { activateAccount, refreshUsage, spendResetCredit, useCore, useHostKey } from '../core-store'
+import { usageCardOpened, useWindow } from '../window-store'
+import { openHostSettings } from '../front-host'
 import { accountName, accountsOf } from '../agent-accounts'
 import { useInstalledAgents } from '../installed-agents'
 import { agentLabel } from '../labels'
+import { useHostPlace } from '../host-place'
+import { useHostPreferences } from '../host-preferences'
 import { usePreferences, type Preferences } from '../preferences'
 import { adviceText, alternativeAgent, lighterWorkStep, paceText, spacedText } from '../quota-advice-text'
-import { clearsText, elapsedPercent, formatClock, formatDuration, globalResetText, percentText, resetText, shownPercent, SPEND_OUTCOME_TEXT, spendNote, subscriptionText, useNow, walletText, windowLabel } from '../usage-format'
+import { clearsText, elapsedPercent, formatClock, formatDuration, globalResetText, percentText, resetText, sharedWindowModel, shownPercent, SPEND_OUTCOME_TEXT, spendNote, subscriptionText, useNow, walletText, windowLabel } from '../usage-format'
+import { ACCOUNT_UNCONFIRMED, shownPluginQuotas, usePluginQuotas, type ShownPluginQuota } from '../plugin-quotas'
 import { AgentIcon, CheckIcon, InfoIcon, WarningIcon } from './icons'
+import { ignoreHeldKey, PluginCheckinRow, useQuotaCheckin } from './PluginCheckinRow'
+import { PluginIconMark } from './PluginIconMark'
 import { ProviderMark } from './ProviderMark'
 import { Spinner } from './Spinner'
 import { forecastRunsOut, useQuotaForecasts } from '../quota-forecast'
@@ -45,9 +56,13 @@ function errorText(usage: AgentUsage): string {
     : t('UsageBar.failedToLoadRetriesAutomatically')
 }
 
-// A plan's key is the user's to update under the provider, not a CLI's to refresh.
+// A plan's key is the user's to update under the provider, not a CLI's to refresh. A 403 without
+// the plan is the subscription's to make, not the key's to fix.
 export function planErrorText(usage: Pick<ProviderPlanUsage, 'error'>): string {
-  return usage.error === 'auth-expired' ? t('UsageBar.providerKeyRejected') : t('UsageBar.failedToLoadRetriesAutomatically')
+  if (usage.error === 'auth-expired') return t('UsageBar.providerKeyRejected')
+  if (usage.error === 'no-subscription') return t('UsageBar.providerNoSubscription')
+  if (usage.error === ACCOUNT_UNCONFIRMED) return t('UsageBar.accountUnconfirmed')
+  return t('UsageBar.failedToLoadRetriesAutomatically')
 }
 
 // A credit this close to expiring is worth a nudge.
@@ -63,7 +78,7 @@ function expiryText(expiresAt: number | null, now: number): string {
     return t('UsageBar.expired')
   }
   const date = new Date(expiresAt)
-  const time = date.toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit', hour12: false })
+  const time = date.toLocaleTimeString(getLanguage(), { hour: '2-digit', minute: '2-digit', hour12: false })
   return t('UsageBar.expiresLeft', { value1: date.getMonth() + 1, value2: date.getDate(), time: time, value4: formatDuration(expiresAt - now) })
 }
 
@@ -167,7 +182,10 @@ export function ResetCreditList({ usage, credits, now, spending, onSpend, onChan
   )
 }
 
-const fullDate = (at: number) => new Date(at).toLocaleString(getLocale(), { hour12: false })
+const fullDate = (at: number) => new Date(at).toLocaleString(getLanguage(), { hour12: false })
+
+// Older cores do not say who told; they ask only these.
+const USUAL_SOURCES: readonly ResetSource[] = [{ name: 'LimitReset', url: 'https://limitreset.net' }, { name: 'Codex Resets', url: 'https://codex-resets.com' }]
 
 // What the service announced for everyone, from a community tracker: a word that it is not official,
 // and the credit the tracker asks for.
@@ -176,11 +194,13 @@ export function GlobalResetList({ resets, now }: { resets: GlobalResets; now: nu
   const quoteId = useId()
   const text = globalResetText(resets, now)
   const source = (url: string | null, label: string) => url && <a className="usage-card-global-source" href={url} target="_blank" rel="noreferrer">{label}</a>
+  const [first, second] = (resets.sources?.length ? resets.sources : USUAL_SOURCES)
+    .map(({ name, url }) => <a href={url} target="_blank" rel="noreferrer">{name}</a>)
   const attribution = (
     <span className="usage-card-global-attribution" title="">
       <button type="button" className="usage-card-global-info" aria-label={t('UsageBar.dataSources')} aria-describedby={sourceId}><InfoIcon /></button>
       <span id={sourceId} role="tooltip" className="usage-card-global-tooltip">
-        {tr('UsageBar.basedOnAnnouncementsOnXUnofficialInformationData', { value1: <a href="https://limitreset.net" target="_blank" rel="noreferrer">LimitReset</a>, value2: <a href="https://codex-resets.com" target="_blank" rel="noreferrer">Codex Resets</a> })}
+        {second ? tr('UsageBar.resetNewsFromTwo', { first, second }) : tr('UsageBar.resetNewsFromOne', { source: first })}
       </span>
     </span>
   )
@@ -204,7 +224,7 @@ export function GlobalResetList({ resets, now }: { resets: GlobalResets; now: nu
       )}
       {resets.latest && text.latest && (
         <div className="usage-card-global-line" title={fullDate(resets.latest.at)}>
-          {text.latest}
+          {text.latest}{' '}
           {source(resets.latest.sourceUrl, t('UsageBar.latestSource'))}
           {!text.chance && attribution}
         </div>
@@ -228,7 +248,7 @@ export function MeterHint({ display }: { display: Preferences['usageDisplay'] })
 }
 
 // One window in the card: its meter against the clock, when it resets, and what to do about it.
-export function UsageWindowRow({ window, now, display, showPace, forecast, advice, alternative, usage }: {
+export function UsageWindowRow({ window, now, display, showPace, forecast, advice, alternative, usage, omitModel = false }: {
   window: UsageWindow
   now: number
   display: Preferences['usageDisplay']
@@ -237,6 +257,7 @@ export function UsageWindowRow({ window, now, display, showPace, forecast, advic
   advice: readonly QuotaAdvice[]
   alternative: AgentKind | null
   usage?: AgentUsage
+  omitModel?: boolean
 }) {
   const elapsed = elapsedPercent(window, now)
   const mark = elapsed === null ? null : display === 'remaining' ? 100 - elapsed : elapsed
@@ -248,7 +269,7 @@ export function UsageWindowRow({ window, now, display, showPace, forecast, advic
   const runsOut = showPace && window.usedPercent < 100 ? forecastRunsOut(forecast, usage ? resetAt : undefined) : null
   return (
     <div className="usage-card-row" data-level={usageLevel(window.usedPercent)}>
-      <span className="usage-card-label">{windowLabel(window)}</span>
+      <span className="usage-card-label">{windowLabel(window, omitModel)}</span>
       <span
         className="usage-meter"
         aria-hidden="true"
@@ -284,6 +305,8 @@ export function UsageWindowRow({ window, now, display, showPace, forecast, advic
 // The agent's accounts, each with the window that would stop it first: picking one makes it the
 // account the agent's next process starts on.
 function AccountList({ accounts, active, now }: { accounts: readonly AgentAccount[]; active: string; now: number }) {
+  const host = useHostKey()
+  const at = useHostPlace()
   const readings = useCore((s) => s.accountUsage)
   const display = usePreferences((s) => s.usageDisplay)
   return (
@@ -298,6 +321,7 @@ function AccountList({ accounts, active, now }: { accounts: readonly AgentAccoun
           // (or what stands in for a missing one) where the window would be.
           const fact = tightest ? null : usage?.wallet ? walletText(usage.wallet) : usage?.subscription ? subscriptionText(usage.subscription) : null
           const chosen = account.id === active
+          const authState = accountAuthState(account)
           return (
             <button
               key={account.id}
@@ -306,12 +330,12 @@ function AccountList({ accounts, active, now }: { accounts: readonly AgentAccoun
               aria-checked={chosen}
               className="usage-card-account"
               disabled={!account.signedIn}
-              title={chosen ? undefined : t('AgentAccounts.switchTo', { value1: accountName(account) })}
-              onClick={() => { if (!chosen) void activateAccount(account.agent, account.id) }}
+              title={chosen ? undefined : t('AgentAccounts.switchTo', { value1: accountName(account, at) })}
+              onClick={() => { if (!chosen) void activateAccount(host, account.agent, account.id) }}
             >
               <span className="usage-card-account-check" aria-hidden="true">{chosen && <CheckIcon />}</span>
-              <span className="usage-card-account-name">{accountName(account)}</span>
-              {!account.signedIn ? <span className="usage-card-account-value">{t('InstalledAgentsSettings.notSignedIn')}</span> : tightest ? (
+              <span className="usage-card-account-name">{accountName(account, at)}</span>
+              {!account.signedIn ? <span className="usage-card-account-value">{t(authState === 'checking' ? 'InstalledAgentsSettings.signInChecking' : authState === 'failed' ? 'InstalledAgentsSettings.signInCheckFailed' : 'InstalledAgentsSettings.notSignedIn')}</span> : tightest ? (
                 <>
                   <span className="usage-meter" data-level={usageLevel(tightest.usedPercent)} aria-hidden="true">
                     <span style={{ width: `${shownPercent(tightest, display)}%` }} />
@@ -326,7 +350,7 @@ function AccountList({ accounts, active, now }: { accounts: readonly AgentAccoun
           )
         })}
       </div>
-      <button type="button" className="link-button usage-card-accounts-manage" onClick={() => setSettingsOpen(true, 'accounts')}>{t('AgentAccounts.manage')}</button>
+      <button type="button" className="link-button usage-card-accounts-manage" onClick={() => openHostSettings(host, 'accounts')}>{t('AgentAccounts.manage')}</button>
     </div>
   )
 }
@@ -337,8 +361,9 @@ const CARD_DELAY_MS = 300
 const CARD_HIDE_DELAY_MS = 200
 
 // A segment's card: opened by hover after a delay, pinned by a click, closed by Escape or a click
-// elsewhere. While `holding`, it stays put however the pointer wanders.
-function useUsageCard(holding: boolean) {
+// elsewhere. While `holding`, it stays put however the pointer wanders. focusCard: opening it puts
+// the focus on the card itself, for one whose first button does something outside Antumi.
+function useUsageCard(holding: boolean, focusCard = false) {
   const cardId = useId()
   const [anchor, setAnchor] = useState<DOMRect | null>(null)
   const [pinned, setPinned] = useState(false)
@@ -386,8 +411,12 @@ function useUsageCard(holding: boolean) {
     }
   }, [anchor, close])
   useEffect(() => {
+    if (!pinned) return
+    if (focusCard) card.current?.focus()
     // Past the info buttons: focused, one would open its tooltip over the card unasked.
-    if (pinned) card.current?.querySelector<HTMLButtonElement>('button:not(.usage-card-meter-info, .usage-card-global-info)')?.focus()
+    else card.current?.querySelector<HTMLButtonElement>('button:not(.usage-card-meter-info, .usage-card-global-info)')?.focus()
+    // Only on being pinned: what the card turns out to hold later moves no focus.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinned])
   const triggerProps = {
     ref: trigger,
@@ -396,18 +425,20 @@ function useUsageCard(holding: boolean) {
     'aria-controls': anchor ? cardId : undefined,
     onMouseEnter: (event: ReactMouseEvent<HTMLButtonElement>) => show(event.currentTarget, CARD_DELAY_MS),
     onMouseLeave: hide,
+    onKeyDown: ignoreHeldKey,
     onClick: () => (pinned ? close() : open())
   }
-  return { anchor, cardId, card, open, keepOpen, hide, triggerProps }
+  return { anchor, pinned, cardId, card, open, close, keepOpen, hide, triggerProps }
 }
 
 function useRefreshing(): [boolean, () => void] {
+  const host = useHostKey()
   const [refreshing, setRefreshing] = useState(false)
   const refresh = async () => {
     if (refreshing) return
     setRefreshing(true)
     try {
-      await refreshUsage()
+      await refreshUsage(host)
     } finally {
       setRefreshing(false)
     }
@@ -446,6 +477,7 @@ function UsageCardFrame({ label, title, timed, frame, footer, children }: {
       id={id}
       ref={cardRef}
       role="dialog"
+      tabIndex={-1}
       data-non-modal=""
       aria-label={label}
       className="usage-card"
@@ -470,9 +502,18 @@ function UsageCardFrame({ label, title, timed, frame, footer, children }: {
   )
 }
 
-function footerText(usage: Pick<AgentUsage, 'status' | 'windows' | 'updatedAt'>, error: string, now: number): string {
+function UsageFact({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="usage-card-fact">
+      <span className="usage-card-label">{label}</span>
+      <span className="usage-card-value">{value}</span>
+    </div>
+  )
+}
+
+function footerText(usage: QuotaReading, error: string, now: number): string {
   return usage.status === 'error'
-    ? `${error}${usage.windows.length > 0 ? t('UsageBar.dataAsOf', { value1: formatClock(usage.updatedAt, now) }) : ''}`
+    ? `${error}${usagePresentable(usage) ? t('UsageBar.dataAsOf', { value1: formatClock(usage.updatedAt, now) }) : ''}`
     : t('UsageBar.updatedAgo', { value1: formatDuration(now - usage.updatedAt) })
 }
 
@@ -496,6 +537,7 @@ function UsageCard({ usage, accounts, accountLabel, now, advice, alternative, sh
 }) {
   const display = usePreferences((s) => s.usageDisplay)
   const forecasts = useQuotaForecasts().filter((entry) => entry.agent === usage.agent && entry.account === usageAccount(usage))
+  const omitModel = sharedWindowModel(usage.windows)
   const title = (
     <>
       {agentLabel(usage.agent)}
@@ -506,21 +548,11 @@ function UsageCard({ usage, accounts, accountLabel, now, advice, alternative, sh
   return (
     <UsageCardFrame label={t('UsageBar.usageQuota', { value1: agentLabel(usage.agent) })} title={title} timed={timedWindows(usage.windows, now)} frame={frame} footer={footerText(usage, errorText(usage), now)}>
       {/* What the service reports beside its windows. Neither is a meter, since neither came with a period. */}
-      {usage.wallet && (
-        <div className="usage-card-fact">
-          <span className="usage-card-label">{t('AgentAccounts.wallet')}</span>
-          <span className="usage-card-value">{walletText(usage.wallet)}</span>
-        </div>
-      )}
-      {usage.subscription && (
-        <div className="usage-card-fact">
-          <span className="usage-card-label">{t('AgentAccounts.subscription')}</span>
-          <span className="usage-card-value">{subscriptionText(usage.subscription)}</span>
-        </div>
-      )}
+      {usage.wallet && <UsageFact label={t('AgentAccounts.wallet')} value={walletText(usage.wallet)} />}
+      {usage.subscription && <UsageFact label={t('AgentAccounts.subscription')} value={subscriptionText(usage.subscription)} />}
       {usage.windows.map((window) => (
         <UsageWindowRow
-          key={`${window.kind}-${window.model}`}
+          key={usageWindowKey(window)}
           window={window}
           now={now}
           display={display}
@@ -529,6 +561,7 @@ function UsageCard({ usage, accounts, accountLabel, now, advice, alternative, sh
           advice={advice.filter((item) => item.window.kind === window.kind && item.window.model === window.model)}
           alternative={alternative}
           usage={usage}
+          omitModel={omitModel}
         />
       ))}
       {usage.resetCredits && (usage.resetCredits.available > 0 || usage.resetCredits.blockedBy || spending) && (
@@ -540,8 +573,10 @@ function UsageCard({ usage, accounts, accountLabel, now, advice, alternative, sh
   )
 }
 
-// Model-specific caps only take footer space once they are the ones about to bite.
+// Model-specific caps only take footer space once they are the ones about to bite, unless they all
+// cap the same models (OpenCode Go): then they are the reading. Gemini's one per model stay out.
 function inlineWindows(windows: readonly UsageWindow[]): UsageWindow[] {
+  if (onlyCap(windows) !== null) return [...windows]
   return windows.filter((window) => window.model === null || usageLevel(window.usedPercent) !== 'normal')
 }
 
@@ -550,6 +585,7 @@ function inlineWindows(windows: readonly UsageWindow[]): UsageWindow[] {
 function SegmentWindows({ windows }: { windows: readonly UsageWindow[] }) {
   const display = usePreferences((s) => s.usageDisplay)
   const tightest = tightestWindow(windows)
+  const omitModel = sharedWindowModel(windows)
   return (
     <>
       {tightest && (
@@ -558,9 +594,9 @@ function SegmentWindows({ windows }: { windows: readonly UsageWindow[] }) {
         </span>
       )}
       {windows.map((window, index) => (
-        <span key={`${window.kind}-${window.model}`} className="usage-window" data-level={usageLevel(window.usedPercent)}>
+        <span key={usageWindowKey(window)} className="usage-window" data-level={usageLevel(window.usedPercent)}>
           {index > 0 && <span className="usage-separator">·</span>}
-          {windowLabel(window)} {percentText(window, display)}
+          {windowLabel(window, omitModel)} {percentText(window, display)}
         </span>
       ))}
     </>
@@ -568,14 +604,16 @@ function SegmentWindows({ windows }: { windows: readonly UsageWindow[] }) {
 }
 
 function UsageSegment({ usage, now }: { usage: AgentUsage; now: number }) {
+  const host = useHostKey()
   const adviceOn = usePreferences((s) => s.quotaAdvice)
   const allUsage = useCore((s) => s.usage)
   const installed = useInstalledAgents()
-  const requested = useCore((s) => s.usageCardAgent === usage.agent)
+  const requested = useWindow((s) => s.usageCardAgent?.host === host && s.usageCardAgent.agent === usage.agent)
   const allAccounts = useCore((s) => s.accounts)
   const accounts = accountsOf(allAccounts, usage.agent)
   const shownAccount = accounts.length > 1 ? accounts.find((account) => account.id === usageAccount(usage)) : undefined
-  const accountLabel = shownAccount ? accountName(shownAccount) : null
+  const at = useHostPlace()
+  const accountLabel = shownAccount ? accountName(shownAccount, at) : null
   const advice = adviceOn ? agentAdvice(usage, now) : []
   const usages = AGENT_KINDS.map((agent) => allUsage?.[agent]).filter((entry) => entry !== undefined)
   const alternative = advice.length > 0 ? alternativeAgent(usage.agent, usages, installed, now) : null
@@ -593,7 +631,7 @@ function UsageSegment({ usage, now }: { usage: AgentUsage; now: number }) {
   const spend = async (requestId: string, creditId?: string) => {
     setSpending({ phase: 'pending', creditId, requestId })
     try {
-      setSpending({ phase: 'done', outcome: await spendResetCredit(usage.agent, requestId, creditId, usageAccount(usage)) })
+      setSpending({ phase: 'done', outcome: await spendResetCredit(host, usage.agent, requestId, creditId, usageAccount(usage)) })
     } catch (error) {
       setSpending({ phase: 'failed', creditId, requestId, error: error instanceof Error ? error.message : String(error) })
     }
@@ -606,7 +644,7 @@ function UsageSegment({ usage, now }: { usage: AgentUsage; now: number }) {
   useEffect(() => {
     if (!requested) return
     open()
-    openUsageCard(null)
+    usageCardOpened()
   }, [requested, open])
   return (
     <>
@@ -649,26 +687,29 @@ function UsageSegment({ usage, now }: { usage: AgentUsage; now: number }) {
   )
 }
 
-// A model provider's plan, read with its key: the same segment and card, without an account's extras.
-function ProviderUsageSegment({ provider, usage, now }: { provider: ModelProvider; usage: ProviderPlanUsage; now: number }) {
+// A model provider's plan, read with its key, or a quota a plugin reads: the same segment and card,
+// without an account's extras.
+function PlanUsageSegment({ name, mark, usage, now, quota }: { name: string; mark: ReactNode; usage: ProviderPlanUsage; now: number; quota?: ShownPluginQuota }) {
+  const checkin = useQuotaCheckin(quota)
   const display = usePreferences((s) => s.usageDisplay)
   const showPace = usePreferences((s) => s.quotaAdvice)
   const [refreshing, refresh] = useRefreshing()
-  const { anchor, cardId, card, keepOpen, hide, triggerProps } = useUsageCard(false)
+  const { anchor, pinned, cardId, card, close, keepOpen, hide, triggerProps } = useUsageCard(false, checkin !== undefined)
   const error = planErrorText(usage)
   const title = (
     <>
-      {provider.name}
+      {name}
       {usage.plan && <span className="muted"> · {usage.plan}</span>}
     </>
   )
   return (
     <>
       <button type="button" className="usage-segment" data-stale={usage.status === 'error' || undefined} {...triggerProps}>
-        <span className="usage-agent" role="img" aria-label={provider.name}>
-          <ProviderMark preset={provider.preset} />
+        <span className="usage-agent" role="img" aria-label={name}>
+          {mark}
         </span>
         <SegmentWindows windows={inlineWindows(usage.windows)} />
+        {usage.wallet && <span className="usage-window">{walletText(usage.wallet)}</span>}
         {usage.status === 'error' && (
           <span className="usage-stale" role="img" aria-label={error}>
             ⚠
@@ -677,15 +718,19 @@ function ProviderUsageSegment({ provider, usage, now }: { provider: ModelProvide
       </button>
       {anchor && createPortal(
         <UsageCardFrame
-          label={t('UsageBar.usageQuota', { value1: provider.name })}
+          label={t('UsageBar.usageQuota', { value1: name })}
           title={title}
           timed={timedWindows(usage.windows, now)}
           frame={{ anchor, id: cardId, cardRef: card, onEnter: keepOpen, onLeave: hide, onRefresh: refresh, refreshing }}
           footer={footerText(usage, error, now)}
         >
+          {usage.wallet && <UsageFact label={t('AgentAccounts.wallet')} value={walletText(usage.wallet)} />}
+          {usage.wallet?.toppedUp && <UsageFact label={t('UsageBar.toppedUpBalance')} value={usage.wallet.toppedUp} />}
+          {usage.wallet?.granted && <UsageFact label={t('UsageBar.grantedBalance')} value={usage.wallet.granted} />}
           {usage.windows.map((window) => (
-            <UsageWindowRow key={`${window.kind}-${window.model}`} window={window} now={now} display={display} showPace={showPace} forecast={undefined} advice={[]} alternative={null} />
+            <UsageWindowRow key={usageWindowKey(window)} window={window} now={now} display={display} showPace={showPace} forecast={undefined} advice={[]} alternative={null} omitModel={sharedWindowModel(usage.windows)} />
           ))}
+          {quota && checkin && <PluginCheckinRow quota={quota} checkin={checkin} place="card" actions={pinned} onManage={close} />}
         </UsageCardFrame>,
         document.body
       )}
@@ -697,8 +742,12 @@ export function UsageBar() {
   const usage = useCore((s) => s.usage)
   const providers = useCore((s) => s.modelProviders)
   const visible = usePreferences((s) => s.showUsage)
-  const hidden = usePreferences((s) => s.hiddenUsageAgents)
-  const hiddenProviders = usePreferences((s) => s.hiddenUsageProviders)
+  const hidden = useHostPreferences((s) => s.hiddenUsageAgents)
+  const disabled = useHostPreferences((s) => s.disabledAgents)
+  const hiddenProviders = useHostPreferences((s) => s.hiddenUsageProviders)
+  const readings = usePluginQuotas((s) => s.quotas)
+  const plugins = useCore((s) => s.plugins)
+  const hiddenQuotas = useHostPreferences((s) => s.hiddenUsagePluginQuotas)
   const now = useNow(60_000)
 
   if (!visible) {
@@ -709,29 +758,34 @@ export function UsageBar() {
     const plan = provider.planUsage
     return plan && !hiddenProviders.includes(provider.id) && (plan.status === 'error' || usagePresentable(plan)) ? [{ provider, plan }] : []
   })
+  const quotas = shownPluginQuotas(readings, plugins).filter(({ key }) => !hiddenQuotas.includes(key))
   // An older core has no usage methods: no agent segment rather than a dead one.
   const known = usage === null ? [] : AGENT_KINDS.map((agent) => usage[agent]).filter((entry) => entry !== undefined)
-  const selected = known.filter((entry) => !hidden.includes(entry.agent))
+  const selected = known.filter((entry) => !hidden.includes(entry.agent) && !disabled.includes(entry.agent))
   // Only a reading with something to show gets a segment; an empty one (an older CLI, no answer) is
   // not a sign-in failure, so it is not named in the hint either. A failed read keeps its segment
   // even with nothing read yet: its warning is what tells the user to sign in again.
   const shown = selected.filter((entry) => entry.status === 'error' || usagePresentable(entry))
   const signedOut = selected.filter((entry) => entry.status === 'signed-out')
-  const loading = usage !== null && known.length === 0 && plans.length === 0
-  const signInHint = shown.length === 0 && signedOut.length > 0
-  if (!loading && !signInHint && shown.length === 0 && plans.length === 0) return null
+  const loading = usage !== null && known.length === 0 && plans.length === 0 && quotas.length === 0
+  // Its long text would push the quotas there are out of the bar.
+  const signInHint = shown.length === 0 && plans.length === 0 && quotas.length === 0 && signedOut.length > 0
+  if (!loading && !signInHint && shown.length === 0 && plans.length === 0 && quotas.length === 0) return null
 
   return (
     <div className="statusbar-group" aria-label={t('UsageBar.agentUsageQuota')}>
       {loading && <span className="statusbar-hint">{t('UsageBar.loadingUsageQuota')}</span>}
       {signInHint && (
-        <span className="statusbar-hint">{tr('UsageBar.noSignInDetectedForUsageQuotaAppears', { value1: new Intl.ListFormat(getLocale(), { type: 'disjunction' }).format(signedOut.map((entry) => agentLabel(entry.agent))) })}</span>
+        <span className="statusbar-hint">{tr('UsageBar.noSignInDetectedForUsageQuotaAppears', { value1: new Intl.ListFormat(getLanguage(), { type: 'disjunction' }).format(signedOut.map((entry) => agentLabel(entry.agent))) })}</span>
       )}
       {shown.map((entry) => (
         <UsageSegment key={entry.agent} usage={entry} now={now} />
       ))}
       {plans.map(({ provider, plan }) => (
-        <ProviderUsageSegment key={provider.id} provider={provider} usage={plan} now={now} />
+        <PlanUsageSegment key={provider.id} name={provider.name} mark={<ProviderMark preset={provider.preset} />} usage={plan} now={now} />
+      ))}
+      {quotas.map((quota) => (
+        <PlanUsageSegment key={quota.key} name={quota.name} mark={<PluginIconMark icon={quota.icon} />} usage={quota.usage} now={now} quota={quota} />
       ))}
     </div>
   )

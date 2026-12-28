@@ -1,7 +1,7 @@
-import { getLocale, t, tr } from '../i18n'
+import { getLanguage, t, tr } from '../i18n'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { WireEntry, WireStage } from '@antumi/protocol'
-import { useCore } from '../core-store'
+import { useCore, useHostKey } from '../core-store'
 import { canRevealFile, revealFile } from '../desktop-bridge'
 import { agentLabel } from '../labels'
 import { formatBytes, groupWireEntries, isWireStream, mergeWireEntries, streamLabel, streamText, totalSize, WIRE_DIR_LABEL, WIRE_MARK, wireDetail, wireJsonl, wireLabel, wireMatches, wireSize, wireTime } from '../wire-entries'
@@ -22,7 +22,7 @@ function held(shown: Shown, entries: WireEntry[]): Shown {
 }
 
 function stageText(stage: WireStage): string {
-  const started = new Date(stage.startedAt).toLocaleString(getLocale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  const started = new Date(stage.startedAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
   const agent = stage.agent ? agentLabel(stage.agent) : t('WireLogView.failedToStart')
   const running = stage.agent && stage.endedAt === null ? t('WireLogView.running') : ''
   return `${agent} · ${started}${running} · ${formatBytes(stage.bytes)}`
@@ -89,6 +89,7 @@ function StreamRow({ entries, open, onToggle, isOpen, onToggleEntry }: {
 // What passed between core and the conversation's agent, line by line, as core's wire log kept
 // it: one stage at a time, newest stage first, following new lines while it is open.
 export function WireLogView({ conversationId }: { conversationId: string }) {
+  const host = useHostKey()
   const rpc = useCore((state) => state.rpc)
   // null follows the newest stage, a new one included.
   const [chosen, setChosen] = useState<string | null>(null)
@@ -142,12 +143,12 @@ export function WireLogView({ conversationId }: { conversationId: string }) {
 
   const needle = query.trim().toLowerCase()
   const entries = shown?.entries ?? []
-  const streamCount = useMemo(() => entries.filter(isWireStream).length, [entries, getLocale()])
+  const streamCount = useMemo(() => entries.filter(isWireStream).length, [entries, getLanguage()])
   const visible = useMemo(
     () => entries.filter((entry) => (showStream || !isWireStream(entry)) && wireMatches(entry, needle)),
-    [entries, showStream, needle, getLocale()]
+    [entries, showStream, needle, getLanguage()]
   )
-  const rows = useMemo(() => groupWireEntries(visible), [visible, getLocale()])
+  const rows = useMemo(() => groupWireEntries(visible), [visible, getLanguage()])
 
   useLayoutEffect(() => {
     const list = listRef.current
@@ -212,8 +213,8 @@ export function WireLogView({ conversationId }: { conversationId: string }) {
           onClick={() => setShowStream(!showStream)}
         >{tr('WireLogView.streamDeltas_2215', { streamCount: streamCount })}</button>
         <CopyButton text={wireJsonl(visible)} label={t('WireLogView.copyDisplayedLinesJsonl', { value1: visible.length })} />
-        {stage && canRevealFile() && (
-          <button type="button" className="tool-button" aria-label={t('ChatPreviewCard.showFile')} data-tooltip={t('WireLogView.showInFileManager')} onClick={() => void revealFile([stage.file])}>
+        {stage && canRevealFile(host) && (
+          <button type="button" className="tool-button" aria-label={t('ChatPreviewCard.showFile')} data-tooltip={t('WireLogView.showInFileManager')} onClick={() => void revealFile(host, [stage.file])}>
             <FolderIcon />
           </button>
         )}

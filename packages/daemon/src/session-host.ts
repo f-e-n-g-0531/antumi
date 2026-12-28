@@ -1,20 +1,29 @@
-import { PROCESS_OWNER_ENV, type AgentKind } from '@antumi/protocol'
+import { agentCliOwner, PROCESS_OWNER_ENV, type AgentKind } from '@antumi/protocol'
 import { randomUUID } from 'node:crypto'
-import type {
-  DaemonEvent,
-  DaemonMethod,
-  DaemonParsedParams,
-  DaemonResult,
-  SessionInfo,
-  SessionIo
-} from '@antumi/protocol/node'
+import { basename, dirname } from 'node:path'
+import { processImage, type DaemonEvent, type DaemonMethod, type DaemonParsedParams, type DaemonResult, type SessionInfo, type SessionIo } from '@antumi/protocol/node'
 import { OutputBuffer } from './output-buffer'
+import type { OutputSource } from './daemon-clients'
 import { startPipe } from './pipe-session'
 import { startPty } from './pty-session'
 import type { AwakeBackendStatus } from './awake-service'
 import { SessionPorts } from './session-ports'
 import { readProcessTable, type ProcessIdentity } from './listening-processes'
 import { runsUnder } from './process-lineage'
+
+// The .app this process runs from on macOS; Windows and Linux daemons are the Node binary itself.
+function bundleOf(executable: string): string | null {
+  const macos = dirname(executable)
+  const contents = dirname(macos)
+  const bundle = dirname(contents)
+  return basename(macos) === 'MacOS' && basename(contents) === 'Contents' && bundle.endsWith('.app') ? bundle : null
+}
+
+// Inode is cached inside processImage; the mapped path is read again on each info, because a
+// bundle renamed after the first read still leaves the leftover process under the old inode.
+function imageOfThisProcess() {
+  return processImage()
+}
 
 // Enough for a reattaching UI to repaint recent output; not a full history.
 const PTY_SCROLLBACK_CHARS = 512 * 1024
@@ -32,8 +41,8 @@ export type HostedProcess = {
 }
 
 export type ProcessEvents = {
-  output(data: string): void
-  errorOutput(data: string): void
+  output(data: string, source?: OutputSource): void
+  errorOutput(data: string, source?: OutputSource): void
   exit(exitCode: number): void
 }
 
@@ -54,7 +63,7 @@ type Session = {
 }
 
 export type DaemonHandlers = {
-  [M in DaemonMethod]: (params: DaemonParsedParams<M>) => M extends 'portsList' | 'portsStop' | 'processUnder' ? Promise<DaemonResult<M>> : DaemonResult<M>
+  [M in DaemonMethod]: (params: DaemonParsedParams<M>) => M extends 'info' | 'portsList' | 'portsStop' | 'processUnder' ? Promise<DaemonResult<M>> : DaemonResult<M>
 }
 
 const NOT_STARTED: HostedProcess = { write() {}, resize() {}, requestExit() {}, kill() {} }
@@ -73,13 +82,14 @@ const NO_AWAKE: AwakeController = {
 type Lifecycle = { version: string; leave(): void }
 const NO_LIFECYCLE: Lifecycle = { version: '0.0.0', leave() {} }
 
-export function createSessionHost(emit: (event: DaemonEvent) => void, awake: AwakeController = NO_AWAKE, lifecycle: Lifecycle = NO_LIFECYCLE, processes: () => Promise<ProcessIdentity[]> = readProcessTable): {
+export function createSessionHost(emit: (event: DaemonEvent, source?: OutputSource) => void, awake: AwakeController = NO_AWAKE, lifecycle: Lifecycle = NO_LIFECYCLE, processes: () => Promise<ProcessIdentity[]> = readProcessTable): {
   handlers: DaemonHandlers
   killAll(): void
 } {
   const sessions = new Map<string, Session>()
   // Set once it has agreed to leave: nothing may start between that answer and its going.
   let retiring = false
+  void processImage()
   const ports = new SessionPorts(() => [...sessions.values()].flatMap((session) => session.exitCode === null && session.process.pid !== undefined
     ? [{ sessionId: session.id, pid: session.process.pid, canStopRoot: session.io === 'pty' }]
     : []))
@@ -113,10 +123,10 @@ export function createSessionHost(emit: (event: DaemonEvent) => void, awake: Awa
     sessions.set(sessionId, session)
     try {
       session.process = start({
-        output: (data) => emit({ event: 'data', sessionId, data, offset: output.append(data) }),
-        errorOutput: (data) => {
+        output: (data, source) => emit({ event: 'data', sessionId, data, offset: output.append(data) }, source),
+        errorOutput: (data, source) => {
           stderr?.append(data)
-          emit({ event: 'stderr', sessionId, data })
+          emit({ event: 'stderr', sessionId, data }, source)
         },
         exit: (exitCode) => {
           if (session.timer) clearTimeout(session.timer)
@@ -147,7 +157,7 @@ export function createSessionHost(emit: (event: DaemonEvent) => void, awake: Awa
 
   function guard(agent?: AgentKind): void {
     if (retiring) throw new Error('daemon-retiring')
-    if (agent && [...sessions.values()].some((session) => session.exitCode === null && session.upgradeId && session.agent === agent)) throw new Error('agent-cli-maintenance-running')
+    if (agent && [...sessions.values()].some((session) => session.exitCode === null && session.upgradeId && session.agent && agentCliOwner(session.agent) === agentCliOwner(agent))) throw new Error('agent-cli-maintenance-running')
   }
 
   const handlers: DaemonHandlers = {
@@ -164,7 +174,7 @@ export function createSessionHost(emit: (event: DaemonEvent) => void, awake: Awa
     spawnCliUpgrade({ agent, upgradeId, cols, rows, ...launch }) {
       if (retiring) throw new Error('daemon-retiring')
       if ([...sessions.values()].some((session) => session.exitCode === null && session.upgradeId)) throw new Error('agent-cli-maintenance-running')
-      if ([...sessions.values()].some((session) => session.exitCode === null && (session.agent === agent || (session.io === 'pipe' && !session.agent)))) throw new Error('agent-cli-active')
+      if ([...sessions.values()].some((session) => session.exitCode === null && (session.agent ? agentCliOwner(session.agent) === agentCliOwner(agent) : session.io === 'pipe'))) throw new Error('agent-cli-active')
       return track('pty', (events) => startPty(launch, cols, rows, events), agent, upgradeId, undefined, { cols, rows })
     },
     spawn({ cols, rows, ...launch }) {
@@ -234,10 +244,21 @@ export function createSessionHost(emit: (event: DaemonEvent) => void, awake: Awa
     awakeStatus() {
       return awake.status()
     },
-    info() {
+    async info() {
       // clean-pipe: spawnPipeClean, which an agent answering on a chat platform is started with.
       // unset-env: removes Launch.unsetEnv keys before spawning an agent or login terminal.
-      return { version: lifecycle.version, pid: process.pid, features: ['agent-cli-maintenance', 'clean-pipe', 'unset-env'] }
+      // executable/bundle/inode: the app compares these with its own, so a leftover process from a
+      // renamed copy is replaced even when the version string did not change.
+      const { executable, inode } = await imageOfThisProcess()
+      const bundle = bundleOf(executable)
+      return {
+        version: lifecycle.version,
+        pid: process.pid,
+        features: ['agent-cli-maintenance', 'clean-pipe', 'unset-env'],
+        executable,
+        ...(bundle ? { bundle } : {}),
+        ...(inode ? { inode } : {})
+      }
     },
     retire() {
       if (retiring) return { retired: true, live: 0, blockers: [] }

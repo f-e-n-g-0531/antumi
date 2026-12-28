@@ -28,7 +28,7 @@ describe('agent proxy policy matrix', () => {
     const config = AgentProxySettings.parse({ ...settings(), agents: { antigravity: 'useProxy', codex: 'noProxy', claude: 'followGlobal', dsh: 'noProxy' } })
     for (const agent of AGENT_KINDS) {
       const result = resolveAgentProxy(config, agent, { env: { HTTP_PROXY: 'http://env:80' }, osProxy, platform: 'linux' })
-      expect(result.mode).toBe(['codex', 'dsh', 'kimi', 'codearts', 'qodercn'].includes(agent) ? 'direct' : agent === 'antigravity' ? 'inject' : 'inherit-env')
+      expect(result.mode).toBe(['codex', 'dsh', 'kimi', 'codearts', 'qodercn', 'doubao', 'raccoon'].includes(agent) ? 'direct' : agent === 'antigravity' ? 'inject' : 'inherit-env')
     }
   })
   it('supports advanced fields, empty uppercase fallback, and Windows case-insensitive lookup', () => {
@@ -59,6 +59,30 @@ it('removes stale caller and inherited overrides while keeping unrelated launch 
   expect(result.unsetEnv).toContain('SECRET')
   setActiveAgentProxy(value)
   expect(applyActiveAgentProxy('dsh').unsetEnv).toContain('npm_config_proxy')
+})
+it('tracks only OS-controlled launches and ignores a failed proxy lookup', async () => {
+  let port = 7897
+  const mac: ProxyHost = { platform: 'darwin', env: {}, run: async () => {
+    if (!port) throw new Error('scutil failed')
+    return `HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : ${port}`
+  } }
+  const config = AgentProxySettings.parse({ mode: 'system', agents: { codex: 'noProxy' } })
+  const value = service(config, mac)
+  await value.start()
+  const key = value.systemProxyKey('claude')
+  expect(key).toBeDefined()
+  expect(value.systemProxyKey('codex')).toBeUndefined()
+  expect(value.systemProxyKey('claude', { https_proxy: 'http://account:80' })).toBeUndefined()
+  const inherited = service(config, { ...mac, env: { HTTPS_PROXY: 'http://env:80' } })
+  await inherited.start()
+  expect(inherited.systemProxyKey('claude')).toBeUndefined()
+  port++
+  await value.ensureFresh(0)
+  expect(value.systemProxyKey('claude')).toBeDefined()
+  expect(value.systemProxyKey('claude')).not.toBe(key)
+  port = 0
+  await value.ensureFresh(0)
+  expect(value.systemProxyKey('claude')).toBeUndefined()
 })
 it('reports redacted OS, inherited, and draft global settings and applies updates immediately', async () => {
   let reads = 0
@@ -125,6 +149,13 @@ async function listen(server: Server): Promise<number> {
   if (!address || typeof address === 'string') throw new Error('missing port')
   return address.port
 }
+// A fixed port such as 1 can time out instead of refusing the connection.
+async function closedLoopbackPort(): Promise<number> {
+  const server = createServer()
+  const port = await listen(server)
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  return port
+}
 async function proxyFixture(redirectHost?: string) {
   const sockets = new Set<Socket>()
   const target = createServer((request, response) => {
@@ -162,7 +193,7 @@ it('tests real authenticated HTTP CONNECT proxies and maps failures without leak
     expect(await value.test({ settings: httpOnly })).toMatchObject({ ok: true, targetUrl: 'http://cp.cloudflare.com/generate_204' })
     fixture.reject()
     expect(await value.test({ targetUrl: 'http://upstream.invalid/' })).toMatchObject({ ok: false, statusCode: 407, errorCode: 'auth-required' })
-    const closed = createServer(); const closedPort = await listen(closed); await new Promise<void>((resolve) => closed.close(() => resolve()))
+    const closedPort = await closedLoopbackPort()
     const refused = await value.test({ settings: { mode: 'manual', manual: { ...settings().manual, url: 'http://user:secret@127.0.0.1:' + closedPort } }, targetUrl: 'http://upstream.invalid/' })
     expect(refused).toMatchObject({ ok: false, errorCode: 'connection-refused' })
     expect(JSON.stringify(refused)).not.toContain('secret')
@@ -188,7 +219,8 @@ it('routes scoped requests through proxy, bypasses loopback and noProxy, and ign
   } finally { setGlobalDispatcher(previous); await poison.close(); await fixture.close() }
 })
 it.each(['socks5', 'socks5h', 'socks'])('accepts undici 7 SOCKS scheme %s without treating it as HTTP', async (scheme) => {
-  const value = service(AgentProxySettings.parse({ mode: 'manual', manual: { url: scheme + '://127.0.0.1:1' }, agents: { codex: 'useProxy' } }))
+  const closedPort = await closedLoopbackPort()
+  const value = service(AgentProxySettings.parse({ mode: 'manual', manual: { url: scheme + '://127.0.0.1:' + closedPort }, agents: { codex: 'useProxy' } }))
   const result = await value.test({ targetUrl: 'http://upstream.invalid/' })
   expect(result.errorCode).toBe('connection-refused')
   expect(result.message).not.toContain('Invalid URL')
@@ -218,6 +250,13 @@ it.each([
   ['ECONNRESET', 'network-error']
 ] as const)('classifies nested proxy errors: %s', (code, expected) => {
   expect(proxyTestErrorCode(new Error('fetch failed', { cause: Object.assign(new Error('request failed'), { code }) }))).toBe(expected)
+})
+
+it.each([
+  ['ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:40712', 'connection-refused'],
+  ['ENOTFOUND', 'getaddrinfo ENOTFOUND proxy407.corp', 'dns-error']
+] as const)('does not read a 407 in an address as a proxy asking for a password: %s', (code, message, expected) => {
+  expect(proxyTestErrorCode(new Error('fetch failed', { cause: Object.assign(new Error(message), { code }) }))).toBe(expected)
 })
 
 it.each(['win32', 'linux'] as const)('materializes the caller inherited environment on %s', (platform) => {

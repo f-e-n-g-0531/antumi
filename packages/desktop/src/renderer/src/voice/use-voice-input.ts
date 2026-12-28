@@ -18,6 +18,7 @@ import {
   startVoiceInstall,
   transcribeVoice
 } from './voice-bridge'
+import { stopReading } from '../read-aloud/read-aloud-player'
 import { startMicrophoneCapture } from './voice-capture'
 import { VoiceSessionController, type VoiceMeterSnapshot, type VoiceSessionSnapshot } from './voice-controller'
 import { insertVoiceTranscript, insertVoiceTranscriptIntoTextarea, type VoiceTextSetter } from './voice-editor-insert'
@@ -196,6 +197,8 @@ export function useVoiceInput({
 
     if (attempt !== startAttemptRef.current || latestRef.current.disabled || latestRef.current.hidden) return false
     setSetupOpen(false)
+    // Or the microphone hears the reply being read.
+    stopReading()
     return controller.start(prefs)
   }, [supported])
 
@@ -243,6 +246,8 @@ export function useVoiceInput({
   const getMeter = useCallback((): VoiceMeterSnapshot => {
     return controllerRef.current ? controllerRef.current.meterSnapshot() : IDLE_METER
   }, [])
+
+  const getFrame = useCallback((): Float32Array | null => controllerRef.current?.latestFrame() ?? null, [])
 
   const active = snapshot.phase !== 'idle'
 
@@ -303,6 +308,7 @@ export function useVoiceInput({
     noticeTone: notice?.tone ?? 'warning',
     subscribeMeter,
     getMeter,
+    getFrame,
     start,
     stop,
     cancel,

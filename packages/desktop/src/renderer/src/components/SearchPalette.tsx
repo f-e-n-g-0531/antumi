@@ -1,47 +1,39 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import type { ConversationSearchHit, ProjectFileMatch } from '@antumi/protocol'
+import type { ProjectFileMatch } from '@antumi/protocol'
+import { shallow } from 'zustand/shallow'
+import type { HostKey } from '../../../shared/backend-location'
+import { useInterruptedHosts } from '../host-links'
+import { useRowMark } from '../host-marks'
+import { HostScope, useHosts, useKept, useWorkedOut } from '../host-scope'
+import type { CoreState } from '../host-store'
+import { coreOf } from '../hosts'
+import { useMessageHits } from '../message-hits'
+import { Mark } from './HostMark'
 import { useOccludesBrowser } from '../browser-occlusion'
-import { closeSearch, selectConversation, selectDiscussion, selectTask, useCore, useFilesScope } from '../core-store'
+import { allCommands, runningKey, PLUGIN_COMMANDS_FEATURE, runPluginCommand, usePluginCommandRuns } from '../plugin-command-run'
+import { selectConversation, selectTask, useCore, useFilesScope, useHostKey } from '../core-store'
+import { closeSearch, selectDiscussion } from '../window-store'
 import { revealFilesFolder, showResolvedFile } from '../file-actions'
 import { requestChatFind } from '../chat-find-requests'
 import { isDarkTheme, onThemeChange } from '../appearance'
-import { t } from '../i18n'
-import { agentEntries, conversationEntries, discussionEntries, matchScore, recentEntries, searchSections, SEARCH_CATEGORIES, taskEntries, type SearchCategory, type SearchEntry, type SearchKind, type SearchSection } from '../search-palette'
+import { getLanguage, t } from '../i18n'
+import { agentEntries, commandEntries, conversationEntries, discussionEntries, latest, matchScore, recentEntries, searchCategories, searchSections, taskEntries, type SearchCategory, type SearchEntry, type SearchKind, type SearchSection } from '../search-palette'
 import { openAgentProfile } from './AgentProfiles'
 import { FileTypeIcon } from './FileTypeIcon'
-import { AgentAvatar } from './AgentAvatar'
-import { AgentIcon, BoardIcon, GroupChatIcon, SearchIcon } from './icons'
+import { AgentAvatar, ProfileAvatar } from './AgentAvatar'
+import { AgentIcon, BoardIcon, GroupChatIcon, PlugIcon, SearchIcon } from './icons'
 import { projectName } from './ProjectPicker'
 import './search-palette.css'
 
 const FILE_DELAY_MS = 120
-const MESSAGE_DELAY_MS = 200
 
 const CATEGORY_LABEL = {
-  all: 'SearchPalette.all', conversations: 'SearchPalette.conversations', tasks: 'SearchPalette.tasks', agents: 'SearchPalette.agents', files: 'SearchPalette.files'
+  all: 'SearchPalette.all', conversations: 'SearchPalette.conversations', tasks: 'SearchPalette.tasks', agents: 'SearchPalette.agents', files: 'SearchPalette.files', commands: 'SearchPalette.commands'
 } as const satisfies Record<SearchCategory, string>
 
 // Where a file sits under its project; empty at the top level, where the name says it all.
 function folderOf(relative: string): string {
   return relative.replace(/[\\/]?[^\\/]*$/, '')
-}
-
-// Conversations found by what was said in them, kept with the query they answer so a slow reply
-// for an older query cannot label rows for a newer one.
-function useMessageHits(query: string, wanted: boolean): ReadonlyMap<string, ConversationSearchHit> {
-  const rpc = useCore((s) => s.rpc)
-  const [hits, setHits] = useState<{ query: string; found: ReadonlyMap<string, ConversationSearchHit> }>({ query: '', found: new Map() })
-  useEffect(() => {
-    if (!rpc || !wanted || !query) return
-    let current = true
-    const timer = setTimeout(() => {
-      void rpc.call('conversations.search', { query: query.slice(0, 200) }).catch(() => []).then((found) => {
-        if (current) setHits({ query, found: new Map(found.map((hit) => [hit.conversationId, hit])) })
-      })
-    }, MESSAGE_DELAY_MS)
-    return () => { current = false; clearTimeout(timer) }
-  }, [rpc, query, wanted])
-  return hits.query === query ? hits.found : new Map()
 }
 
 // Files of the folders the files panel shows, by a few letters of their name.
@@ -61,7 +53,16 @@ function useFileMatches(query: string, wanted: boolean, roots: readonly string[]
   return matches.query === query ? matches.found : []
 }
 
+const searched = ({ conversations, discussions, tasks, agentProfiles, plugins, rpc }: CoreState) => ({ conversations, discussions, tasks, agentProfiles, plugins, rpc })
+
+const projectsOf = (host: HostKey) => ({
+  conversation: ({ projectPaths: [primary] }: { projectPaths: readonly string[] }) => primary ? projectName(host, primary) : null,
+  task: ({ repos: [primary] }: { repos: readonly { path: string }[] }) => primary ? projectName(host, primary.path) : null
+})
+
+// What it finds may be on any connected computer; its files are those of the folders in front.
 export function SearchPalette({ initial }: { initial: SearchCategory }) {
+  const host = useHostKey()
   useOccludesBrowser()
   const dialog = useRef<HTMLDialogElement>(null)
   const list = useRef<HTMLDivElement>(null)
@@ -69,42 +70,50 @@ export function SearchPalette({ initial }: { initial: SearchCategory }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<SearchCategory>(initial)
   const [selected, setSelected] = useState(0)
-  const conversations = useCore((s) => s.conversations)
-  const discussions = useCore((s) => s.discussions)
-  const tasks = useCore((s) => s.tasks)
-  const profiles = useCore((s) => s.agentProfiles)
+  const markOf = useRowMark()
+  const interrupted = useInterruptedHosts()
+  const each = useHosts(searched, shallow)
+  const running = usePluginCommandRuns((s) => s.running)
+  const commands = useWorkedOut(each, [getLanguage()], ({ plugins, rpc }) => allCommands(plugins, rpc?.features.includes(PLUGIN_COMMANDS_FEATURE) ?? false))
+  const categories = searchCategories(commands.some(({ value }) => value.length > 0))
   const scope = useFilesScope()
   const dark = useSyncExternalStore(onThemeChange, isDarkTheme, () => false)
   const roots = scope?.roots ?? []
   const needle = query.trim()
   const wants = (kind: SearchKind) => category === 'all' || category === kind
-  const messageHits = useMessageHits(needle, wants('conversations'))
-  const snippets = useMemo(() => new Map([...messageHits].map(([id, hit]) => [id, hit.snippet])), [messageHits])
+  const asked = useKept(wants('conversations') ? each.map(({ host, value: { rpc } }) => ({ host, value: { rpc, includeTasks: false } })) : [], shallow)
+  const messageHits = useMessageHits(needle, asked)
+  const answers = useKept(each.map(({ host }) => ({ host, value: messageHits.of(host) })), Object.is)
   const files = useFileMatches(needle, wants('files') && (needle !== '' || category === 'files'), roots)
 
   useEffect(() => { dialog.current?.showModal() }, [])
 
   const sections: SearchSection[] = useMemo(() => {
-    const conversationProject = (conversation: { projectPaths: readonly string[] }) => {
-      const [primary] = conversation.projectPaths
-      return primary ? projectName(primary) : null
-    }
-    const taskProject = (task: { repos: readonly { path: string }[] }) => (task.repos[0] ? projectName(task.repos[0].path) : null)
+    const recent = () => latest(each.flatMap(({ host, value: { conversations, tasks, discussions } }) =>
+      recentEntries(Object.values(conversations), Object.values(tasks), projectsOf(host), Object.values(discussions)).map((entry) => ({ ...entry, host }))))
     if (!needle && category === 'all') {
-      const recent = recentEntries(Object.values(conversations), Object.values(tasks), { conversation: conversationProject, task: taskProject }, Object.values(discussions))
-      return recent.length > 0 ? [{ kind: 'conversations', entries: recent }] : []
+      const entries = recent()
+      return entries.length > 0 ? [{ kind: 'conversations', entries }] : []
     }
+    // Files are those of the folders in front.
     const fileEntries: SearchEntry[] = files.map((match, index) => ({
       kind: 'files', id: match.path, title: `${match.path.split(/[\\/]/).at(-1) ?? match.path}${match.kind === 'directory' ? '/' : ''}`,
       detail: folderOf(match.relative) || null, at: -index, score: needle ? Math.max(1, matchScore(match.path.split(/[\\/]/).at(-1) ?? '', needle)) : 1
     }))
+    const commandsFor = (query: string) => commands.flatMap(({ host, value }) => commandEntries(value, query).map((entry) => ({ ...entry, host })))
+    const agentsFor = (query: string) => each.flatMap(({ host, value }) => agentEntries(Object.values(value.agentProfiles), query).map((entry) => ({ ...entry, host })))
     const entries = needle
-      ? [...conversationEntries(Object.values(conversations), needle, snippets, conversationProject), ...discussionEntries(Object.values(discussions), needle, conversationProject), ...taskEntries(Object.values(tasks), needle, taskProject), ...agentEntries(Object.values(profiles), needle), ...fileEntries]
+      ? [...each.flatMap(({ host, value: { conversations, discussions, tasks } }) => {
+        const { conversation, task } = projectsOf(host)
+        const snippets = new Map([...answers.find((answer) => answer.host === host)?.value ?? []].map(([id, hit]) => [id, hit.snippet]))
+        return [...conversationEntries(Object.values(conversations), needle, snippets, conversation), ...discussionEntries(Object.values(discussions), needle, conversation), ...taskEntries(Object.values(tasks), needle, task)].map((entry) => ({ ...entry, host }))
+      }), ...agentsFor(needle), ...fileEntries, ...commandsFor(needle)]
       : category === 'files' ? fileEntries
-        : category === 'conversations' || category === 'tasks' ? recentEntries(Object.values(conversations), Object.values(tasks), { conversation: conversationProject, task: taskProject }, Object.values(discussions)).filter((entry) => entry.kind === category)
-          : category === 'agents' ? agentEntries(Object.values(profiles), '') : []
+        : category === 'commands' ? commandsFor('')
+        : category === 'conversations' || category === 'tasks' ? recent().filter((entry) => entry.kind === category)
+          : category === 'agents' ? agentsFor('') : []
     return searchSections(entries, category)
-  }, [needle, category, conversations, discussions, tasks, profiles, snippets, files])
+  }, [needle, category, each, answers, files, commands])
 
   const rows = sections.flatMap((section) => section.entries)
   const recent = !needle && category === 'all'
@@ -121,34 +130,46 @@ export function SearchPalette({ initial }: { initial: SearchCategory }) {
 
   const choose = (entry: SearchEntry | undefined) => {
     if (!entry) return
+    const its = entry.host ?? host
+    if (entry.command) {
+      // Stays up while it runs, as the row says; the result is told once it is done.
+      const { pluginId, id } = entry.command
+      if (running[runningKey(its, pluginId, id)]) return
+      void runPluginCommand(its, { pluginId, command: id, title: entry.title }).finally(closeSearch)
+      return
+    }
     closeSearch()
     if (entry.discussion) selectDiscussion(entry.id)
     else if (entry.kind === 'conversations') {
-      const hit = messageHits.get(entry.id)
+      const hit = messageHits.of(its)?.get(entry.id)
       if (hit) requestChatFind(entry.id, needle, hit.message)
       selectConversation(entry.id)
     }
     else if (entry.kind === 'tasks') selectTask(entry.id)
-    else if (entry.kind === 'agents') openAgentProfile(entry.id)
+    else if (entry.kind === 'agents') openAgentProfile(its, entry.id)
     else if (scope) {
       const match = files.find((each) => each.path === entry.id)
       if (!match) return
-      if (match.kind === 'file') showResolvedFile(scope, { path: match.path, root: match.root, relative: match.relative, kind: 'file' }, null)
-      else revealFilesFolder(scope, match.path)
+      if (match.kind === 'file') showResolvedFile(host, scope, { path: match.path, root: match.root, relative: match.relative, kind: 'file' }, null)
+      else revealFilesFolder(host, scope, match.path)
     }
   }
 
   const icon = (entry: SearchEntry): ReactNode => {
     if (entry.discussion) return <GroupChatIcon />
-    if (entry.kind === 'conversations') return <AgentIcon agent={conversations[entry.id]?.agent ?? null} />
+    if (entry.kind === 'conversations') {
+      const conversation = coreOf(entry.host ?? host).getState().conversations[entry.id]
+      return conversation?.profile ? <ProfileAvatar profile={conversation.profile} /> : <AgentIcon agent={conversation?.agent ?? null} />
+    }
+    if (entry.kind === 'commands') return <PlugIcon />
     if (entry.kind === 'tasks') return <BoardIcon />
     if (entry.kind === 'agents') return <AgentAvatar id={entry.id} />
     return <FileTypeIcon path={entry.id} directory={entry.title.endsWith('/')} dark={dark} />
   }
 
   const moveCategory = (step: number) => {
-    const at = SEARCH_CATEGORIES.indexOf(category)
-    setCategory(SEARCH_CATEGORIES[(at + step + SEARCH_CATEGORIES.length) % SEARCH_CATEGORIES.length]!)
+    const at = categories.indexOf(category)
+    setCategory(categories[(at + step + categories.length) % categories.length]!)
   }
 
   let index = -1
@@ -188,7 +209,7 @@ export function SearchPalette({ initial }: { initial: SearchCategory }) {
       />
     </label>
     <div className="search-palette-tabs" role="tablist" aria-label={t('SearchPalette.label')}>
-      {SEARCH_CATEGORIES.map((each) => <button key={each} type="button" role="tab" aria-selected={each === category} className="search-palette-tab"
+      {categories.map((each) => <button key={each} type="button" role="tab" aria-selected={each === category} className="search-palette-tab"
         onMouseDown={(event) => event.preventDefault()} onClick={() => setCategory(each)}>{t(CATEGORY_LABEL[each])}</button>)}
     </div>
     <div ref={list} id="search-palette-list" className="search-palette-list" role="listbox" aria-label={t('SearchPalette.label')}>
@@ -197,15 +218,17 @@ export function SearchPalette({ initial }: { initial: SearchCategory }) {
         {section.entries.map((entry) => {
           index += 1
           const at = index
-          return <div key={`${entry.kind}/${entry.id}`} id={`search-palette-${at}`} role="option" aria-selected={at === active}
+          return <div key={`${entry.host ?? ''}/${entry.kind}/${entry.id}`} id={`search-palette-${at}`} role="option" aria-selected={at === active}
             className="search-palette-row" onMouseMove={(event) => {
               if (event.movementX === 0 && event.movementY === 0) return
               scrollSelection.current = false
               setSelected(at)
             }} onClick={() => choose(entry)}>
-            <span className="search-palette-icon">{icon(entry)}</span>
+            <span className="search-palette-icon">{entry.host ? <HostScope host={entry.host}>{icon(entry)}</HostScope> : icon(entry)}</span>
             <span className="search-palette-title">{entry.title}</span>
+            {entry.command && running[runningKey(entry.host ?? host, entry.command.pluginId, entry.command.id)] && <span className="search-palette-detail muted">{t('PluginCommands.runningShort')}</span>}
             {entry.detail && <span className="search-palette-detail muted" title={entry.detail}>{entry.detail}</span>}
+            {entry.host && <Mark host={entry.host} mark={markOf(entry.host)} interrupted={interrupted(entry.host)} />}
           </div>
         })}
       </section>)}

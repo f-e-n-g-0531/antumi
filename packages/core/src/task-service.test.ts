@@ -10,10 +10,13 @@ import { AgentProfile, heldMode, type AgentPermissions, type Task, type Terminal
 import { UNATTENDED_NOTE, UNATTENDED_WAITS_NOTE } from './agent-prompt'
 import { AgentRunStore } from './agent-run-store'
 import { claudeEditDenials, claudeReadRules } from './agents/claude/claude-command'
+import { antigravity } from './agents/antigravity/antigravity-adapter'
+import { codex } from './agents/codex/codex-adapter'
+import { memoriesIn, memoryFixture, REMEMBERED } from './memory-fixtures'
 import { AttachmentStore } from './attachment-store'
 import { ConversationService } from './conversation-service'
 import { ConversationStore } from './conversation-store'
-import { fakeChatDaemon } from './fake-chat-agent'
+import { fakeChatDaemon, forgetTestChats } from './fake-chat-agent'
 import { gifBytes, pngBytes } from './image-fixtures'
 import { ProjectRegistry } from './project-registry'
 import { CredentialStore } from './credential-store'
@@ -116,6 +119,33 @@ describe('TaskService', () => {
     } finally { fixes.close() }
   })
 
+  it.each([
+    ['one the user or a schedule starts', true, false, [[REMEMBERED]]],
+    ['a start nobody asked it for', false, false, [[]]],
+    ['a task whose outcome goes to others', true, true, [[]]]
+  ])('opens %s with what the memory store has on the task, where it should', async (_name, recall, outside, expected) => {
+    const store2 = memoryFixture({ conversation: (id) => conversations.get(id), outsideTask: () => outside })
+    service.setMemory(store2.additions)
+    const task = service.create({ title: 'Dark mode', details: 'Follow the system', repos: [initRepo(`memory-${String(recall)}-${String(outside)}`)], agent: 'claude' })
+    const started = await service.start(task.id, true, undefined, { permissionMode: 'bypass', recall })
+    expect(memoriesIn(conversations.chatPage(started.conversationId!).items)).toEqual(expected)
+    expect(store2.asked()).toEqual(expected[0]!.length ? ['Dark mode\n\nFollow the system'] : [])
+    // How it was started is not part of how it launches.
+    expect(service.get(task.id).launch).not.toHaveProperty('recall')
+  })
+
+  it('writes a creation link with the task, and makes no task when the link refuses', () => {
+    // A routine's handoff marks its run done through this link; a link dropped on the way would
+    // leave the run waiting and make a task every pass.
+    const writes: string[] = []
+    const task = service.create({ title: 'Handed on' }, undefined, undefined, undefined, { id: randomUUID(), write: () => { writes.push('written') } })
+    expect(writes).toEqual(['written'])
+    const before = service.list().length
+    expect(() => service.create({ title: 'Twice' }, undefined, undefined, undefined, { id: randomUUID(), write: () => { throw new Error('taken') } })).toThrow('taken')
+    expect(service.list().length).toBe(before)
+    expect(service.get(task.id).title).toBe('Handed on')
+  })
+
   it('marks background source snapshots as data-only without changing the task status', () => {
     const task = service.create({ title: 'Imported issue' })
     const before = daemon.spawns.length
@@ -145,6 +175,7 @@ describe('TaskService', () => {
       await schedules.tick()
       await schedules.stop()
     }
+    forgetTestChats(conversations)
     runs.close()
     projects.close()
     conversationsStore.close()
@@ -427,6 +458,31 @@ describe('TaskService', () => {
     const task = service.create({ title: 'A' })
     expect(service.get(task.id.slice(0, 8)).id).toBe(task.id)
     expect(() => service.get('ffffffff')).toThrow(/no task/)
+  })
+
+  it('cancels a task whose agent is still signing in, in one go', async () => {
+    const repo = initRepo('cancel-starting')
+    const task = service.update({ id: service.create({ title: 'Signing in' }).id, details: 'x', repos: [repo], agent: 'antigravity' })
+    vi.spyOn(conversations, 'validateStartOptions').mockResolvedValue(undefined)
+    if (!antigravity.launch) throw new Error('missing Antigravity launch')
+    vi.spyOn(antigravity.launch, 'prepare').mockResolvedValue({})
+    const starting = service.start(task.id, false, undefined, { permissionMode: 'ask' }).catch((error: unknown) => error)
+    await vi.waitFor(() => expect(conversationsStore.byTask(task.id)?.sessionId).toBeTruthy())
+    const chat = conversationsStore.byTask(task.id)!.id
+    const sessionId = conversations.get(chat).sessionId!
+    const written = (method: string) => vi.waitFor(() => expect(daemon.written(sessionId)).toContainEqual(expect.objectContaining({ method })))
+    await written('initialize')
+    daemon.emit(sessionId, { id: 'antigravity-init', result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }] } })
+    await written('authenticate')
+    expect(service.isLaunching(task.id)).toBe(true)
+
+    await expect(service.cancel(task.id, undefined)).resolves.toMatchObject({ status: 'abandoned' })
+    expect(await starting).toMatchObject({ reason: 'chat-start-cancelled' })
+    expect(daemon.killed).toEqual([{ sessionId, force: false }])
+    expect(daemon.written(sessionId)).not.toContainEqual(expect.objectContaining({ method: 'session/prompt' }))
+    expect(service.isLaunching(task.id)).toBe(false)
+    expect(service.get(task.id).status).toBe('abandoned')
+    expect(conversations.get(chat)).toMatchObject({ sessionId: null, starting: false })
   })
 
   it('starts a single repo inside its own worktree and waits for review once handed in', async () => {
@@ -1141,6 +1197,17 @@ describe('TaskService', () => {
       expect(after.repos[0]?.worktreePath).toBe(path.join(elsewhere, after.id.slice(0, 8), 'api'))
     })
 
+    it('lays a task out under its project\'s own root when the project has one', async () => {
+      const repo = initRepo('web')
+      const own = path.join(dir, 'project-picked')
+      mkdirSync(own)
+      const roots = new WorktreeRoots(path.join(dir, 'worktrees'), { picked: () => picked, projectRoots: () => ({ [repo]: own }) })
+      service = new TaskService(store, projects, roots, (event) => events.push(event), attachments, conversations, runs)
+      const task = readyTask('Per project', [repo])
+      const started = await service.start(task.id)
+      expect(started.repos[0]?.worktreePath).toBe(path.join(own, task.id.slice(0, 8), 'web'))
+    })
+
     it('refuses to lay a task out under a root that is not there, making nothing', async () => {
       picked = path.join(dir, 'unmounted', 'worktrees')
       const task = readyTask('Nowhere', [initRepo('app')])
@@ -1256,6 +1323,31 @@ describe('TaskService', () => {
     const handed = await handing
     expect(conversations.get(handed.conversationId ?? '')).toMatchObject({ agent: 'codex', modelProvider: null, route: null })
     expect(Object.values(daemon.spawns.at(-1)?.env ?? {})).not.toContain('sk-task-key')
+  })
+
+  it('hands a task to another agent at the speed tier and on the account picked', async () => {
+    const tiers = [{ id: 'priority', name: 'Fast', description: '' }]
+    codex.catalog = vi.fn().mockResolvedValue({ models: [{ id: 'gpt-6.2-sol', label: 'Sol', description: null, efforts: [], isDefault: true, serviceTiers: tiers }] })
+    const launch = vi.fn(async () => null)
+    conversations.setAccounts({ launch, activeOf: () => 'default', exists: (agent, id) => agent === 'codex' && id === 'work' })
+    try {
+      const running = await service.start(readyTask('Hand on', [initRepo('app')]).id)
+      await settle()
+      await expect(service.handoff(running.id, 'codex', '', undefined, { serviceTier: 'ultra' })).rejects.toMatchObject({ reason: 'chat-option-invalid' })
+      await expect(service.handoff(running.id, 'codex', '', undefined, { account: 'nobody' })).rejects.toMatchObject({ reason: 'account-unknown' })
+      const handing = service.handoff(running.id, 'codex', '', undefined, { serviceTier: 'priority', account: 'work' })
+      const codexSession = `pipe-${daemon.spawns.length + 1}`
+      const asked = (method: string) => daemon.written(codexSession).some((frame) => JSON.stringify(frame).includes(`"method":"${method}"`))
+      while (!asked('initialize')) await settle()
+      daemon.emit(codexSession, { id: 'antumi-init', result: {} })
+      while (!asked('thread/start')) await settle()
+      daemon.emit(codexSession, { id: 'antumi-thread', result: { thread: { id: 'thread-1' }, model: 'gpt-6.2-sol', serviceTier: 'priority' } })
+      daemon.emit(codexSession, { id: 'antumi-models', result: { data: [{ id: 'gpt-6.2-sol', serviceTiers: tiers }] } })
+      const handed = await handing
+      expect(daemon.written(codexSession).find((frame) => JSON.stringify(frame).includes('thread/start'))).toMatchObject({ params: { serviceTier: 'priority' } })
+      expect(conversations.get(handed.conversationId ?? '')).toMatchObject({ agent: 'codex', chatOptions: { serviceTier: 'priority', account: 'work' } })
+      expect(launch).toHaveBeenLastCalledWith('codex', 'work')
+    } finally { delete codex.catalog }
   })
 
   describe('a task given to a saved agent', () => {
@@ -1705,6 +1797,38 @@ describe('TaskService', () => {
       expect(deliveries()[1]).not.toEqual(first[0])
       service.move(task.id, 'done')
       expect(deliveries()).toHaveLength(2)
+    })
+
+    it('skips trust and check commands on read-only reference projects when submitting for review', async () => {
+      const configs = new ProjectConfigStore(path.join(dir, 'project-trust.json'))
+      const terminals = projectTerminals()
+      service.setWorktreeSetup(new WorktreeSetup(configs, terminals))
+      const editable = configured('app')
+      const reference = initRepo('ref')
+      mkdirSync(path.join(reference, '.antumi'))
+      writeFileSync(path.join(reference, '.antumi', 'project.json'), JSON.stringify({ setup: 'pnpm install', check: 'pnpm ref-check' }))
+      await configs.trust(editable, (await configs.info(editable))?.hash ?? '')
+
+      const task = readyTask('Skip reference check', [editable, reference])
+      service.update({ id: task.id, references: [{ path: reference, reference: true }] })
+      await service.start(task.id)
+      await settle()
+      const worktree = service.get(task.id).repos[0]?.worktreePath ?? ''
+
+      // Untrusted reference project must not block submission or run its check in the user's main checkout.
+      expect((await service.submitChecked(task.id)).status).toBe('review')
+      expect(terminals.ran.filter((run) => run.purpose === 'check')).toEqual([{ cwd: worktree, command: 'pnpm test', purpose: 'check' }])
+
+      // Even if trusted and failing, a reference project's check must still be skipped on resubmit.
+      await configs.trust(reference, (await configs.info(reference))?.hash ?? '')
+      terminals.codes['pnpm ref-check'] = 1
+      await service.resumeChat(task.id)
+      await settle()
+      expect((await service.submitChecked(task.id)).status).toBe('review')
+      expect(terminals.ran.filter((run) => run.purpose === 'check')).toEqual([
+        { cwd: worktree, command: 'pnpm test', purpose: 'check' },
+        { cwd: worktree, command: 'pnpm test', purpose: 'check' }
+      ])
     })
   })
 })

@@ -1,16 +1,24 @@
+import { SquadMark } from './TeamBadge'
+import './team-call.css'
 import { localized, t, tr } from '../i18n'
+import { holdsSquadResult } from '../attention'
+import { askConfirm } from '../confirm-dialog'
 import { useState } from 'react'
-import { ChatPermissionMode, squadModes, type SquadRun, type SquadWork } from '@antumi/protocol'
-import { perform, useCore } from '../core-store'
+import { ChatPermissionMode, headline, restorePermissionMode, squadModes, squadReaderMode, type SquadRun, type SquadWork } from '@antumi/protocol'
+import { perform, useCore, usePerform, useHostKey } from '../core-store'
+import { agentDefaultModelChoice, resolveEffectiveModelChoice, useProviderCatalogState, type ModelChoice } from '../agent-models'
 import { rememberSquadMode, squadModeLabel } from '../squads'
-import { clockText, memberProgress, membersOffMode, orderedWorks, workHeadline, type MemberProgress, type MemberState } from '../squad-progress'
+import { clockText, memberProgress, membersOffMode, orderedWorks, type MemberProgress, type MemberState } from '../squad-progress'
 import { durationText } from '../stat-format'
 import { useNow } from '../usage-format'
 import { ChatMarkdown } from './ChatMarkdown'
-import { modeTone } from './ChatOptionsBar'
+import { effortLabel, modeLabel, modeTone } from './ChatOptionsBar'
+import { AgentRoutePicker } from './AgentRoutePicker'
 import { ChatPicker } from './ChatPicker'
+import { ProfileAvatar } from './AgentAvatar'
 import { AgentIcon } from './icons'
 import { Spinner } from './Spinner'
+import { hostOf } from '../hosts'
 
 // Ended work the panel shows before the rest folds away.
 const RECENT_ENDED = 3
@@ -19,7 +27,7 @@ const RUN_STATE: Record<SquadRun['state'], string> = localized(() => ({ running:
 const MEMBER_STATE: Record<MemberState, string> = localized(() => ({ awaiting: t('ChatWorking.waitingForYourAnswer'), running: t('SquadWorkPanel.working'), starting: t('SquadWorkPanel.preparing'), queued: t('SquadWorkPanel.queued'), idle: t('SquadWorkPanel.idle') }))
 
 // A state as the panel says it, one way everywhere: only what runs moves.
-function StateMark({ state, since, now }: { state: MemberState | SquadWork['state'] | 'retried'; since?: number | null; now: number }) {
+export function StateMark({ state, since, now }: { state: MemberState | SquadWork['state'] | 'retried'; since?: number | null; now: number }) {
   switch (state) {
     case 'running':
     case 'starting':
@@ -41,13 +49,48 @@ function StateMark({ state, since, now }: { state: MemberState | SquadWork['stat
   }
 }
 
-function MemberRow({ progress, now, onConversation }: { progress: MemberProgress; now: number; onConversation(id: string): void }) {
+function MemberModel({ runId, progress }: { runId: string; progress: MemberProgress }) {
+  const perform = usePerform()
+  const { member, leader, state } = progress
+  const [open, setOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const busy = state !== 'idle' && state !== 'queued'
+  const providerId = member.modelProvider ?? member.profile?.modelProvider
+  const { catalog, refreshing, refreshFailed, refresh } = useProviderCatalogState(member.agent, providerId, open && !busy)
+  const agentDefaultModels = useCore((s) => s.chatSettings?.agentDefaultModels)
+  const agentDefault = agentDefaultModelChoice(member.agent, providerId, agentDefaultModels, catalog)
+  const shown = resolveEffectiveModelChoice({ model: member.model ?? undefined, effort: member.effort ?? undefined }, agentDefault)
+  const label = [shown.model ?? t('ChatPicker.defaultModel'), shown.effort && effortLabel(shown.effort)].filter(Boolean).join(' · ')
+  const change = async ({ model, effort }: ModelChoice) => {
+    setSaving(true)
+    await perform((rpc) => rpc.call('squads.setMemberModel', { id: runId, memberId: member.id, model: model ?? null, effort: effort ?? null }))
+    setSaving(false)
+  }
+  return (
+    <div className="squad-run-model">
+      <div>
+        <span title={label}>{open ? t('SquadWorkPanel.taskModel') : label}</span>
+        <button type="button" className="link-button" aria-expanded={open}
+          aria-label={open ? t('Squads.collapse', { value1: member.name }) : t('SquadWorkPanel.changeMemberModel', { name: member.name })}
+          onClick={() => setOpen(!open)}>{t(open ? 'ChatPlan.collapse' : 'SquadWorkPanel.changeModel')}</button>
+      </div>
+      {open && <>
+        {!busy && <AgentRoutePicker size="field" agent={member.agent} catalog={catalog} choice={{ model: member.model ?? undefined, effort: member.effort ?? undefined }}
+          defaultSelection={agentDefault}
+          onRefresh={refresh} refreshing={refreshing} refreshFailed={refreshFailed} disabled={saving} onChange={(choice) => void change(choice)} />}
+        <p className="squad-run-note muted">{t(busy ? 'SquadWorkPanel.modelBusy' : leader ? 'SquadWorkPanel.leaderModelHint' : 'SquadWorkPanel.memberModelHint')}</p>
+      </>}
+    </div>
+  )
+}
+
+function MemberRow({ progress, modelRunId, now, onConversation }: { progress: MemberProgress; modelRunId: string | null; now: number; onConversation(id: string): void }) {
   const { member, leader, state, detail, conversationId, since } = progress
   const open = conversationId
   return (
     <li>
       <button type="button" className="squad-member" data-state={state} disabled={!open} title={open ? t('SquadWorkPanel.openSConversation', { value1: member.name }) : undefined} onClick={() => { if (open) onConversation(open) }}>
-        <AgentIcon agent={member.agent} />
+        {member.profileId ? <ProfileAvatar profile={{ id: member.profileId, agent: member.agent }} /> : <AgentIcon agent={member.agent} />}
         <span className="squad-member-name"><strong>{member.name}</strong>{leader && <span className="muted">{t('SquadWorkPanel.leader')}</span>}</span>
         <span className="squad-member-state" data-state={state}>
           {state === 'running' || state === 'starting' ? <><Spinner />{MEMBER_STATE[state]}</> : state === 'idle' ? MEMBER_STATE.idle : <><span className="squad-dot" />{MEMBER_STATE[state]}</>}
@@ -59,11 +102,13 @@ function MemberRow({ progress, now, onConversation }: { progress: MemberProgress
           </span>
         )}
       </button>
+      {modelRunId && <MemberModel runId={modelRunId} progress={progress} />}
     </li>
   )
 }
 
-function WorkRow({ run, work, live, now, onConversation }: { run: SquadRun; work: SquadWork; live: boolean; now: number; onConversation(id: string): void }) {
+function WorkRow({ run, work, live, now, held, onConversation }: { run: SquadRun; held: boolean; work: SquadWork; live: boolean; now: number; onConversation(id: string): void }) {
+  const perform = usePerform()
   const [open, setOpen] = useState(false)
   const member = run.squad.members.find((each) => each.id === work.memberId)
   const retried = run.works.some((each) => each.retryOf === work.id)
@@ -80,8 +125,8 @@ function WorkRow({ run, work, live, now, onConversation }: { run: SquadRun; work
     <li className="squad-work" data-open={open || undefined}>
       <div className="squad-work-row">
         <button type="button" className="squad-work-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {member && <AgentIcon agent={member.agent} />}
-          <span className="squad-work-text"><span className="muted">{member?.name}</span>{workHeadline(work.instruction)}</span>
+          {member && (member.profileId ? <ProfileAvatar profile={{ id: member.profileId, agent: member.agent }} /> : <AgentIcon agent={member.agent} />)}
+          <span className="squad-work-text"><span className="muted">{member?.name}</span>{headline(work.instruction)}</span>
         </button>
         <span className="squad-work-status">
           <StateMark state={retried ? 'retried' : work.state} since={work.state === 'running' || work.state === 'starting' ? work.updatedAt : null} now={now} />
@@ -89,6 +134,11 @@ function WorkRow({ run, work, live, now, onConversation }: { run: SquadRun; work
         </span>
         {(conversationId || retry) && <span className="squad-work-actions">{actions}</span>}
       </div>
+      {held && conversationId && (
+        <div className="squad-work-detail">
+          <button type="button" className="button ghost" onClick={() => onConversation(conversationId)}>{t('SquadWorkPanel.resultHeld')}</button>
+        </div>
+      )}
       {open && (
         <div className="squad-work-detail">
           <h4>{t('ChatSubagents.instructions')}</h4>
@@ -105,18 +155,28 @@ function WorkRow({ run, work, live, now, onConversation }: { run: SquadRun; work
 // The team's development permissions, switched while it runs: for its develop work under way and
 // to come, and remembered as the team's for its next start.
 function RunMode({ run }: { run: SquadRun }) {
+  const host = useHostKey()
+  const perform = usePerform()
   const modes = squadModes(run.squad, run.allowBypass)
   const switchTo = async (mode: ChatPermissionMode) => {
     if (!await perform((rpc) => rpc.call('squads.setPermissionMode', { id: run.id, permissionMode: mode }))) return
-    rememberSquadMode(run.squad.id, mode)
+    rememberSquadMode(host, run.squad.id, mode)
   }
   return <ChatPicker label={t('SquadLaunchDialog.developmentPermissions')} value={run.permissionMode} placeholder={squadModeLabel(run.permissionMode)} tone={modeTone(run.permissionMode)} align="end" placement="below"
     options={modes.map((mode) => ({ value: mode, label: squadModeLabel(mode) }))}
     onChange={(value) => { const parsed = ChatPermissionMode.safeParse(value); if (parsed.success && parsed.data !== run.permissionMode) void switchTo(parsed.data) }} />
 }
 
+export async function grantBypass(run: SquadRun) {
+  const host = hostOf(run.taskId)
+  if (!run.canGrantBypass || !await askConfirm({ message: t('SquadWorkPanel.confirmGrant', { name: run.squad.name }), confirm: t('ChatPlan.allowEverything') })) return
+  await perform(host, (rpc) => rpc.call('squads.grantBypass', { id: run.id }))
+}
+
 function RunSection({ run, current, now, onConversation }: { run: SquadRun; current: boolean; now: number; onConversation(id: string): void }) {
+  const perform = usePerform()
   const conversations = useCore((state) => state.conversations)
+  const memberModels = useCore((state) => state.rpc?.features.includes('squad-member-model-switch'))
   // Each developer works in its own mode where core has them, changed in the team's settings.
   const switchable = useCore((state) => (state.rpc?.features.includes('squad-permission-mode') && !state.rpc.features.includes('squad-member-modes')) ?? false)
   const [showAll, setShowAll] = useState(false)
@@ -130,24 +190,40 @@ function RunSection({ run, current, now, onConversation }: { run: SquadRun; curr
   const done = run.works.filter((work) => work.state === 'completed').length
   const summary = [working && t('SquadWorkPanel.working_1865', { working: working }), queued && t('SquadWorkPanel.queued_1866', { queued: queued }), done && t('SquadWorkPanel.completed', { done: done })].filter(Boolean).join(' · ')
   return (
-    <section className="squad-run">
+    <section className="squad-run" data-live={live || undefined}>
       <header className="squad-run-heading">
-        <strong>{run.squad.name}</strong>
+        <SquadMark squad={run.squad} /><strong>{run.squad.name}</strong>
         <span className="muted">{current ? RUN_STATE[run.state] : t('SquadWorkPanel.pastRuns')}{summary && ` · ${summary}`}</span>
+        {live && run.canGrantBypass && <button type="button" className="button ghost" onClick={() => void grantBypass(run)}>{t('SquadWorkPanel.grant')}</button>}
         {live && switchable && <RunMode run={run} />}
         {live && <button type="button" className="button ghost" onClick={() => void perform((rpc) => rpc.call('squads.control', { id: run.id, action: run.state === 'paused' ? 'resume' : 'stop' }))}>{run.state === 'paused' ? t('SquadWorkPanel.resumeSquad') : t('SquadWorkPanel.stopSquad')}</button>}
       </header>
-      {offMode.map(({ member, mode }) => <p key={member.id} className="squad-run-note muted">{t('SquadWorkPanel.memberKeepsMode', { value1: member.name, value2: squadModeLabel(mode) })}</p>)}
+      {current && run.state === 'paused' && run.delivery?.wakeRetry?.retryAt === null && (
+        <p className="squad-run-note muted">{t('SquadWorkPanel.wakeTimeout')}</p>
+      )}
+      {live && (run.canGrantBypass || run.allowBypass) && (
+        <p className="squad-run-note muted">{members.flatMap(({ member, leader, conversationId }) => {
+          const chat = conversationId ? conversations[conversationId] : undefined
+          const actual = chat?.sessionId ? chat.chatOptions?.permissionMode : null
+          const fallback = leader || member.capability === 'readOnly' ? squadReaderMode(member.agent, run.permissionMode, run.allowBypass) : null
+          const mode = ChatPermissionMode.safeParse(actual || run.memberModes?.[member.id] || fallback)
+          return mode.success ? [member.name + ' · ' + modeLabel(member.agent, restorePermissionMode(member.agent, mode.data))] : []
+        }).join(' / ')}</p>
+      )}
+      {offMode.map(({ member, mode }) => <p key={member.id} className="squad-run-note muted">{t('SquadWorkPanel.memberKeepsMode', { value1: member.name, value2: modeLabel(member.agent, restorePermissionMode(member.agent, mode)) })}</p>)}
       {current && (
         <ul className="squad-members" aria-label={t('DiscussionDraft.members')}>
-          {members.map((progress) => <MemberRow key={progress.member.id} progress={progress} now={now} onConversation={onConversation} />)}
+          {members.map((progress) => <MemberRow key={progress.member.id} progress={progress} modelRunId={live && !run.summary && memberModels ? run.id : null} now={now} onConversation={onConversation} />)}
         </ul>
       )}
       {run.works.length > 0 && (
         <div className="squad-works">
           <h3 className="squad-works-heading"><span>{t('SquadWorkPanel.work')}</span><span className="muted">{[open.length && t('SquadWorkPanel.inProgress', { value1: open.length }), ended.length && t('SquadWorkPanel.ended_1873', { value1: ended.length })].filter(Boolean).join(' · ')}</span></h3>
           <ul>
-            {[...open, ...shown].map((work) => <WorkRow key={work.id} run={run} work={work} live={live} now={now} onConversation={onConversation} />)}
+            {[...open, ...shown].map((work) => {
+              const held = current && work.state === 'awaiting' && !!work.conversationId && holdsSquadResult(run, conversations[work.conversationId])
+              return <WorkRow key={work.id} run={run} work={work} live={live} held={held} now={now} onConversation={onConversation} />
+            })}
           </ul>
           {ended.length > RECENT_ENDED && <button type="button" className="squad-works-more" onClick={() => setShowAll(!showAll)}>{showAll ? t('ChatPlan.collapse') : t('SquadWorkPanel.earlierEntries', { value1: ended.length - RECENT_ENDED })}</button>}
         </div>

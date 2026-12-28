@@ -4,14 +4,17 @@ import { CloseBehavior, CloseBehaviorState, CloseConfirmResponse, DEFAULT_CLOSE_
 import { t } from './i18n'
 import { MAX_WALLPAPER_BYTES, WallpaperAsset, WallpaperResult } from '../../shared/wallpaper'
 import { z } from 'zod'
-import { AgentKind, BookmarkFields, type AgentPreviewRef, type PluginPageFiles } from '@antumi/protocol'
+import { AgentKind, BookmarkFields, CoreEndpoint, type AgentPreviewRef, type PluginPageFiles } from '@antumi/protocol'
 import type { ActionableTarget, Notice } from './attention'
 import { ShortcutAction, type ShortcutSettings } from '../../shared/keyboard-shortcuts'
-import { BackendAccess, BackendLocationState, SavedSshServer, SshStartupProgress, type BackendLocation, type SaveBackendServer } from '../../shared/backend-location'
+import { BackendAccess, ConnectedHost, HostChange, HostPlaces, HostKey, HostStartup, type NewServer, type ServerEdit } from '../../shared/backend-location'
 import { askServerFolder } from './server-folder-dialog'
 import type { PanelBrowserContext, PanelCommand, PanelDockPayload, PanelHandoff, PanelKind } from '../../shared/panel-window'
+import { NativeRuleTrashResult, type NativeRuleTrashRequest } from '../../shared/native-rule-trash'
+import type { WebClient } from './web/web-client'
 
-// What the Electron preload exposes; absent when the UI runs in a plain browser.
+// What the Electron preload exposes. In a browser signed in to the web gateway web/bridge.ts puts its own
+// here; absent when the UI runs in a plain browser.
 declare global {
   interface Window {
     antumi?: {
@@ -41,8 +44,20 @@ declare global {
       onCloseBehaviorChanged?(listener: (behavior: unknown) => void): () => void
       onCloseConfirmRequest?(listener: () => void): () => void
       platform: string
+      // What only the page in a browser answers for (docs/WEB.md); absent in the desktop.
+      web?: WebClient
       onFullScreenChange(listener: (fullScreen: boolean) => void): () => void
-      getCoreEndpoint(): Promise<unknown>
+      // The hosts (main's app-backend.ts), on or off, and the one each call is about; main refuses one it
+      // is not connected to. Without the calls that change them, as in a browser, they are fixed.
+      hosts?(): Promise<unknown>
+      onHostsChanged?(listener: (hosts: unknown) => void): () => void
+      hostPlaces?(): Promise<unknown>
+      setHostOn?(host: HostKey, on: boolean): Promise<unknown>
+      addServer?(server: NewServer): Promise<unknown>
+      editServer?(edit: ServerEdit): Promise<unknown>
+      removeServer?(host: HostKey): Promise<unknown>
+      getCoreEndpoint(host: HostKey): Promise<unknown>
+      onCoreReady?(listener: (host: unknown, endpoint: unknown) => void): () => void
       // Absent from a main older than the renderer.
       appVersion?(): Promise<unknown>
       wallpaperGet?(): Promise<unknown>
@@ -52,27 +67,30 @@ declare global {
       wallpaperClear?(): Promise<unknown>
       visualizationCreate?(document: string): Promise<unknown>
       visualizationRemove?(url: string): Promise<unknown>
-      agentPreviewCreate?(reference: AgentPreviewRef): Promise<unknown>
-      agentPreviewRemove?(host: string): Promise<unknown>
+      agentPreviewCreate?(host: HostKey, reference: AgentPreviewRef): Promise<unknown>
+      agentPreviewRemove?(page: string): Promise<unknown>
       // A plugin page's files, served to its frame as antumi-plugin://<id>/<entry>; absent from an older main.
       pluginPageCreate?(files: PluginPageFiles): Promise<unknown>
       pluginPageRemove?(url: string): Promise<unknown>
-      pickPlugin?(kind: 'directory' | 'zip'): Promise<unknown>
-      pickPet?(kind: 'directory' | 'zip'): Promise<unknown>
+      pickPlugin?(host: HostKey, kind: 'directory' | 'zip'): Promise<unknown>
+      pickPet?(host: HostKey, kind: 'directory' | 'zip'): Promise<unknown>
       // title: the dialog's, where it is not a code repository being picked; a main older than the
       // renderer ignores it.
-      pickFolder(defaultPath?: string, title?: string): Promise<unknown>
+      pickFolder(host: HostKey, defaultPath?: string, title?: string): Promise<unknown>
       setTheme(theme: string): Promise<unknown>
       setLanguage?(locale: string): Promise<unknown>
       // Absent from a main older than the renderer.
-      revealFile?(candidates: string[]): Promise<unknown>
-      openFile?(path: string): Promise<unknown>
-      pathForFile?(file: File): string
-      openWithApps?(): Promise<unknown>
-      openWith?(path: string, app: string): Promise<unknown>
-      notify?(notice: unknown): Promise<unknown>
+      revealFile?(host: HostKey, candidates: string[]): Promise<unknown>
+      openFile?(host: HostKey, path: string): Promise<unknown>
+      trashNativeRuleFile?(host: HostKey, request: unknown): Promise<unknown>
+      pathForFile?(host: HostKey, file: File): string
+      openWithApps?(host: HostKey): Promise<unknown>
+      openWith?(host: HostKey, path: string, app: string): Promise<unknown>
+      notify?(host: HostKey, notice: unknown): Promise<unknown>
       setBadge?(count: number): Promise<unknown>
-      onNotificationClick?(listener: (target: unknown) => void): () => void
+      onNotificationClick?(listener: (click: unknown) => void): () => void
+      onConversationLinked?(listener: () => void): () => void
+      takeLinkedConversation?(): Promise<unknown>
       requestPopup?(wanted: boolean): Promise<unknown>
       requestPopupDefaultMode?(): Promise<unknown>
       requestPopupMode?(mode: 'requests' | 'always'): Promise<unknown>
@@ -83,14 +101,18 @@ declare global {
       requestPopupLayout?(layout: { visible: boolean; height: number }): void
       requestPopupInteractive?(interactive: boolean): void
       requestPopupComposing?(composing: boolean): void
-      openFromRequestPopup?(target: unknown): Promise<unknown>
+      openFromRequestPopup?(host: HostKey, target: unknown): Promise<unknown>
       // The built-in browser's tab on show, a native view main places over the panel.
       browserShow?(tabId: string | null): Promise<unknown>
       browserHomepage?(): Promise<unknown>
       browserBounds?(bounds: { x: number; y: number; width: number; height: number }): void
       browserOccluded?(occluded: boolean): Promise<unknown>
+      browserSnapshot?(): Promise<unknown>
       syncPanelShortcuts?(settings: ShortcutSettings): void
-      // Moves the traffic lights to the lower title bar; absent from a main older than the renderer.
+      // The page's zoom (View menu); absent from a main older than the renderer.
+      zoomFactor?(): number
+      // Puts the traffic lights in the middle of the title bar, the lower one or not, at the page's
+      // zoom; absent from a main older than the renderer.
       compactTitleBar?(compact: boolean): void
       // Bookmarks to import, read by main; absent from a main older than the renderer.
       bookmarkSources?(): Promise<unknown>
@@ -110,6 +132,7 @@ declare global {
       panelHostReady?(): void
       panelReceipt?(receipt: unknown): void
       sendPanelQuote?(quote: unknown): Promise<unknown>
+      sendPanelPage?(page: unknown): Promise<unknown>
       sendPanelBrowserContext?(payload: unknown): Promise<unknown>
       forwardPanelShortcut?(shortcut: unknown): void
       onPanelShortcut?(listener: (shortcut: unknown) => void): () => void
@@ -121,16 +144,17 @@ declare global {
       setUpdateAutomatic?(automatic: boolean): Promise<unknown>
       setUpdatePrerelease?(prerelease: boolean): Promise<unknown>
       onUpdate?(listener: (state: unknown) => void): () => void
-      // Where the backend runs (main's app-backend.ts); setting it restarts the app. Absent from a
-      // main older than the renderer.
-      backendLocation?(): Promise<unknown>
+      daemonBuilds?(): Promise<unknown>
+      replaceStaleDaemon?(host: HostKey, confirmed?: string[]): Promise<unknown>
+      onDaemonBuilds?(listener: (builds: unknown) => void): () => void
       sshStartup?(): Promise<unknown>
-      onSshStartup?(listener: (progress: unknown) => void): () => void
-      backendAccess?(): Promise<unknown>
+      onSshStartup?(listener: (startup: unknown) => void): () => void
+      backendAccess?(host: HostKey): Promise<unknown>
       localPathForFile?(file: File): string
-      putDropped?(path: string): Promise<unknown>
-      setBackendLocation?(location: unknown): Promise<unknown>
-      setBackendServerSaved?(request: unknown): Promise<unknown>
+      putDropped?(host: HostKey, path: string): Promise<unknown>
+      // Gives a backend elsewhere this app's interface files to serve to browsers; absent from a main
+      // older than the renderer.
+      putWebFiles?(host: HostKey): Promise<unknown>
       // Built-in voice input (main/voice); absent from a main older than the renderer.
       voiceInstallState?(customModelDir?: string | null): Promise<unknown>
       voiceInstallStart?(request: unknown, customModelDir?: string | null): Promise<unknown>
@@ -144,6 +168,18 @@ declare global {
       voiceEnsurePermission?(): Promise<unknown>
       voiceTranscribe?(request: unknown): Promise<unknown>
       voiceOpenExternal?(url: string): Promise<unknown>
+      // Reading replies aloud (main/voice/read-aloud-service); absent from a main older than the renderer.
+      readAloudInstallState?(model: string): Promise<unknown>
+      readAloudInstallStart?(request: unknown): Promise<unknown>
+      readAloudInstallCancel?(model: string): Promise<unknown>
+      readAloudUninstall?(model: string): Promise<unknown>
+      readAloudSecretState?(preset: string): Promise<unknown>
+      readAloudSaveKey?(request: unknown): Promise<unknown>
+      readAloudSpeak?(request: unknown): Promise<unknown>
+      readAloudStop?(): Promise<unknown>
+      onReadAloudInstallState?(listener: (state: unknown) => void): () => void
+      // Opens the agent's own app where the user does its check-in; absent from a main older than the renderer.
+      openCheckinApp?(agent: string): Promise<unknown>
       onVoiceInstallState?(listener: (state: unknown) => void): () => void
     }
   }
@@ -163,6 +199,22 @@ export function applyTitleBar(): void {
       delete root.dataset.fullscreen
     }
   })
+  followZoom(root)
+}
+
+// The traffic lights keep their size and place as the page zooms: the stylesheet needs the zoom to
+// leave them their room, and main to keep them in the middle of the row. A zoom resizes the page.
+function followZoom(root: HTMLElement): void {
+  let zoom = 1
+  const update = () => {
+    const next = window.antumi?.zoomFactor?.() ?? 1
+    if (next === zoom) return
+    zoom = next
+    root.style.setProperty('--window-zoom', String(zoom))
+    compactTitleBar(compactBar)
+  }
+  update()
+  window.addEventListener('resize', update)
 }
 
 // The version of the app that runs; null outside Electron or from an older main.
@@ -171,27 +223,20 @@ export async function appVersion(): Promise<string | null> {
   return typeof version === 'string' && version ? version : null
 }
 
-// Where the backend runs and could run; null outside Electron or from an older main.
-export async function backendLocation(): Promise<BackendLocationState | null> {
-  const found = await window.antumi?.backendLocation?.().catch(() => null)
-  const parsed = BackendLocationState.safeParse(found)
-  return parsed.success ? parsed.data : null
-}
-
-export function watchSshStartup(listener: (progress: SshStartupProgress) => void): () => void {
+// How far each server main has tried has got, one that did not start too.
+export function watchSshStartup(listener: (startup: HostStartup) => void): () => void {
   let live = true
-  let received = false
-  const accept = (value: unknown) => {
-    const parsed = SshStartupProgress.safeParse(value)
-    if (parsed.success) listener(parsed.data)
-  }
-  const stop = window.antumi?.onSshStartup?.((progress) => {
-    received = true
-    accept(progress)
+  const received = new Set<HostKey>()
+  const stop = window.antumi?.onSshStartup?.((value) => {
+    const parsed = HostStartup.safeParse(value)
+    if (!parsed.success) return
+    received.add(parsed.data.host)
+    listener(parsed.data)
   })
   // A pushed update can arrive while the initial snapshot is in flight.
-  void window.antumi?.sshStartup?.().then((progress) => {
-    if (live && !received) accept(progress)
+  void window.antumi?.sshStartup?.().then((value) => {
+    const parsed = HostStartup.array().safeParse(value)
+    if (live && parsed.success) parsed.data.filter(({ host }) => !received.has(host)).forEach(listener)
   }).catch(() => {})
   return () => {
     live = false
@@ -202,23 +247,77 @@ export function watchSshStartup(listener: (progress: SshStartupProgress) => void
 // This machine, and its files reached by path, where main does not say otherwise (outside Electron).
 const HERE: BackendAccess = { where: null, filesHere: true }
 
-// Where the backend runs, and whether this machine reaches its files by a path.
-export async function backendAccess(): Promise<BackendAccess> {
-  const found = await window.antumi?.backendAccess?.().catch(() => null)
-  const parsed = BackendAccess.safeParse(found)
-  knownAccess = parsed.success ? parsed.data : HERE
-  return knownAccess
+const knownAccess = new Map<HostKey, BackendAccess>()
+
+function learnAccess(hosts: readonly ConnectedHost[]): void {
+  for (const { key, access } of hosts) if (access) knownAccess.set(key, access)
 }
 
-// The same, for what must be known at once (whether to offer a file manager): asked as the window
-// opens, and the backend's place does not change while the app runs.
-let knownAccess: BackendAccess = HERE
-if (typeof window !== 'undefined' && window.antumi?.backendAccess) void backendAccess()
+// Null where there is nobody to ask, or no answer.
+export async function readHosts(): Promise<readonly ConnectedHost[] | null> {
+  const parsed = ConnectedHost.array().nonempty().safeParse(await window.antumi?.hosts?.().catch(() => null))
+  return parsed.success ? parsed.data : null
+}
 
-// Whether this machine reaches the backend's files by a path (here, or WSL's): false where they are
+// Where else this app can connect; null where it cannot connect anywhere else, or does not say. Asks
+// wsl.exe anew where there is one.
+export async function hostPlaces(): Promise<HostPlaces | null> {
+  const parsed = HostPlaces.safeParse(await window.antumi?.hostPlaces?.().catch(() => null))
+  return parsed.success ? parsed.data : null
+}
+
+const changed = async (answer: Promise<unknown> | undefined): Promise<HostChange> => {
+  const parsed = HostChange.safeParse(await answer?.catch(() => null))
+  return parsed.success ? parsed.data : 'failed'
+}
+
+export const setHostOn = (host: HostKey, on: boolean): Promise<HostChange> => changed(window.antumi?.setHostOn?.(host, on))
+export const addServer = (server: NewServer): Promise<HostChange> => changed(window.antumi?.addServer?.(server))
+export const editServer = (edit: ServerEdit): Promise<HostChange> => changed(window.antumi?.editServer?.(edit))
+export const removeServer = (host: HostKey): Promise<HostChange> => changed(window.antumi?.removeServer?.(host))
+
+// Where there is no main to ask, as in a plain browser, or one from before it kept a list.
+const ALONE: ConnectedHost[] = [{ key: 'local', location: { kind: 'local' }, name: null, on: true, access: null, state: 'up', problem: null, version: null, newer: false, mismatch: null, distro: null }]
+
+// The hosts there are, on or off, now and as they change. Main answers at once, whatever is starting.
+export function watchHosts(listener: (hosts: readonly ConnectedHost[]) => void): () => void {
+  let live = true
+  let received = false
+  const accept = (hosts: readonly ConnectedHost[]) => {
+    learnAccess(hosts)
+    listener(hosts)
+  }
+  const stop = window.antumi?.onHostsChanged?.((value) => {
+    const parsed = ConnectedHost.array().safeParse(value)
+    if (!parsed.success) return
+    received = true
+    accept(parsed.data)
+  })
+  // A pushed change can arrive while the first answer is in flight, and is the later word.
+  void readHosts().then((hosts) => {
+    if (live && !received) accept(hosts ?? ALONE)
+  })
+  return () => {
+    live = false
+    stop?.()
+  }
+}
+
+// What must be known at once (whether to offer a file manager): told with the hosts, and a host's
+// place does not change while the app runs.
+const accessOf = (host: HostKey): BackendAccess => knownAccess.get(host) ?? HERE
+
+// Where a host's backend runs, and whether this machine reaches its files by a path.
+export async function backendAccess(host: HostKey): Promise<BackendAccess> {
+  const parsed = BackendAccess.safeParse(await window.antumi?.backendAccess?.(host).catch(() => null))
+  if (parsed.success) knownAccess.set(host, parsed.data)
+  return accessOf(host)
+}
+
+// Whether this machine reaches a host's files by a path (here, or WSL's): false where they are
 // only reached through the backend (a server), which the folder dialog, Finder and drops follow.
-export function filesHere(): boolean {
-  return knownAccess.filesHere
+export function filesHere(host: HostKey): boolean {
+  return accessOf(host).filesHere
 }
 
 const Dropped = z.union([z.object({ path: z.string() }), z.object({ error: z.string() })])
@@ -226,27 +325,30 @@ const Dropped = z.union([z.object({ path: z.string() }), z.object({ error: z.str
 // A file or folder dropped on the window, put where the backend runs when this machine has no path
 // to its files: its path there, or why not. Null where it is read where it is (this machine, or
 // WSL through /mnt).
-export function putDropped(file: File): Promise<z.infer<typeof Dropped>> | null {
-  const local = filesHere() ? undefined : window.antumi?.localPathForFile?.(file)
+export function putDropped(host: HostKey, file: File, directory = false): Promise<z.infer<typeof Dropped>> | null {
+  // A browser gives a page a folder's name and none of what is in it.
+  if (directory && window.antumi?.web) return Promise.resolve({ error: t('desktopBridge.folderNeedsDesktop') })
+  const local = filesHere(host) ? undefined : window.antumi?.localPathForFile?.(file)
   const put = window.antumi?.putDropped
   if (!local || !put) return null
-  return put(local).then((answer) => {
+  return put(host, local).then((answer) => {
     const parsed = Dropped.safeParse(answer)
     return parsed.success ? parsed.data : { error: t('desktopBridge.putDroppedFailed') }
   }, () => ({ error: t('desktopBridge.putDroppedFailed') }))
 }
 
-// Saves the choice and restarts the app, so a true answer is seldom seen.
-export async function setBackendLocation(location: BackendLocation): Promise<boolean> {
-  const done = await window.antumi?.setBackendLocation?.(location).catch(() => false)
-  return done === true
+// This app's interface files put where a backend elsewhere can serve them: their path there, or why
+// not. Null where there is nothing to put (a backend on this machine).
+export async function putWebFiles(host: HostKey): Promise<z.infer<typeof Dropped> | null> {
+  const parsed = Dropped.nullable().safeParse(await window.antumi?.putWebFiles?.(host).catch((error: unknown) => ({ error: String(error) })))
+  return parsed.success ? parsed.data : null
 }
 
-// Keeps or forgets a server for the picker; null where main would not take it. Restarts nothing.
-export async function saveBackendServer(request: SaveBackendServer): Promise<SavedSshServer[] | null> {
-  const found = await window.antumi?.setBackendServerSaved?.(request).catch(() => null)
-  const parsed = SavedSshServer.array().safeParse(found)
-  return parsed.success ? parsed.data : null
+// Core's features as this client has them: a browser does without those that need the desktop, so
+// everything that asks for them hides as it does on a core too old for them.
+export function asOffered<T extends { features: readonly string[] }>(connection: T): T {
+  const lacks = window.antumi?.web?.lacks
+  return lacks ? { ...connection, features: connection.features.filter((feature) => !lacks.has(feature)) } : connection
 }
 
 export function canPickFolder(): boolean {
@@ -255,19 +357,54 @@ export function canPickFolder(): boolean {
 
 // The system's folder dialog where core reads this machine's files (or WSL's, which Windows
 // reaches), the server's folders listed through core where it runs on one. Paths are core's.
-export async function pickFolder(defaultPath?: string, title?: string): Promise<string | null> {
-  if (!(await backendAccess()).filesHere) return askServerFolder({ ...(title ? { title } : {}), ...(defaultPath ? { start: defaultPath } : {}) })
-  const picked = await window.antumi?.pickFolder(defaultPath, title)
+export async function pickFolder(host: HostKey, defaultPath?: string, title?: string): Promise<string | null> {
+  if (!(await backendAccess(host)).filesHere) return askServerFolder({ host, ...(title ? { title } : {}), ...(defaultPath ? { start: defaultPath } : {}) })
+  const picked = await window.antumi?.pickFolder(host, defaultPath, title)
   return typeof picked === 'string' && picked !== '' ? picked : null
 }
 
+// Whether a plugin folder or zip can be picked: with main's dialog, or in the backend's own folders.
+export function canPickPlugin(host: HostKey): boolean {
+  return window.antumi !== undefined && (window.antumi.pickPlugin !== undefined || !filesHere(host))
+}
+
+// Whether a picture on the backend's disk can be shown: read by main, a server's over ssh, or
+// through the web gateway.
+export function canShowFileImages(): boolean {
+  return window.antumi !== undefined
+}
+
+// The pet lives with the desktop app.
+export function canShowPet(): boolean {
+  return window.antumi?.web === undefined
+}
+
 // Files this machine has no path to are in no file manager here.
-export function canRevealFile(): boolean {
-  return window.antumi?.revealFile !== undefined && filesHere()
+export function canRevealFile(host: HostKey): boolean {
+  return window.antumi?.revealFile !== undefined && filesHere(host)
+}
+
+// The built-in browser runs on this machine and opens only its files, not those of WSL or SSH.
+export function canBrowseFile(host: HostKey): boolean {
+  return canRevealFile(host) && accessOf(host).where === null
 }
 
 export function canOpenFile(): boolean {
   return window.antumi?.openFile !== undefined
+}
+
+// Trashing a native rule file uses the local OS Recycle Bin / Trash, so it is offered only when
+// core runs on this machine rather than over WSL or SSH.
+export function canTrashNativeRuleFile(host: HostKey): boolean {
+  return window.antumi?.trashNativeRuleFile !== undefined && accessOf(host).where === null
+}
+
+export async function trashNativeRuleFile(host: HostKey, request: NativeRuleTrashRequest): Promise<NativeRuleTrashResult> {
+  const trash = window.antumi?.trashNativeRuleFile
+  if (!trash) return { ok: false, reason: 'trash-failed' }
+  const answer = await trash(host, request).catch(() => null)
+  const parsed = NativeRuleTrashResult.safeParse(answer)
+  return parsed.success ? parsed.data : { ok: false, reason: 'trash-failed' }
 }
 
 export function canPathFiles(): boolean {
@@ -276,12 +413,12 @@ export function canPathFiles(): boolean {
 
 // A dropped file's path on disk, or null in a plain browser, from a main older than the renderer,
 // or for something dragged from no file.
-export function pathForFile(file: File): string | null {
-  return window.antumi?.pathForFile?.(file) || null
+export function pathForFile(host: HostKey, file: File): string | null {
+  return window.antumi?.pathForFile?.(host, file) || null
 }
 
-export async function openFile(path: string): Promise<string | null> {
-  const error = await window.antumi?.openFile?.(path)
+export async function openFile(host: HostKey, path: string): Promise<string | null> {
+  const error = await window.antumi?.openFile?.(host, path)
   return typeof error === 'string' ? error || null : t('desktopBridge.thisClientCannotOpenFilesWithTheSystem')
 }
 
@@ -292,21 +429,24 @@ export function canOpenWith(): boolean {
   return window.antumi?.openWithApps !== undefined
 }
 
-// The editors and terminals installed here, asked of main once.
-let openWithApps: Promise<OpenWithApp[]> | null = null
-export function installedOpenWithApps(): Promise<OpenWithApp[]> {
-  openWithApps ??= (window.antumi?.openWithApps?.() ?? Promise.resolve([])).then((found) => z.array(OpenWithApp).catch([]).parse(found), () => [])
-  return openWithApps
+// The editors and terminals installed here that open a host's files, asked of main once for each.
+const openWithApps = new Map<HostKey, Promise<OpenWithApp[]>>()
+export function installedOpenWithApps(host: HostKey): Promise<OpenWithApp[]> {
+  const asked = openWithApps.get(host)
+  if (asked) return asked
+  const found = (window.antumi?.openWithApps?.(host) ?? Promise.resolve([])).then((apps) => z.array(OpenWithApp).catch([]).parse(apps), () => [])
+  openWithApps.set(host, found)
+  return found
 }
 
-export async function openWith(path: string, app: string): Promise<string | null> {
-  const error = await window.antumi?.openWith?.(path, app)
+export async function openWith(host: HostKey, path: string, app: string): Promise<string | null> {
+  const error = await window.antumi?.openWith?.(host, path, app)
   return typeof error === 'string' ? error || null : t('desktopBridge.thisClientCannotOpenFilesWithOtherApps')
 }
 
 // Shows the first of the paths that exists in the system's file manager; which one, or null.
-export async function revealFile(candidates: readonly string[]): Promise<string | null> {
-  const shown = await window.antumi?.revealFile?.([...candidates])
+export async function revealFile(host: HostKey, candidates: readonly string[]): Promise<string | null> {
+  const shown = await window.antumi?.revealFile?.(host, [...candidates])
   return typeof shown === 'string' ? shown : null
 }
 
@@ -315,8 +455,11 @@ export function canNotify(): boolean {
   return window.antumi?.notify !== undefined && window.antumi.setBadge !== undefined && window.antumi.onNotificationClick !== undefined
 }
 
-export function notify(notice: Notice): void {
-  void window.antumi?.notify?.(notice).catch(() => {})
+// host: whose news it is, where a click then leads. A notice from the backend left behind is of none and
+// carries its location, so its click goes through the switch
+// confirmation rather than straight to a task this window cannot show.
+export function notify(host: HostKey, notice: Notice): void {
+  void window.antumi?.notify?.(host, notice).catch(() => {})
 }
 
 export function setBadge(count: number): void {
@@ -332,14 +475,26 @@ const Target = z.union([
   z.object({ kind: z.literal('pullRequest'), taskId: z.string() })
 ])
 
-// Main hands back the target the renderer gave it; only a well-formed one is acted on.
-export function onNotificationClick(listener: (target: Notice['target']) => void): () => void {
+const HostClick = z.object({ host: HostKey, target: Target })
+
+// Main hands back the host and the target the renderer gave it; only a well-formed one is acted on.
+export function onNotificationClick(listener: (host: HostKey, target: Notice['target']) => void): () => void {
   return (
-    window.antumi?.onNotificationClick?.((target) => {
-      const parsed = Target.safeParse(target)
-      if (parsed.success) listener(parsed.data)
+    window.antumi?.onNotificationClick?.((click) => {
+      const parsed = HostClick.safeParse(click)
+      if (parsed.success) listener(parsed.data.host, parsed.data.target)
     }) ?? (() => {})
   )
+}
+
+// The conversations other apps link to: one that started the app or the window, and those that come later.
+export function onConversationLinked(listener: (id: string) => void): () => void {
+  const take = () => {
+    void window.antumi?.takeLinkedConversation?.().then((id) => { if (typeof id === 'string') listener(id) }).catch(() => {})
+  }
+  const stop = window.antumi?.onConversationLinked?.(take)
+  take()
+  return stop ?? (() => {})
 }
 
 // Whether main can put up the card of waiting requests (request-popup.ts): in Electron, and one
@@ -381,9 +536,10 @@ export function onRequestPopupWanted(listener: (wanted: boolean) => void): () =>
 }
 
 // From main: how the card is drawn where it came up. On macOS an island over the menu bar, grown
-// out of the notch when the display has one; elsewhere a plain card under the menu bar.
-export type PopupGeometry = { island: boolean; notch: { width: number; height: number } | null }
-const PopupGeometry = z.object({ island: z.boolean(), notch: z.object({ width: z.number(), height: z.number() }).nullable() })
+// out of the notch when the display has one; elsewhere a plain card under the menu bar. maxHeight
+// is the tallest the card may grow on that display, past which it scrolls inside.
+export type PopupGeometry = { island: boolean; notch: { width: number; height: number } | null; maxHeight: number }
+const PopupGeometry = z.object({ island: z.boolean(), notch: z.object({ width: z.number(), height: z.number() }).nullable(), maxHeight: z.number() })
 export function onRequestPopupGeometry(listener: (geometry: PopupGeometry) => void): () => void {
   return window.antumi?.onRequestPopupGeometry?.((geometry) => {
     const parsed = PopupGeometry.safeParse(geometry)
@@ -409,8 +565,8 @@ export function setRequestPopupComposing(composing: boolean): void {
 }
 
 // Without a target, keep the main window on its current page.
-export function openFromRequestPopup(target?: ActionableTarget): void {
-  void window.antumi?.openFromRequestPopup?.(target).catch(() => {})
+export function openFromRequestPopup(host: HostKey, target?: ActionableTarget): void {
+  void window.antumi?.openFromRequestPopup?.(host, target).catch(() => {})
 }
 
 // Whether main shows browser tabs natively: in Electron, and one new enough.
@@ -437,8 +593,18 @@ export function reportBrowserBounds(rect: { x: number; y: number; width: number;
   window.antumi?.browserBounds?.({ x: rect.x, y: rect.y, width: rect.width, height: rect.height })
 }
 
-export function setBrowserOccluded(occluded: boolean): void {
-  void window.antumi?.browserOccluded?.(occluded).catch(() => {})
+export function setBrowserOccluded(occluded: boolean): Promise<void> {
+  return Promise.resolve(window.antumi?.browserOccluded?.(occluded)).then(() => {}, () => {})
+}
+
+const BrowserSnapshot = z.object({ tabId: z.string(), image: z.string().startsWith('data:image/jpeg;base64,') })
+
+// A still picture of the tab on show, for the renderer to keep behind a dialog that hides the native
+// view. Null when main cannot show it, or the picture does not come back as a jpeg data URL.
+export async function browserSnapshot(): Promise<{ tabId: string; image: string } | null> {
+  const result = await window.antumi?.browserSnapshot?.().catch(() => null)
+  const parsed = BrowserSnapshot.safeParse(result)
+  return parsed.success ? parsed.data : null
 }
 
 // Whether main can read other browsers' bookmarks for import.
@@ -484,7 +650,10 @@ export function syncPanelShortcuts(settings: ShortcutSettings): void {
   window.antumi?.syncPanelShortcuts?.(settings)
 }
 
+let compactBar = false
+
 export function compactTitleBar(compact: boolean): void {
+  compactBar = compact
   window.antumi?.compactTitleBar?.(compact)
 }
 
@@ -503,9 +672,9 @@ export function setNativeTheme(theme: 'system' | 'light' | 'dark'): void {
   void window.antumi?.setTheme(theme).catch(() => {})
 }
 
-export async function pickPlugin(kind: 'directory' | 'zip'): Promise<string | null> {
-  if (!(await backendAccess()).filesHere) return askServerFolder(kind === 'zip' ? { files: ['zip'] } : {})
-  const picked = await window.antumi?.pickPlugin?.(kind)
+export async function pickPlugin(host: HostKey, kind: 'directory' | 'zip'): Promise<string | null> {
+  if (!(await backendAccess(host)).filesHere) return askServerFolder({ host, ...(kind === 'zip' ? { files: ['zip'] } : {}) })
+  const picked = await window.antumi?.pickPlugin?.(host, kind)
   return typeof picked === 'string' && picked ? picked : null
 }
 
@@ -513,9 +682,9 @@ export function canPickPet(): boolean {
   return window.antumi?.pickPet !== undefined || window.antumi?.pickPlugin !== undefined
 }
 
-export async function pickPet(kind: 'directory' | 'zip'): Promise<string | null> {
-  if (!(await backendAccess()).filesHere) return askServerFolder(kind === 'zip' ? { files: ['zip'] } : {})
-  const picked = await (window.antumi?.pickPet ?? window.antumi?.pickPlugin)?.(kind)
+export async function pickPet(host: HostKey, kind: 'directory' | 'zip'): Promise<string | null> {
+  if (!(await backendAccess(host)).filesHere) return askServerFolder({ host, ...(kind === 'zip' ? { files: ['zip'] } : {}) })
+  const picked = await (window.antumi?.pickPet ?? window.antumi?.pickPlugin)?.(host, kind)
   return typeof picked === 'string' && picked ? picked : null
 }
 
@@ -569,6 +738,10 @@ export function panelReceipt(id: number, accepted: boolean): void {
 
 export async function sendPanelQuote(quote: { conversationId: string; text: string; note?: string }): Promise<boolean> {
   return await window.antumi?.sendPanelQuote?.(quote) === true
+}
+
+export async function sendPanelPage(page: { host: HostKey; conversationId: string | null; path: string }): Promise<boolean> {
+  return await window.antumi?.sendPanelPage?.(page) === true
 }
 
 export async function sendPanelBrowserContext(payload: PanelBrowserContext): Promise<boolean> {
@@ -754,4 +927,13 @@ export function onDesktopPetAction(listener: (value: DesktopPetAction) => void):
 
 export function onDesktopPetMainState(listener: (alive: boolean) => void): () => void {
   return window.antumi?.onDesktopPetMainState?.(listener) ?? (() => {})
+}
+
+export function canOpenCheckinApp(): boolean {
+  return window.antumi?.openCheckinApp !== undefined
+}
+
+// Opens the agent's own app (Windows only) where the user does the check-in themselves; false where it cannot.
+export async function openCheckinApp(agent: string): Promise<boolean> {
+  return (await window.antumi?.openCheckinApp?.(agent).catch(() => false)) === true
 }

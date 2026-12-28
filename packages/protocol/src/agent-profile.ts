@@ -4,7 +4,8 @@ import { SkillRef } from './skills'
 import { ModelProviderId } from './model-provider'
 import { MAX_TASK_REPOS } from './task'
 import { UsageWindow } from './usage'
-import { CallerQuestion, MAX_CALLER_QUESTIONS } from './caller-question'
+import { CallerQuestion, CallerQuestionAnswerer, MAX_CALLER_QUESTIONS } from './caller-question'
+import { ChatServiceTierId } from './chat'
 
 // The modes a developing profile may be set to work in when delegated to, least to most left to it.
 export const DELEGATION_MODES = ['ask', 'acceptEdits', 'auto', 'bypass'] as const
@@ -32,6 +33,8 @@ export type AgentPermissions = z.infer<typeof AgentPermissions>
 export const AgentProfileAvatar = z.object({ mascot: z.string().min(1).max(40), color: z.string().min(1).max(40) })
 export type AgentProfileAvatar = z.infer<typeof AgentProfileAvatar>
 
+// How many agents, and as many teams, one agent may be allowed to call.
+export const MAX_CALLABLE_TARGETS = 100
 export const AgentProfileFields = z.object({
   name: z.string().trim().min(1).max(60),
   description: z.string().trim().max(2000).default(''),
@@ -46,8 +49,8 @@ export const AgentProfileFields = z.object({
   delegationMode: DelegationMode.nullable().default(null),
   skills: z.array(SkillRef).max(100).nullable().default(null),
   mcpServers: z.array(z.string().min(1).max(200)).max(100).nullable().default(null),
-  callableProfiles: z.array(z.string().uuid()).max(100).default([]),
-  callableSquads: z.array(z.string().uuid()).max(100).default([]),
+  callableProfiles: z.array(z.string().uuid()).max(MAX_CALLABLE_TARGETS).default([]),
+  callableSquads: z.array(z.string().uuid()).max(MAX_CALLABLE_TARGETS).default([]),
   // Entry points share a role; channel runs always have their own restricted capabilities.
   audience: z.enum(['user', 'channels', 'both']).default('user'),
   // Left out by a writer that does not know them (a client from before, an import), which keeps
@@ -71,6 +74,37 @@ export const AgentProfileFields = z.object({
   inheritCodingRules: z.boolean().optional()
 })
 export type AgentProfileFields = z.input<typeof AgentProfileFields>
+
+// What a new agent is drafted from (agentProfiles.draft, feature agent-profile-draft): what the user
+// wants in their words, and the agents to ask in order, each with the model the user picked for its
+// small jobs and the provider it runs on; the first that takes quick requests answers.
+export const AgentProfileDraftAsk = z.object({
+  description: z.string().trim().min(1).max(2000),
+  agents: z.array(z.object({ agent: AgentKind, model: z.string().trim().min(1).max(200).optional(), modelProvider: ModelProviderId.nullable().optional() })).min(1).max(40)
+})
+export type AgentProfileDraftAsk = z.input<typeof AgentProfileDraftAsk>
+// A draft fills the form and nothing more: the user reviews it before anything is saved.
+export const AgentProfileDraft = AgentProfileFields.pick({ name: true, description: true, instructions: true, capability: true }).extend({
+  // The agent that answered and the model it answered on.
+  agent: AgentKind,
+  model: z.string().nullable()
+})
+export type AgentProfileDraft = z.infer<typeof AgentProfileDraft>
+
+// A Markdown file fetched from a link (agentProfiles.fetchMarkdown, feature agent-profile-markdown-url):
+// its text, the file name from the path and the https URL actually read once a page link is made raw.
+export const AgentProfileMarkdownFetch = z.object({ url: z.string().trim().min(1).max(2000) })
+export const AgentProfileMarkdownFetched = z.object({ text: z.string(), name: z.string().nullable(), url: z.string() })
+
+// The Markdown files under a GitHub folder or repository link (agentProfiles.listMarkdown, feature
+// agent-profile-markdown-folder), each with the raw link agentProfiles.fetchMarkdown reads. At most
+// MAX_LISTED_AGENT_MARKDOWN; truncated says there were more.
+export const MAX_LISTED_AGENT_MARKDOWN = 200
+export const AgentProfileMarkdownListing = z.object({
+  files: z.array(z.object({ path: z.string(), name: z.string(), url: z.string() })).max(MAX_LISTED_AGENT_MARKDOWN),
+  truncated: z.boolean()
+})
+export type AgentProfileMarkdownListing = z.infer<typeof AgentProfileMarkdownListing>
 
 // Whether an agent is set to answer from chat platforms alone.
 export function forChannels(profile: { audience?: 'user' | 'channels' | 'both' }): boolean {
@@ -105,7 +139,8 @@ export const DelegationTarget = z.object({
   capability: z.enum(['readOnly', 'develop']).nullable(), readOnly: z.boolean(), quota: DelegationQuota,
   // The provider an agent called as it is would run on, whose models a caller picks from; null
   // on its own account. Older cores leave it out.
-  modelProvider: ModelProviderId.nullable().optional()
+  modelProvider: ModelProviderId.nullable().optional(),
+  model: z.string().nullable().optional()
 })
 export type DelegationTarget = z.infer<typeof DelegationTarget>
 export const AgentProfileDeletionBlocker = z.object({
@@ -154,14 +189,27 @@ export const AgentCallWorktree = z.object({
 })
 export type AgentCallWorktree = z.infer<typeof AgentCallWorktree>
 
+export const AgentCallModeSource = z.enum(['agent', 'picked', 'caller', 'fenced'])
+export type AgentCallModeSource = z.infer<typeof AgentCallModeSource>
+// A done call is asked for more at most this many times; past that a new member reads the work afresh.
+export const MAX_AGENT_CALL_FOLLOW_UPS = 10
+// by: 'user' where the user asked for it themselves; left out for the caller, as older cores do.
+export const AgentCallFollowUp = z.object({ text: z.string(), at: z.number(), attempt: z.number().int().positive(), by: CallerQuestionAnswerer.optional() })
+export type AgentCallFollowUp = z.infer<typeof AgentCallFollowUp>
 export const AgentCall = z.object({
   id: z.string().uuid(), parentId: z.string().uuid(), conversationId: z.string().uuid(),
   profile: AgentProfile, instruction: z.string().trim().min(1).max(20000),
   ref: z.string().nullable().default(null),
   permissionMode: z.string(), readOnly: z.boolean(),
+  serviceTier: ChatServiceTierId.optional(),
   // A read-only call held to reading by its instructions, in the caller's mode (see
   // Conversation.readOnlyByInstruction). Left out, its agent's read-only mode fences it.
   readOnlyByInstruction: z.boolean().optional(),
+  // Where permissionMode came from: the user's setting on its agent (agent), the mode the caller's
+  // agent named (picked), the caller's own (caller), which it follows as the user switches the
+  // caller's, or its agent's read-only mode under a caller fenced in one (fenced). Older cores leave
+  // it out; agentCallModeSource reads such a call.
+  modeSource: AgentCallModeSource.optional(),
   // Older cores leave both out: shared, with no worktree.
   workspace: AgentCallWorkspace.default('shared'),
   worktree: AgentCallWorktree.nullable().default(null),
@@ -185,9 +233,16 @@ export const AgentCall = z.object({
     // Recorded as cancelled, which is how a core without the feature reads it.
     redirected: z.boolean().optional()
   }).nullable().default(null),
-  // How many of its attempts were the user redirecting it, which do not count against
-  // MAX_AGENT_CALL_RESUMES. Older cores leave it out, and count them.
+  // How many of its attempts were the user redirecting it, since it was last asked for more
+  // (followUps); they do not count against MAX_AGENT_CALL_RESUMES. Older cores leave it out, and
+  // count them.
   redirects: z.number().int().nonnegative().optional(),
+  // The mode the caller named for it, before what its agent offers or the caller's own narrowed it:
+  // read again when it is asked for more. Older cores leave it out.
+  pickedMode: DelegationMode.optional(),
+  // What the caller asked for after it was done, oldest first (feature agent-call-follow-up): each
+  // took it up again in its own conversation, as the attempt named. Older cores leave it out.
+  followUps: z.array(AgentCallFollowUp).max(MAX_AGENT_CALL_FOLLOW_UPS).optional(),
   // What the member asked its caller, and the answers (feature agent-call-questions): the call is
   // awaiting while one is open. Older cores leave it out.
   questions: z.array(CallerQuestion).max(MAX_CALLER_QUESTIONS).optional(),
@@ -198,7 +253,16 @@ export function agentCallOpen(call: Pick<AgentCall, 'state'>): boolean {
   return ['queued', 'starting', 'running', 'awaiting'].includes(call.state)
 }
 
-// A call is taken up again at most this many times, so a caller cannot retry it without end.
+// What it is doing now, or last did, was asked for after it was done; null where it is on its first task.
+export function latestFollowUp(call: Pick<AgentCall, 'followUps'>): AgentCallFollowUp | null {
+  return call.followUps?.at(-1) ?? null
+}
+// How many times it was taken up again on what it was last asked for, its first task or a follow-up.
+export function goesSinceAsked(call: Pick<AgentCall, 'attempt' | 'followUps'>): number {
+  return call.attempt - (latestFollowUp(call)?.attempt ?? 0)
+}
+
+// A call is taken up again at most this many times on what it was last asked for, so a caller cannot retry it without end.
 export const MAX_AGENT_CALL_RESUMES = 3
 // The reason a call never got its own conversation, which leaves nothing to go on from.
 export const AGENT_CALL_NOT_STARTED = '成员启动中断，请重新委派'
@@ -209,11 +273,11 @@ export type AgentCallResumeBlocker = 'open' | 'completed' | 'not-started' | 'lim
 // at work, or done, has nothing to go on with; one whose conversation never started has nowhere to.
 // A call that edits goes on only while the caller may still edit: going on never widens what the
 // user allowed. `caller`: null when the conversation that sent it is gone or archived.
-export function checkResumeAgentCall(call: Pick<AgentCall, 'state' | 'error' | 'attempt' | 'readOnly' | 'redirects'>, caller: { readOnly: boolean } | null): AgentCallResumeBlocker | null {
+export function checkResumeAgentCall(call: Pick<AgentCall, 'state' | 'error' | 'attempt' | 'readOnly' | 'redirects' | 'followUps'>, caller: { readOnly: boolean } | null): AgentCallResumeBlocker | null {
   if (agentCallOpen(call)) return 'open'
   if (call.state === 'completed') return 'completed'
   if (call.error === AGENT_CALL_NOT_STARTED) return 'not-started'
-  if (call.attempt - (call.redirects ?? 0) >= MAX_AGENT_CALL_RESUMES) return 'limit'
+  if (goesSinceAsked(call) - (call.redirects ?? 0) >= MAX_AGENT_CALL_RESUMES) return 'limit'
   if (!caller) return 'parent-gone'
   return !call.readOnly && caller.readOnly ? 'read-only' : null
 }

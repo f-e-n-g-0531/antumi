@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AgentProfile, AutoInvestigationConfig, Conversation, NO_WRITEBACK_OPTIONS, type SourceDelivery, type SourceIssue, type SourceOutcome, type SourceReport, type SourceTaskProposal, type SourceTransitions, type SourceWrite, type WritebackOptions } from '@antumi/protocol'
+import { AgentProfile, AutoInvestigationConfig, Conversation, NO_WRITEBACK_OPTIONS, Squad, type SourceDelivery, type SourceIssue, type SourceOutcome, type SourceReport, type SourceTaskProposal, type SourceTransitions, type SourceWrite, type WritebackOptions } from '@antumi/protocol'
 import { TaskStore } from './task-store'
 import { ConversationStore } from './conversation-store'
 import { SourceInvestigationStore, type InvestigationRun } from './source-investigation-store'
@@ -26,6 +26,7 @@ describe('automatic source investigations', () => {
   let clock: number
   let snapshots: Map<string, InvestigationSnapshot>
   let conversations: Map<string, Conversation>
+  let pendingDelivery: Set<string>
   let idle: Set<string>
   let receipts: Map<string, 'submitted' | 'uncertain'>
   let capacity: boolean
@@ -56,6 +57,9 @@ describe('automatic source investigations', () => {
   let saved: Map<string, SourceReport>
   let questionStore: SourceQuestionStore
   let askOptions: WritebackOptions
+  // Runs whose agent booked a wake-up still to come, and those let go for one that was cancelled.
+  let waking: Set<string>
+  let calledOff: Set<string>
   let posted: string[]
   let postState: SourceWrite['state']
   let writes: Map<string, SourceWrite>
@@ -66,12 +70,16 @@ describe('automatic source investigations', () => {
   let profiles: Map<string, AgentProfile>
   const createTask = vi.fn(async (proposal: SourceTaskProposal, _run: InvestigationRun) => tasks.create(proposal.title))
   const snapshot = () => snapshots.get('demo/default')!
+  let team: Squad
   function makeService() {
     service = new SourceInvestigationService(store, {
       snapshot: (provider, instance) => { onSnapshot?.(); return snapshots.get(`${provider}/${instance}`) ?? null },
       validate: async () => { if (validation) await validation }, available: () => availability, capacity: () => capacity,
       hubProfile: (id) => profiles.get(id) ?? null,
+      hubSquad: () => team,
       getConversation: (id) => conversations.get(id) ?? null,
+      pendingDelivery: (id) => pendingDelivery.has(id),
+      leftOpen: (id) => waking.has(id) ? 'wake' : null, wakeCalledOff: (id) => calledOff.has(id),
       idle: (id) => idle.has(id), receipt: (id) => receipts.get(id) ?? null,
       launch: async (run) => {
         launched.push(run)
@@ -164,6 +172,9 @@ describe('automatic source investigations', () => {
     clock = new Date(2026, 10, 11, 12).getTime()
     snapshots = new Map([['demo/default', { provider: 'demo', instance: 'default', binding: 'demo-account', scope: 'mine', issues: [issue('D-1')], handled: new Set(), healthy: true, refreshedAt: clock }]])
     profiles = new Map()
+    pendingDelivery = new Set()
+    waking = new Set()
+    calledOff = new Set()
     conversations = new Map(); idle = new Set(); receipts = new Map(); capacity = true; availability = null; validation = null; launched = []; retried = []; recoveredImages = []
     reports = new Map()
     onSnapshot = null
@@ -178,6 +189,76 @@ describe('automatic source investigations', () => {
   })
   afterEach(async () => { await service.stop(); questionStore.close(); events.close(); tasks.close(); rmSync(dir, { recursive: true, force: true }) })
 
+  describe('GitHub team hub', () => {
+    const leaderId = crypto.randomUUID()
+    const config = { ...enabled, squadId: crypto.randomUUID(), permissionMode: 'bypass' as const }
+    const proposal: SourceTaskProposal = { title: 'Repair', details: 'Test first', agent: 'cursor', model: 'override', profileId: crypto.randomUUID(), repos: [{ path: '/project' }] }
+    beforeEach(() => {
+      team = Squad.parse({ id: config.squadId, name: 'Delivery', leaderId, archivedAt: null, createdAt: 1, updatedAt: 1, members: [
+        { id: leaderId, name: 'Lead', agent: 'claude', model: 'opus', effort: 'max', modelProvider: 'corp' },
+        { id: crypto.randomUUID(), name: 'Build', agent: 'codex', capability: 'develop', role: 'implement' }
+      ] })
+      snapshots.set('github/default', { ...snapshot(), provider: 'github', binding: 'github-account' })
+    })
+    async function discoverIssue() {
+      const next = { ...snapshots.get('github/default')!, issues: [issue('D-1'), issue('GH-2')] }
+      snapshots.set('github/default', next)
+      service.accept(next)
+      await service.tick()
+    }
+
+    it('keeps a team on older saves and clears it on an explicit switch to the same engine', async () => {
+      await service.save('github', 'default', config)
+      const { squadId, ...older } = service.info('github', 'default').config
+      expect(older).toEqual(AutoInvestigationConfig.parse({ ...enabled, agent: 'claude', model: undefined, effort: undefined }))
+      await service.save('github', 'default', older)
+      expect(service.info('github', 'default').config.squadId).toBe(squadId)
+      await service.save('github', 'default', { ...older, squadId: null })
+      expect(service.info('github', 'default').config.squadId).toBeUndefined()
+    })
+
+    it('rejects other sources, conflicting selections and teams unfit at save or claim', async () => {
+      await expect(service.save('demo', 'default', config)).rejects.toMatchObject({ reason: 'invalid-params' })
+      await expect(service.save('github', 'default', { ...config, profileId: crypto.randomUUID() })).rejects.toMatchObject({ reason: 'invalid-params' })
+      await service.save('github', 'default', config)
+      team = { ...team, members: team.members.map((member) => member.id === leaderId ? { ...member, agent: 'cursor' } : member) }
+      await expect(service.save('github', 'default', config)).rejects.toMatchObject({ reason: 'agent-unattended-unsupported' })
+      team = { ...team, archivedAt: clock }
+      await expect(service.save('github', 'default', config)).rejects.toMatchObject({ reason: 'squad-archived' })
+      await discoverIssue()
+      expect(launched).toEqual([])
+      expect(service.info('github', 'default').summary.reason).toBe('invalid-configuration')
+      await service.save('github', 'default', { ...config, enabled: false })
+    })
+
+    it.each([false, true])('keeps one roster and one chat through a retry and the proposal (auto start: %s)', async (automatic) => {
+      await service.save('github', 'default', { ...config, autoFix: { enabled: automatic } })
+      await discoverIssue()
+      const first = launched[0]!
+      expect(first.config).toMatchObject({ agent: 'claude', model: 'opus', effort: 'max', modelProvider: 'corp', note: enabled.note })
+      expect(first.squad).toEqual(team)
+      service.failure(first.id, 'request-failed', 'offline')
+      team = { ...team, name: 'Changed' }
+      clock += 60_000
+      await discoverIssue()
+      expect(launched).toHaveLength(1)
+      expect(retried).toHaveLength(1)
+      expect(retried[0]).toMatchObject({ id: first.id, conversationId: first.id, squad: first.squad })
+      expect(service.info('github', 'default').summary.today).toBe(1)
+      edit(first.id, { source: { provider: 'github', instance: 'default', name: 'GitHub', key: first.key, url: first.url } })
+      await begin(first.id)
+      await service.proposeTask(first.id, proposal)
+      const expected = { title: proposal.title, details: proposal.details, agent: 'claude', repos: proposal.repos }
+      if (automatic) {
+        expect(createTask).toHaveBeenCalledWith(expected, expect.objectContaining({ squad: first.squad }))
+      } else {
+        expect(createTask).not.toHaveBeenCalled()
+        service.takeover(first.id)
+        expect(service.taskDraft(first.id)).toEqual({ id: expect.any(String), task: expected, squadId: team.id })
+      }
+    })
+  })
+
   it('keeps repair policy when an older client edits investigation settings and can disable the source', async () => {
     const autoFix = { enabled: true }
     await service.save('demo', 'default', { ...enabled, autoFix })
@@ -185,6 +266,39 @@ describe('automatic source investigations', () => {
     expect(service.info('demo', 'default').config.autoFix).toEqual(autoFix)
     await service.save('demo', 'default', { ...enabled, enabled: false })
     expect(service.info('demo', 'default').config.enabled).toBe(false)
+  })
+
+  it('keeps the filter when an older client saves without one, and clears it when told to', async () => {
+    await service.save('demo', 'default', { ...enabled, filter: { types: ['Bug'] } })
+    await service.save('demo', 'default', { ...enabled, note: 'Changed by older client' })
+    expect(service.info('demo', 'default').config.filter).toEqual({ types: ['Bug'] })
+    await service.save('demo', 'default', { ...enabled, filter: {} })
+    expect(service.info('demo', 'default').config.filter).toEqual({})
+  })
+
+  it('takes up only the issues that pass the filter, and the rest once they do', async () => {
+    const story = (key: string, priority: string | null): SourceIssue => ({ ...issue(key), type: 'Story', priority })
+    await service.save('demo', 'default', { ...enabled, filter: { types: ['Story'], priorities: ['High'] } })
+    const found = async (...issues: SourceIssue[]) => {
+      snapshots.set('demo/default', { ...snapshot(), issues, refreshedAt: ++clock })
+      service.accept(snapshot())
+      await service.tick()
+    }
+    await found(issue('D-11'), story('D-12', 'Low'), story('D-13', 'High'))
+    expect(store.runs().map((run) => run.key)).toEqual(['D-13'])
+    expect(store.seen('demo-account', 'D-11')).toBe(false)
+    expect(store.seen('demo-account', 'D-12')).toBe(false)
+    await found(issue('D-11'), story('D-12', 'High'), story('D-13', 'High'))
+    expect(store.runs().map((run) => run.key).sort()).toEqual(['D-12', 'D-13'])
+    await service.save('demo', 'default', { ...enabled, filter: {} })
+    expect(store.runs().map((run) => run.key).sort()).toEqual(['D-11', 'D-12', 'D-13'])
+  })
+
+  it('records every issue as it is while the baseline is taken, filter or not', async () => {
+    await service.save('demo', 'default', { ...enabled, filter: { types: ['Story'] } })
+    expect(store.seen('demo-account', 'D-1')).toBe(true)
+    await discover('D-1', 'D-2')
+    expect(store.runs()).toHaveLength(0)
   })
 
   it('runs again for a pass asked for as the last one ends, however late', async () => {
@@ -300,6 +414,115 @@ describe('automatic source investigations', () => {
       }
     }
   )
+
+  it('keeps analysis running through a delegated review and the turn processing its result', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2')
+    const id = launched[0]!.id
+    reserveTask(id)
+    await begin(id)
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' }, delegation: { open: 1, awaiting: 0, writing: false } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+
+    idle.delete(id)
+    edit(id, { sessionId: null, chat: undefined })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+    pendingDelivery.add(id)
+    edit(id, { delegation: undefined })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+    idle.add(id)
+    edit(id, { sessionId: 'resumed', chat: { turn: 'idle' } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+
+    pendingDelivery.delete(id)
+    idle.delete(id)
+    edit(id, { chat: { turn: 'running' }, delegation: undefined })
+    await service.proposeTask(id, { title: 'Fix API', details: 'Repair and test.', agent: 'claude', repos: [{ path: '/api' }] })
+    expect(service.taskDraft(id)).toBeNull()
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('completed')
+    expect(service.taskDraft(id)?.task.title).toBe('Fix API')
+  })
+
+  it('waits for a blocked delegation without blocking the next investigation', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2', 'D-3')
+    const id = launched[0]!.id
+    await begin(id)
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' }, delegation: { open: 1, awaiting: 1, writing: false } })
+    await service.tick()
+    await service.tick()
+    expect(store.run(id)?.status).toBe('waiting-user')
+    expect(launched).toHaveLength(2)
+    edit(id, { delegation: undefined })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('completed')
+  })
+
+  it('yields the queue while a shared writer blocks a result and keeps the draft hidden until delivery finishes', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2', 'D-3')
+    const id = launched[0]!.id
+    reserveTask(id)
+    await begin(id)
+    await service.proposeTask(id, { title: 'Fix API', details: 'Repair and test.', agent: 'claude', repos: [{ path: '/api' }] })
+
+    idle.add(id)
+    pendingDelivery.add(id)
+    edit(id, { chat: { turn: 'idle' }, delegationWaiting: {
+      callIds: ['member'], reason: 'agent-call-writing', writers: [{ name: 'Developer', roots: ['/project'] }]
+    } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('waiting-user')
+    expect(launched).toHaveLength(2)
+    expect(service.taskDraft(id)).toBeNull()
+
+    edit(id, { delegationWaiting: null })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+    expect(service.taskDraft(id)).toBeNull()
+    pendingDelivery.delete(id)
+    idle.delete(id)
+    edit(id, { chat: { turn: 'running' } })
+    await service.tick()
+    expect(service.taskDraft(id)).toBeNull()
+
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('completed')
+    expect(service.taskDraft(id)?.task.title).toBe('Fix API')
+  })
+
+  it.each([false, true])('lets the caller propose a task while handling a member question (auto-fix %s)', async (autoFix) => {
+    await service.save('demo', 'default', { ...enabled, autoFix: { enabled: autoFix } })
+    await discover('D-1', 'D-2')
+    const id = launched[0]!.id
+    reserveTask(id)
+    await begin(id)
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' }, delegation: { open: 1, awaiting: 1, writing: false } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('waiting-user')
+
+    idle.delete(id)
+    edit(id, { chat: { turn: 'running' } })
+    await expect(service.proposeTask(id, { title: 'Fix API', details: 'Repair and test.', agent: 'claude', repos: [{ path: '/api' }] }))
+      .resolves.toMatchObject({ kind: autoFix ? 'task' : 'draft' })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+    expect(service.taskDraft(id)).toBeNull()
+  })
 
   it('keeps tasks pending for incomplete conclusions and finishes when an answer arrives later', async () => {
     await service.save('demo', 'default', enabled)
@@ -529,6 +752,74 @@ describe('automatic source investigations', () => {
     service.takeover(first.id)
     expect(store.run(first.id)?.status).toBe('handed-over')
     expect(service.owns(first.id)).toBe(false)
+  })
+
+  it('waits on a question left for the user with its agent let go, and goes on while the answer is on its way', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2')
+    const id = launched[0]!.id
+    await begin(id)
+    const userQuestion = { requestId: 'ask-user:1', kind: 'question' as const, tool: null, title: '?', decisions: [], open: 1, async: true }
+    edit(id, { sessionId: null, chat: null, userQuestion })
+    await service.tick()
+    expect(store.run(id)).toMatchObject({ status: 'waiting-user', reason: 'user-input' })
+    pendingDelivery.add(id)
+    edit(id, { sessionId: null, chat: null, userQuestion: null })
+    service.answered(id)
+    await service.tick()
+    expect(store.run(id)?.status).toBe('running')
+  })
+
+  it('is not held up by a proposal, which waits on the user alone', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2')
+    const id = launched[0]!.id
+    await begin(id)
+    const request = { requestId: 'ask-user:proposal:1', kind: 'question' as const, tool: null, title: '?', decisions: [], open: 1, async: true }
+    edit(id, { chat: { turn: 'idle', request }, userQuestion: request })
+    await service.tick()
+    expect(store.run(id)).not.toMatchObject({ status: 'waiting-user', reason: 'user-input' })
+  })
+
+  it("is not done while its agent's wake-up is to come, holds up no other issue meanwhile, and ends with the turn it begins", async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2', 'D-3')
+    const id = launched[0]!.id
+    await begin(id)
+    waking.add(id); idle.add(id)
+    edit(id, { chat: { turn: 'idle' } })
+    await service.tick()
+    expect(store.run(id)).toMatchObject({ status: 'waiting-user', reason: 'agent-wake' })
+    // Its own rules still answer what the wake-up's turn asks.
+    expect(service.unattended(id)).not.toBeNull()
+    expect(launched).toHaveLength(2)
+    edit(id, { sessionId: null, chat: null })
+    await service.tick()
+    expect(store.run(id)).toMatchObject({ status: 'waiting-user', reason: 'agent-wake' })
+    waking.delete(id); idle.delete(id)
+    edit(id, { sessionId: 'again', chat: { turn: 'running' } })
+    await service.tick()
+    expect(store.run(id)).toMatchObject({ status: 'running', reason: null })
+    idle.add(id)
+    edit(id, { chat: { turn: 'idle' } })
+    await service.tick()
+    expect(store.run(id)?.status).toBe('completed')
+  })
+
+  it('ends as it stands when the wake-up its agent was let go for is cancelled, and fails when the agent was lost', async () => {
+    await service.save('demo', 'default', enabled)
+    await discover('D-1', 'D-2', 'D-3')
+    for (const [index, cancelled, status] of [[0, true, 'completed'], [1, false, 'failed']] as const) {
+      const id = launched[index]!.id
+      await begin(id)
+      waking.add(id)
+      edit(id, { sessionId: null, chat: null })
+      await service.tick()
+      waking.delete(id)
+      if (cancelled) calledOff.add(id)
+      await service.tick()
+      expect(store.run(id)?.status).toBe(status)
+    }
   })
 
   it('goes on after an approval, so the coordinator can still propose a task', async () => {
@@ -1017,6 +1308,23 @@ describe('automatic source investigations', () => {
       makeService(); service.reconciled()
       await service.tick()
       expect(store.run(id)).toMatchObject({ status: 'waiting-user', reason: 'issue-changed', stop: { cause: 'done' } })
+    })
+
+    it('lets a pull request\'s run finish once it is merged or closed, and still stops it once reassigned', async () => {
+      issueFacts = mine()
+      const id = await running()
+      await settle()
+      service.canonical(id, store.run(id)!.key, 'pull-request')
+      issueFacts = mine({ status: 'Merged', statusCategory: 'done' })
+      clock += RECONCILE_INTERVAL_MS
+      await service.tick(); await settle()
+      expect(store.run(id)?.status).toBe('running')
+      expect(stoppedTurns).toEqual([])
+      issueFacts = mine({ assignees: [{ id: 'qa', name: 'QA' }] })
+      clock += RECONCILE_INTERVAL_MS
+      await service.tick(); await settle()
+      expect(store.run(id)).toMatchObject({ status: 'waiting-user', stop: { cause: 'reassigned' } })
+      expect(stoppedTurns).toEqual([id])
     })
 
     it('stops once the issue is reassigned, naming to whom', async () => {

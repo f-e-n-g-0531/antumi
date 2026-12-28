@@ -1,3 +1,9 @@
+import { decodePreviewRequestPath, isNetworkSharePath, isWindowsPath, urlPath } from '@antumi/protocol'
+import type { HostKey } from '../../shared/backend-location'
+import { previewOrigin } from '../../shared/file-preview'
+
+export { urlPath }
+
 // Which inline code in a reply names a file, and where that file may be.
 
 // What agents write file names with; a name with another extension, or none, is likely not a file
@@ -6,7 +12,8 @@ const EXTENSIONS = new Set([
   'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'json', 'jsonc', 'md', 'mdx', 'py', 'go', 'rs', 'java', 'kt', 'kts',
   'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'rb', 'php', 'css', 'scss', 'less', 'html', 'vue', 'svelte',
   'yml', 'yaml', 'toml', 'ini', 'sh', 'bash', 'zsh', 'sql', 'xml', 'gradle', 'txt', 'lock', 'proto',
-  'graphql', 'dart', 'lua', 'ex', 'exs', 'env', 'properties', 'conf'
+  'graphql', 'dart', 'lua', 'ex', 'exs', 'env', 'properties', 'conf',
+  'docx', 'doc', 'xlsx', 'xls', 'xlsm', 'pptx', 'ppt', 'pdf', 'csv'
 ])
 
 export type FileReference = { path: string; line: number | null }
@@ -20,9 +27,6 @@ export function fileReference(text: string): FileReference | null {
   if (!(extension && EXTENSIONS.has(extension)) && !isAbsolutePath(path)) return null
   return { path, line: match[2] ? Number(match[2]) : null }
 }
-
-// A Windows path (C:\x, \\server\share), which core on Windows hands over; either separator goes.
-const isWindowsPath = (path: string) => /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\')
 
 export function isAbsolutePath(path: string): boolean {
   return path.startsWith('/') || isWindowsPath(path)
@@ -52,7 +56,12 @@ export function fileCandidates(path: string, roots: readonly string[]): string[]
 // else (mailto:, an anchor, another app's scheme) is none of these.
 export type LinkTarget = { kind: 'web'; href: string } | { kind: 'app'; href: string } | ({ kind: 'file' } & FileReference)
 
+const NON_FILE_SCHEMES = new Set([
+  'javascript', 'vbscript', 'data', 'blob', 'about', 'mailto', 'tel', 'sms', 'ftp', 'ftps', 'ws', 'wss', 'http', 'https', 'chrome', 'edge', 'view-source'
+])
+
 export function linkTarget(href: string): LinkTarget | null {
+  if (/[\u0000-\u001f\u007f]/.test(href)) return null
   if (/^https?:\/\//i.test(href)) return { kind: 'web', href }
   if (/^obsidian:/i.test(href)) return { kind: 'app', href }
   let path = href
@@ -64,9 +73,15 @@ export function linkTarget(href: string): LinkTarget | null {
     } catch {
       return null
     }
-  } else if (href.startsWith('#') || (/^[a-z][a-z\d+.-]*:(?!\d+(?::\d+)?$)/i.test(href) && !/^[a-z]:[\\/]/i.test(href))) {
-    // A scheme, unless it is a drive letter or the colon only starts a line number (a.ts:12).
-    return null
+  } else {
+    const scheme = /^([a-z][a-z\d+.-]*):/i.exec(href)?.[1]?.toLowerCase()
+    if (
+      href.startsWith('#') ||
+      (scheme && !/^[a-z]:(?:[\\/]|%5c)/i.test(href) && (NON_FILE_SCHEMES.has(scheme) || !/^[a-z][a-z\d+.-]*:\d+(?::\d+)?$/i.test(href)))
+    ) {
+      // A scheme, unless it is a drive letter or a non-protocol filename with a line number (a.ts:12, Dockerfile:12).
+      return null
+    }
   }
   try {
     path = decodeURIComponent(path)
@@ -85,19 +100,26 @@ export function isImagePath(path: string): boolean {
   return IMAGE_EXTENSIONS.has(path.split('.').at(-1)?.toLowerCase() ?? '')
 }
 
+export function isHtmlPath(path: string): boolean {
+  return /\.html?$/i.test(path)
+}
+
 export function isMarkdownPath(path: string): boolean {
   return /\.(?:md|markdown|mdown|mkd)$/i.test(path)
 }
 
-// An absolute path as a URL's path, each part escaped so a # or a space stays part of the name.
-// A Windows one goes as /C:/x, the drive left as it is.
-export function urlPath(path: string): string {
-  const forward = isWindowsPath(path) ? path.replaceAll('\\', '/') : path
-  const rooted = /^[a-zA-Z]:\//.test(forward) ? `/${forward}` : forward
-  return rooted.split('/').map((part, index) => (index === 1 && /^[a-zA-Z]:$/.test(part) ? part : encodeURIComponent(part))).join('/')
+// Where a picture on a host's disk is shown from: main's protocol, or the web gateway in a browser. The
+// host is the one whose reply or file names the picture, never one the text gave: a path that is not absolute must not run on into the host's name.
+export function previewUrl(host: HostKey, path: string): string {
+  const encoded = urlPath(path)
+  const web = typeof window === 'undefined' ? undefined : window.antumi?.web
+  return web?.fileUrl(encoded) ?? `${previewOrigin(host)}${encoded.startsWith('/') ? '' : '/'}${encoded}`
 }
 
-// main's antumi-preview protocol reads the file at the URL's path.
-export function previewUrl(path: string): string {
-  return `antumi-preview://file${urlPath(path)}`
+// Verifies the image path both before and after preview URL normalization and decoding, which main does
+// to the path alike for every host.
+export function isSafePreviewImagePath(path: string): boolean {
+  if (!isImagePath(path) || isNetworkSharePath(path)) return false
+  const url = `antumi-preview://file${urlPath(path)}`
+  return decodePreviewRequestPath(url, false) !== null && decodePreviewRequestPath(url, true) !== null
 }

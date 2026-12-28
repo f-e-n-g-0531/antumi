@@ -1,5 +1,12 @@
 import type { DaemonEvent, DaemonMethod, DaemonParams, DaemonResult } from '@antumi/protocol/node'
+import type { ConversationService } from './conversation-service'
 import type { SessionHost } from './daemon-client'
+
+// A simulated agent can still be mid-turn when the test removes its log directory.
+export function forgetTestChats(service: ConversationService): void {
+  const chats = service['chats']
+  for (const live of chats['lives'].values()) chats.forget(live.sessionId, live.stageId)
+}
 
 type PipeSession = { output: string; exitCode: number | null; stderr: string; io: 'pty' | 'pipe' }
 
@@ -38,6 +45,8 @@ export function fakeChatDaemon() {
     models: FAKE_MODELS,
     // A stubborn process lets stop-sequence tests observe escalation before ending it explicitly.
     exitOnKill: true,
+    // What a politely killed process exits with: Codex's app-server exits 0 on SIGTERM, Claude 143.
+    termExitCode: 143,
     // What a session answers rewind_files with.
     filesRewound: { canRewind: true, filesChanged: ['/work/a.txt'], insertions: 1, deletions: 1 } as Record<string, unknown>,
     // What a session prints for each user message; by default a reply and a finished turn.
@@ -135,7 +144,7 @@ export function fakeChatDaemon() {
     requestSessionExit: () => ({ ok: true }),
     kill: ({ sessionId, force }) => {
       killed.push({ sessionId, force: force ?? false })
-      if (fake.exitOnKill) queueMicrotask(() => fake.exit(sessionId, force ? 137 : 143))
+      if (fake.exitOnKill) queueMicrotask(() => fake.exit(sessionId, force ? 137 : fake.termExitCode))
       return { ok: true }
     },
     attach: ({ sessionId }) => {

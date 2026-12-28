@@ -4,14 +4,14 @@ import { TextTranslations, type UiLocale } from './localization'
 import { TaskImage } from './attachments'
 import { AgentKind } from './agent'
 import { ChatPermissionMode } from './chat'
+import { AutoInvestigationFilter } from './source-filter'
+import { SourceId } from './source-id'
 import { SourceWritebackConfig, WritebackLane, WritebackOptions, WritebackRuleHints, WritebackType } from './source-writeback-rules'
 
 // Where tasks can come from besides being written by hand: an issue tracker, reached through a
 // source provider. A provider may be configured more than once (two Jira sites); each is an instance.
 
-// Provider and instance ids end up in file keys and task records, so they stay plain.
-export const SOURCE_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
-export const SourceId = z.string().regex(SOURCE_ID_PATTERN)
+export { SOURCE_ID_PATTERN, SourceId } from './source-id'
 export const DEFAULT_INSTANCE = 'default'
 
 // Issue keys come from the tracker; core re-checks every one before it reaches a URL or branch name.
@@ -137,6 +137,8 @@ export const SOURCE_RUN_STOPPED = 'issue-changed'
 // The reason of an analysis waiting on a reply to what it asked on the issue: it holds no slot, and
 // nothing but such a reply (or the user) takes it on.
 export const SOURCE_RUN_AWAITING_REPLY = 'tracker-reply'
+// Why one waits whose agent booked itself a wake-up (agent-wake.ts): it goes on with that.
+export const SOURCE_RUN_AWAITING_WAKE = 'agent-wake'
 
 // What a run asked on its issue (docs/SOURCE-AUTO-INVESTIGATION.md, 在事项上提问): whom it mentioned,
 // where the comment is and how long it waits. state is asked, answered, expired or cancelled this
@@ -207,11 +209,16 @@ export const AutoInvestigationConfig = z.object({
   // What the investigation is told to do; empty, DEFAULT_INVESTIGATION_PROMPT.
   note: z.string().trim().max(100000).default(''),
   dailyLimit: z.number().int().min(1).max(100).default(10),
+  // Only issues that pass this are taken up automatically; left out, all of them are. Older clients
+  // leave it out when they save, and core keeps the one it has.
+  filter: AutoInvestigationFilter.optional(),
   autoFix: SourceFixConfig.optional(),
   // The saved agent the hub runs as (feature source-profiles): its instructions, memory and model,
   // on its agent, which core writes into agent. A client from before leaves it out and keeps it,
   // unless it picks another agent; null runs the bare agent.
-  profileId: z.string().uuid().nullable().optional()
+  profileId: z.string().uuid().nullable().optional(),
+  // GitHub's team hub (source-squads). Omitted by older clients, null to switch away.
+  squadId: z.string().uuid().nullable().optional()
 })
 export type AutoInvestigationConfig = z.infer<typeof AutoInvestigationConfig>
 
@@ -290,6 +297,9 @@ export const SourceIssue = z.object({
   // in: what a writeback lane is keyed by. Plugins from before SDK 0.7 leave them out.
   typeId: z.string().min(1).max(500).optional(),
   scope: z.object({ id: z.string().min(1).max(500), name: z.string().max(200) }).optional(),
+  // Display only. Missing means unknown, [] means unassigned. Writeback uses live ownership ids.
+  assigneeNames: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  reporterName: z.string().trim().min(1).max(200).optional(),
   // The latest conversation opened to look into it, while that conversation is kept. Older cores
   // leave it out.
   conversationId: z.string().uuid().nullable().optional(),

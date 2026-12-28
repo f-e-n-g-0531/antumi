@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { squadTeamModes, squadWorkActive, squadWorkOpen, type ChatPermissionMode, type Conversation, type ConversationDoing, type SquadMember, type SquadRun, type SquadWork } from '@antumi/protocol'
+import { ChatPermissionMode, headline, restorePermissionMode, squadTakesMode, squadWorkActive, squadWorkOpen, type Conversation, type ConversationDoing, type SquadMember, type SquadRun, type SquadWork } from '@antumi/protocol'
 import { toolLabel } from './chat-tools'
 
 // How a squad's run reads at a glance: who works now and at what, and its work in the order the
@@ -24,17 +24,11 @@ export function doingText(doing: ConversationDoing | null | undefined): string |
   return doing.tool ? `${toolLabel(doing.tool)} ${doing.title}`.trim() : doing.title
 }
 
-// A work's instruction as one line: its first that says anything, without Markdown's marks.
-export function workHeadline(text: string): string {
-  const line = text.split('\n').find((each) => each.trim()) ?? ''
-  return line.replace(/^\s*(?:#+|[-*>]|\d+\.)\s+/, '').replace(/`+/g, '').replace(/(\*\*|__)(.+?)\1/g, '$2').trim()
-}
-
 // A turn the conversation says waits on the user outranks the work's own state: the member asked
 // after the work began.
-function fromConversation(conversation: Conversation | undefined): { state: MemberState; detail: string | null } | null {
+export function memberConversationProgress(conversation: Conversation | undefined): { state: MemberState; detail: string | null } | null {
   const turn = conversation?.chat?.turn
-  if (turn === 'awaiting') return { state: 'awaiting', detail: conversation?.chat?.request?.title || null }
+  if (turn === 'awaiting' || (turn === 'idle' && conversation?.chat?.request)) return { state: 'awaiting', detail: conversation?.chat?.request?.title || null }
   if (turn === 'running') return { state: 'running', detail: doingText(conversation?.chat?.doing) }
   return null
 }
@@ -45,7 +39,7 @@ export function memberProgress(run: SquadRun, conversations: Readonly<Record<str
     const leader = member.id === run.squad.leaderId
     if (leader) {
       const conversationId = run.leaderConversationId
-      const seen = live ? fromConversation(conversationId ? conversations[conversationId] : undefined) : null
+      const seen = live ? memberConversationProgress(conversationId ? conversations[conversationId] : undefined) : null
       const waitingOnMembers = run.works.some(squadWorkOpen)
       return { member, leader, state: seen?.state ?? 'idle', detail: seen?.detail ?? (live && waitingOnMembers ? t('squadProgress.waitingForMemberDelivery') : null), conversationId, since: null }
     }
@@ -55,12 +49,12 @@ export function memberProgress(run: SquadRun, conversations: Readonly<Record<str
     const latest = works.at(-1)
     const conversationId = active?.conversationId ?? latest?.conversationId ?? null
     if (active) {
-      const seen = fromConversation(active.conversationId ? conversations[active.conversationId] : undefined)
+      const seen = memberConversationProgress(active.conversationId ? conversations[active.conversationId] : undefined)
       const state: MemberState = seen?.state ?? (active.state === 'awaiting' ? 'awaiting' : active.state === 'starting' ? 'starting' : 'running')
-      return { member, leader, state, detail: seen?.detail ?? workHeadline(active.instruction), conversationId, since: active.updatedAt }
+      return { member, leader, state, detail: seen?.detail ?? headline(active.instruction), conversationId, since: active.updatedAt }
     }
     const [next] = queued
-    if (live && next) return { member, leader, state: 'queued', detail: queued.length > 1 ? t('squadProgress.assignmentsQueued', { value1: queued.length }) : workHeadline(next.instruction), conversationId, since: null }
+    if (live && next) return { member, leader, state: 'queued', detail: queued.length > 1 ? t('squadProgress.assignmentsQueued', { value1: queued.length }) : headline(next.instruction), conversationId, since: null }
     return { member, leader, state: 'idle', detail: null, conversationId, since: null }
   })
 }
@@ -70,11 +64,10 @@ export function memberProgress(run: SquadRun, conversations: Readonly<Record<str
 // to bypass, say) finishes it in the mode it had.
 export function membersOffMode(run: SquadRun, conversations: Readonly<Record<string, Conversation>>): { member: SquadMember; mode: ChatPermissionMode }[] {
   if (run.state !== 'running' && run.state !== 'paused') return []
-  const modes = squadTeamModes(true)
   return run.works.filter((work) => work.capability === 'develop' && squadWorkActive(work)).flatMap((work) => {
-    const mode = modes.find((each) => each === conversations[work.conversationId ?? '']?.chatOptions?.permissionMode)
+    const { data: mode } = ChatPermissionMode.safeParse(conversations[work.conversationId ?? '']?.chatOptions?.permissionMode)
     const member = run.squad.members.find((each) => each.id === work.memberId)
-    return mode && member && mode !== (run.memberModes?.[member.id] ?? run.permissionMode) ? [{ member, mode }] : []
+    return mode && member && squadTakesMode(mode, true) && restorePermissionMode(member.agent, mode) !== restorePermissionMode(member.agent, run.memberModes?.[member.id] ?? run.permissionMode) ? [{ member, mode }] : []
   })
 }
 

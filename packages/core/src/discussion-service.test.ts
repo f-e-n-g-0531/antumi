@@ -5,6 +5,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentProfile, DEFAULT_DISCUSSION_REQUIREMENTS, type Discussion, type DiscussionCreate, type DiscussionPost, type ModelProviderInput } from '@antumi/protocol'
 import { DatabaseSync } from 'node:sqlite'
+import { memoriesIn, memoryFixture, REMEMBERED } from './memory-fixtures'
 import { AttachmentStore } from './attachment-store'
 import { AttachmentSweeper, SWEEP_GRACE_MS } from './attachment-sweep'
 import { pngBytes } from './image-fixtures'
@@ -17,6 +18,7 @@ import { Rejection } from './rejection'
 import { TaskStore } from './task-store'
 import { CredentialStore } from './credential-store'
 import { ModelProviderStore } from './model-providers'
+import { trae } from './agents/trae/trae-adapter'
 
 const TOPIC = 'Should the cache live in core?'
 
@@ -32,6 +34,11 @@ describe('DiscussionService', () => {
   let sweeper: AttachmentSweeper
   // What each member's agent says to a prompt; by default it echoes it, as the fake does.
   let answer: (member: string, prompt: string) => string | null
+  // What orders a free chat's members each pass.
+  let random: () => number
+  let now: () => number
+  // Every discussions.changed core sent, in order.
+  let changes: Discussion[]
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
   beforeEach(() => {
@@ -41,8 +48,11 @@ describe('DiscussionService', () => {
     store = new ConversationStore(database)
     projects = new ProjectRegistry(database)
     daemon = fakeChatDaemon()
+    now = Date.now
+    changes = []
     serve()
     answer = (member, prompt) => `${member}: ${prompt.length}`
+    random = Math.random
     // A session's member is the one whose conversation it runs, named by its title's tail.
     daemon.reply = (sessionId, prompt) => {
       const conversation = conversations.listAll().find((each) => each.sessionId === sessionId)
@@ -75,7 +85,7 @@ describe('DiscussionService', () => {
       else if (event.event === 'exit') conversations.handleExit(event.sessionId, event.exitCode)
       else conversations.handleStderr(event.sessionId, event.data)
     }
-    discussions = new DiscussionService(path.join(root, 'antumi.db'), { conversations, attachments, sweeper, events: { changed: () => {}, deleted: () => {}, posts: () => {} } })
+    discussions = new DiscussionService(path.join(root, 'antumi.db'), { conversations, attachments, sweeper, events: { changed: (discussion) => changes.push(discussion), deleted: () => {}, posts: () => {} }, random: () => random() }, () => now())
   }
 
   afterEach(() => {
@@ -119,14 +129,14 @@ describe('DiscussionService', () => {
   const textFile = async (name: string, content: string) => ({ id: await attachments.putDiscussionText(Buffer.from(content)), name })
   const kinds = (posts: DiscussionPost[]) => posts.map((post) => `${post.round}:${post.kind}:${post.state}`)
 
-  async function addProvider(smallModelImages?: boolean): Promise<string> {
+  async function addProvider(smallModelImages?: boolean, agents: ModelProviderInput['agents'] = ['claude']): Promise<string> {
     const credentials = new CredentialStore(path.join(root, 'credentials.json'))
     await credentials.load()
     const providers = new ModelProviderStore(path.join(root, 'model-providers.json'), credentials)
     await providers.load()
     conversations.setModelProviders(providers)
     const input: ModelProviderInput = {
-      id: null, name: 'Gateway', preset: 'custom', agents: ['claude'], apiKey: 'sk-test',
+      id: null, name: 'Gateway', preset: 'custom', agents, apiKey: 'sk-test',
       anthropic: { baseUrl: 'http://127.0.0.1:4000', auth: 'auth_token', env: {} }, openai: null,
       models: [
         { id: 'gw-big', label: 'GW Big', contextWindow: null, maxOutput: null, efforts: [] },
@@ -136,6 +146,24 @@ describe('DiscussionService', () => {
     }
     return (await providers.save(input)).id
   }
+
+  it('gives every member what the memory store has on each of the user\'s posts, asked and handed over once a post', async () => {
+    const store2 = memoryFixture({ conversation: (id) => conversations.get(id) })
+    discussions.setMemory(store2.additions, store2.memory)
+    const discussion = await discussions.create(fields())
+    await until(() => state(discussion.id) === 'done')
+    for (const name of ['Ann', 'Bob', 'Cid']) expect(memoriesIn(userItems(discussion, name))).toEqual([[REMEMBERED], ...userItems(discussion, name).slice(1).map(() => [])])
+    expect(store2.asked()).toEqual([TOPIC])
+    await discussions.post(discussion.id, 'What about the phone?', [by(discussion, 'Ann').id, by(discussion, 'Bob').id])
+    await until(() => discussions.posts(discussion.id).filter((post) => post.kind === 'reply' && post.state === 'done').length === 2)
+    expect(memoriesIn(userItems(discussion, 'Ann')).at(-1)).toEqual([REMEMBERED])
+    expect(memoriesIn(userItems(discussion, 'Bob')).at(-1)).toEqual([REMEMBERED])
+    expect(store2.asked()).toEqual([TOPIC, 'What about the phone?'])
+    await until(() => store2.remember.mock.calls.length === 2)
+    expect(store2.remember.mock.calls.map((call) => call[1].text)).toEqual([TOPIC, 'What about the phone?'])
+    // What the group shows of the post is the user's words alone.
+    expect(discussions.posts(discussion.id).some((post) => post.text.includes('记忆库'))).toBe(false)
+  })
 
   it('runs independent openings, rebuttals that see only the others, then the chair sums up', async () => {
     const discussion = await discussions.create(fields())
@@ -163,6 +191,79 @@ describe('DiscussionService', () => {
     expect(cid[2]).toContain('## 总结')
     expect(cid[2]).toContain('speaker="Ann" round="2"')
     expect(cid[2]).not.toContain('round="1"')
+  })
+
+  it('labels group replies with the model and effort used after switching in a member chat', async () => {
+    if (!trae.launch) throw new Error('missing TRAE launch')
+    using _launch = vi.spyOn(trae.launch, 'prepare').mockResolvedValue({})
+    const models = ['first', 'second'].map((id) => ({ id, label: id, description: null, isDefault: id === 'first', efforts: ['low', 'high'] }))
+    using _catalog = vi.spyOn(conversations, 'chatCatalog').mockResolvedValue({ models })
+    const model = { id: 'model', category: 'model', currentValue: 'first', values: ['first', 'second'] }
+    const effort = { id: 'effort', category: 'thought_level', currentValue: 'low', values: ['low', 'high'] }
+    const options = [{ id: 'mode', category: 'mode', currentValue: 'default', values: ['default'] }, model, effort]
+    const settings = () => ({ model: model.currentValue, effort: effort.currentValue })
+    const configOptions = () => options.map(({ id, category, currentValue, values }) => ({
+      id, name: id, category, currentValue, type: 'select', options: values.map((value) => ({ value, name: value }))
+    }))
+    const used: ReturnType<typeof settings>[] = []
+    const request = daemon.request
+    using _request = vi.spyOn(daemon, 'request').mockImplementation(async (method, params) => {
+      const pending = request(method, params)
+      const write = method === 'write' ? daemon.writes.at(-1) : undefined
+      const result = await pending
+      if (!write?.frame || typeof write.frame !== 'object') return result
+      const { sessionId, frame } = write
+      const id = Reflect.get(frame, 'id')
+      const reply = (result: object) => daemon.emit(sessionId, { jsonrpc: '2.0', id, result })
+      switch (Reflect.get(frame, 'method')) {
+        case 'initialize':
+          reply({ protocolVersion: 1, authMethods: [] })
+          break
+        case 'session/new':
+          reply({ sessionId: 'thread', configOptions: configOptions() })
+          break
+        case 'session/set_config_option': {
+          const { configId, value } = Reflect.get(frame, 'params')
+          options.find((option) => option.id === configId)!.currentValue = value
+          reply({ configOptions: configOptions() })
+          break
+        }
+        case 'session/prompt':
+          used.push(settings())
+          daemon.emit(sessionId, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'thread', update: {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'My answer' }
+          } } })
+          reply({ stopReason: 'end_turn' })
+          break
+      }
+      return result
+    })
+    // Core misses the opening's completion. Its log still holds the turn when the member changes settings.
+    const observe = discussions.observe.bind(discussions)
+    vi.spyOn(discussions, 'observe').mockImplementation((id, items) => {
+      if (conversations.get(id).agent !== 'trae') observe(id, items)
+    })
+    const discussion = await discussions.create(fields({
+      members: [{ agent: 'trae', name: 'Ann', permissionMode: 'acceptEdits', model: 'first', effort: 'low' }, { agent: 'claude', name: 'Bob' }],
+      chair: 1, maxRounds: 1
+    }))
+    const ann = by(discussion, 'Ann')
+    await until(() => used.length === 1 && conversations.get(ann.conversationId).chat?.turn === 'idle')
+    await conversations.setOption(ann.conversationId, 'model', 'second')
+    await conversations.setOption(ann.conversationId, 'effort', 'high')
+    discussions.close()
+    serve()
+    await conversations.reconcile((await daemon.request('list', {})).sessions)
+    await discussions.reconcile()
+    await until(() => state(discussion.id) === 'done')
+    await discussions.control(discussion.id, 'nextRound')
+    await until(() => state(discussion.id) === 'done')
+
+    expect(used).toEqual([{ model: 'first', effort: 'low' }, { model: 'second', effort: 'high' }])
+    expect(discussions.posts(discussion.id).filter((post) => post.memberId === ann.id)).toMatchObject([
+      { kind: 'opening', modelSettings: { model: 'first', effort: 'low' } },
+      { kind: 'rebuttal', modelSettings: { model: 'second', effort: 'high' } }
+    ])
   })
 
   it('sends opening, broadcast and new-topic attachments through the member chats', async () => {
@@ -400,6 +501,33 @@ describe('DiscussionService', () => {
     expect(conversations.allowsBypass(dee.conversationId)).toBe(false)
   })
 
+  it('uses DSH workspace-write for new members and legacy bypass selections', async () => {
+    const provider = await addProvider(undefined, ['dsh'])
+    const discussion = await discussions.create(fields())
+    await until(() => state(discussion.id) === 'done')
+    await expect(discussions.addMember(discussion.id, {
+      agent: 'dsh', name: 'Unrestricted', modelProvider: provider, permissionMode: 'danger-full-access'
+    })).rejects.toMatchObject({ reason: 'chat-option-invalid' })
+    for (const [name, permissionMode] of [['Default', undefined], ['Imported', 'bypass']] as const) {
+      const joined = await discussions.addMember(discussion.id, { agent: 'dsh', name, modelProvider: provider, permissionMode })
+      const member = by(joined, name)
+      expect(member.permissionMode).toBe('workspace-write')
+      expect(conversations.get(member.conversationId).chatOptions?.permissionMode).toBe('workspace-write')
+      expect(conversations.allowsBypass(member.conversationId)).toBe(false)
+    }
+  })
+
+  it('keeps each CodeBuddy-family member’s native permission choice', async () => {
+    const discussion = await discussions.create(fields())
+    await until(() => state(discussion.id) === 'done')
+    for (const [agent, permissionMode] of [['codebuddy', 'dontAsk'], ['workbuddy', 'fullAccess']] as const) {
+      const joined = await discussions.addMember(discussion.id, { agent, name: agent, permissionMode })
+      const member = by(joined, agent)
+      expect(member.permissionMode).toBe(permissionMode)
+      expect(conversations.get(member.conversationId).chatOptions?.permissionMode).toBe(permissionMode)
+    }
+  })
+
   it('refuses a mode the member\'s agent does not offer, making nothing', async () => {
     await expect(discussions.create(fields({ members: [{ agent: 'claude', name: 'Ann', permissionMode: 'readOnly' }, { agent: 'claude', name: 'Bob' }], chair: 1 })))
       .rejects.toMatchObject({ reason: 'chat-option-invalid' })
@@ -563,6 +691,146 @@ describe('DiscussionService', () => {
     expect(discussions.posts(discussion.id).at(-1)).toMatchObject({ kind: 'reply', state: 'pending', memberId: bob.id })
   })
 
+  describe('a post sent again under its ref', () => {
+    const userPosts = (id: string) => discussions.posts(id).filter((post) => post.kind === 'user')
+
+    it('is the one already in, though the member it names is now answering, and core has restarted', async () => {
+      const discussion = await discussions.create(fields())
+      await until(() => state(discussion.id) === 'done')
+      const bob = by(discussion, 'Bob')
+      const reply = daemon.reply
+      let answerNow = () => {}
+      daemon.reply = (sessionId, prompt) => { answerNow = () => reply(sessionId, prompt) }
+      const ref = randomUUID()
+      const send = () => discussions.post(discussion.id, 'Bob, why?', [bob.id], {}, ref)
+
+      // Two at once, then one more once Bob is busy with it.
+      const [first, raced] = await Promise.all([send(), send()])
+      expect(raced).toEqual(first)
+      expect(first.ref).toBe(ref)
+      await until(() => prompts(discussion, 'Bob').length === 3)
+      expect(await send()).toEqual(first)
+      await expect(discussions.post(discussion.id, 'Bob, why?', [bob.id], {}, randomUUID())).rejects.toMatchObject({ reason: 'discussion-member-busy' })
+      await expect(discussions.post(discussion.id, 'Bob, why?', [bob.id])).rejects.toMatchObject({ reason: 'discussion-member-busy' })
+
+      discussions.close()
+      serve()
+      await conversations.reconcile((await daemon.request('list', {})).sessions)
+      await discussions.reconcile()
+      expect(await send()).toEqual(first)
+      answerNow()
+      await until(() => discussions.posts(discussion.id).at(-1)?.state === 'done')
+      await discussions.setArchived(discussion.id, true)
+      expect(await send()).toEqual(first)
+
+      expect(kinds(discussions.posts(discussion.id)).slice(-2)).toEqual(['2:user:done', '2:reply:done'])
+      expect(userPosts(discussion.id)).toHaveLength(1)
+    })
+
+    it('starts one round, and is its own post in another group chat', async () => {
+      const discussion = await discussions.create(fields())
+      const other = await discussions.create(fields())
+      await until(() => state(discussion.id) === 'done' && state(other.id) === 'done')
+      const ref = randomUUID()
+      const sent = await Promise.all([1, 2, 3].map(() => discussions.post(discussion.id, 'And memory?', [], {}, ref)))
+      expect(new Set(sent.map((post) => post.id)).size).toBe(1)
+      await until(() => state(discussion.id) === 'done')
+      expect((await discussions.post(discussion.id, 'And memory?', [], {}, ref)).id).toBe(sent[0]?.id)
+      await settle()
+      expect(state(discussion.id)).toBe('done')
+      expect(kinds(discussions.posts(discussion.id)).slice(7)).toEqual(['2:user:done', '3:rebuttal:done', '3:rebuttal:done', '3:rebuttal:done', '3:summary:done'])
+
+      const elsewhere = await discussions.post(other.id, 'And memory?', [], {}, ref)
+      expect(elsewhere.id).not.toBe(sent[0]?.id)
+      expect(elsewhere.discussionId).toBe(other.id)
+      await until(() => state(other.id) === 'done')
+    })
+  })
+
+  describe('what a list shows of it', () => {
+    it('is the last thing a member or the user said, on one line, never a notice, a failure or a picture alone', async () => {
+      let boom = false
+      answer = (member) => (boom ? null : `## ${member}\n\n- **Yes**, see [the doc](https://example.com)\n- ${'long '.repeat(1000)}`)
+      const spoken = await discussions.create(fields())
+      // Asked, and nothing said yet.
+      expect(spoken.lastPost).toBeNull()
+      await until(() => state(spoken.id) === 'done')
+      const cid = by(spoken, 'Cid')
+      const last = discussions.get(spoken.id).lastPost
+      expect(last).toMatchObject({ memberId: cid.id, createdAt: discussions.posts(spoken.id).at(-1)?.createdAt })
+      expect(last?.text).toMatch(/^Cid Yes, see the doc long long .*…$/)
+      expect([...last?.text ?? '']).toHaveLength(120)
+
+      boom = true
+      const bob = by(spoken, 'Bob')
+      const said = await discussions.post(spoken.id, '```\nls -la\n```', [bob.id])
+      await until(() => discussions.posts(spoken.id).at(-1)?.state === 'failed')
+      await discussions.addMember(spoken.id, { agent: 'claude', name: 'Dee' })
+      expect(discussions.posts(spoken.id).at(-1)?.kind).toBe('notice')
+      // Only code: its code, rather than nothing.
+      expect(discussions.list()[0]?.lastPost).toEqual({ memberId: null, text: 'ls -la', createdAt: said.createdAt })
+
+      const picture = await attachments.put(pngBytes(5, 4))
+      await discussions.post(spoken.id, '', [bob.id], { images: [picture.id] })
+      expect(discussions.get(spoken.id).lastPost?.text).toBe('ls -la')
+      await until(() => discussions.posts(spoken.id).at(-1)?.state === 'failed')
+    })
+
+    it('counts from the earliest turn out, and tells clients as turns start and end', async () => {
+      const discussion = await discussions.create(fields())
+      await until(() => state(discussion.id) === 'done')
+      expect(discussions.get(discussion.id).workingSince).toBeNull()
+      const reply = daemon.reply
+      const held: (() => void)[] = []
+      daemon.reply = (sessionId, prompt) => { held.push(() => reply(sessionId, prompt)) }
+
+      changes = []
+      now = () => 5_000
+      const [ann, bob] = [by(discussion, 'Ann'), by(discussion, 'Bob')]
+      await discussions.post(discussion.id, 'Ann?', [ann.id])
+      expect(changes[0]).toMatchObject({ lastPost: { memberId: null, text: 'Ann?', createdAt: 5_000 } })
+      await until(() => held.length === 1)
+      now = () => 6_000
+      await discussions.post(discussion.id, 'Bob?', [bob.id])
+      await until(() => held.length === 2 && changes.at(-1)?.members.filter((member) => member.status === 'working').length === 2)
+      expect(changes.at(-1)?.workingSince).toBe(5_000)
+
+      now = () => 7_000
+      held[0]?.()
+      await until(() => changes.at(-1)?.workingSince === 6_000)
+      expect(changes.at(-1)?.members.find((member) => member.id === ann.id)?.status).toBe('idle')
+      held[1]?.()
+      await until(() => changes.at(-1)?.workingSince === null)
+      expect(changes.at(-1)?.lastPost?.memberId).toBe(bob.id)
+      await settle()
+    })
+
+    it('tells clients a member is out while its agent is still starting', async () => {
+      const discussion = await discussions.create(fields())
+      await until(() => state(discussion.id) === 'done')
+      const bob = by(discussion, 'Bob')
+      await conversations.stop(bob.conversationId)
+      daemon.answerInit = false
+      now = () => 5_000
+      const ref = randomUUID()
+      const said = await discussions.post(discussion.id, 'Bob, why?', [bob.id], {}, ref)
+      await until(() => changes.at(-1)?.workingSince === 5_000)
+      // One sent again is answered at once, not after his agent has started.
+      expect(await discussions.post(discussion.id, 'Bob, why?', [bob.id], {}, ref)).toEqual(said)
+
+      // Core restarts before he was sent it: he is asked anew, and it counts from there.
+      discussions.close()
+      serve()
+      now = () => 9_000_000
+      daemon.answerInit = true
+      daemon.reply = () => {}
+      daemon.sessions.clear()
+      await conversations.reconcile([])
+      await discussions.reconcile()
+      expect(discussions.get(discussion.id).workingSince).toBe(9_000_000)
+    })
+  })
+
   it('keeps what an agent said when it could not start, beside the reason', async () => {
     daemon.answerInit = false
     const discussion = await discussions.create(fields({ members: [{ agent: 'claude', name: 'Ann' }, { agent: 'claude', name: 'Bob' }], chair: 1 }))
@@ -642,7 +910,7 @@ describe('DiscussionService', () => {
     expect(prompts(discussion, 'Ann').at(-1)).toContain('speaker="成员 B" round="2"')
   })
 
-  it('changes the projects after the first for every member, and leaves the first and a group without projects as they are', async () => {
+  it('changes the projects after the first for every member, and binds projects to a group that began without any', async () => {
     // Core keeps a project by its real path, which a temp folder's is not on macOS.
     const [app, docs] = ['app', 'docs'].map((name) => {
       const dir = path.join(realpathSync(root), name)
@@ -660,7 +928,28 @@ describe('DiscussionService', () => {
     expect(prompts(discussion, 'Ann').at(-1)).toContain(`相关项目：${app}、${docs}`)
     const bare = await discussions.create(fields())
     await until(() => state(bare.id) === 'done')
-    await expect(discussions.setProjects(bare.id, [app!])).rejects.toMatchObject({ reason: 'discussion-no-projects' })
+    const bound = await discussions.setProjects(bare.id, [app!, docs!])
+    expect(bound.projectPaths).toEqual([app, docs])
+    for (const member of bound.members) expect(conversations.get(member.conversationId).projectPaths).toEqual([app, docs])
+    await discussions.control(bare.id, 'nextRound')
+    await until(() => state(bare.id) === 'done')
+    expect(prompts(bare, 'Ann').at(-1)).toContain(`相关项目：${app}、${docs}`)
+  })
+
+  it('binds a group chat\'s projects again when a first try moved only some members', async () => {
+    const app = path.join(realpathSync(root), 'app')
+    mkdirSync(app)
+    const bare = await discussions.create(fields())
+    await until(() => state(bare.id) === 'done')
+    const bob = by(bare, 'Bob').conversationId
+    const preparing = vi.spyOn(store, 'workspacePreparation').mockImplementation((id) => (id === bob ? ({} as never) : null))
+    await expect(discussions.setProjects(bare.id, [app])).rejects.toMatchObject({ reason: 'conversation-project-fixed' })
+    expect(discussions.get(bare.id).projectPaths).toEqual([])
+    expect(conversations.get(by(bare, 'Ann').conversationId).projectPaths).toEqual([app])
+    preparing.mockRestore()
+    const bound = await discussions.setProjects(bare.id, [app])
+    expect(bound.projectPaths).toEqual([app])
+    for (const member of bound.members) expect(conversations.get(member.conversationId).projectPaths).toEqual([app])
   })
 
   it('names members by code when anonymous', async () => {
@@ -731,6 +1020,161 @@ describe('DiscussionService', () => {
     await discussions.delete(discussion.id)
     expect(discussions.list()).toEqual([])
     expect(conversations.listAll()).toEqual([])
+  })
+
+  describe('a free chat', () => {
+    // Ann, Bob, Cid with Cid in the chair. A random of 0 orders them Bob, Cid, Ann; one near 1 keeps them as they are.
+    const free = (overrides: Partial<DiscussionCreate> = {}) => fields({ format: 'free', ...overrides })
+    const speakers = (discussion: Discussion, posts: DiscussionPost[]) =>
+      posts.map((post) => (post.memberId ? discussion.members.find((member) => member.id === post.memberId)?.name : post.kind))
+    const quiet = (id: string) => state(id) === 'paused' && discussions.posts(id).every((post) => post.state !== 'pending')
+    // Replies wait while held, to be let go one by one.
+    let held: (() => void)[]
+    let holding: boolean
+    beforeEach(() => {
+      held = []
+      holding = false
+      const reply = daemon.reply
+      daemon.reply = (sessionId, prompt) => {
+        if (holding) held.push(() => reply(sessionId, prompt))
+        else reply(sessionId, prompt)
+      }
+    })
+
+    it('has every member answer the opening one after another in a random order, pinned and with no summary', async () => {
+      random = () => 0
+      const out: number[] = []
+      const echo = answer
+      answer = (member, prompt) => {
+        out.push(discussions.posts(discussions.list()[0]!.id).filter((post) => post.state === 'pending').length)
+        return echo(member, prompt)
+      }
+      const discussion = await discussions.create(free())
+      expect(discussion.pinnedAt).toEqual(expect.any(Number))
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 3)
+      const posts = discussions.posts(discussion.id)
+      expect(kinds(posts)).toEqual(['1:rebuttal:done', '1:rebuttal:done', '1:rebuttal:done'])
+      expect(speakers(discussion, posts)).toEqual(['Bob', 'Cid', 'Ann'])
+      expect(out).toEqual([1, 1, 1])
+      // Each sees what those before it said.
+      expect(prompts(discussion, 'Bob')[0]).toContain('还没有其他人发言')
+      expect(prompts(discussion, 'Bob')[0]).toContain(TOPIC)
+      expect(prompts(discussion, 'Cid')[0]).toContain('speaker="Bob"')
+      expect(prompts(discussion, 'Ann')[0]).toContain('speaker="Cid"')
+
+      // The next post goes round in an order of its own.
+      random = () => 0.99
+      await discussions.post(discussion.id, 'What about memory?')
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 7)
+      expect(speakers(discussion, discussions.posts(discussion.id).slice(3))).toEqual(['user', 'Ann', 'Bob', 'Cid'])
+      expect(prompts(discussion, 'Ann')[1]).toContain('用户说：\nWhat about memory?')
+      expect(prompts(discussion, 'Ann')[1]).not.toContain('## 用户的开场消息')
+      expect(discussions.get(discussion.id)).toMatchObject({ state: 'paused', step: 'round', round: 2 })
+    })
+
+    it('lets the member answering finish when the user says more, skips the rest of the pass, and goes round anew', async () => {
+      random = () => 0
+      holding = true
+      const discussion = await discussions.create(free())
+      await until(() => held.length === 1)
+      random = () => 0.99
+      await discussions.post(discussion.id, 'New point')
+      holding = false
+      held.shift()!()
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 5)
+      const posts = discussions.posts(discussion.id)
+      expect(speakers(discussion, posts)).toEqual(['Bob', 'user', 'Ann', 'Bob', 'Cid'])
+      expect(kinds(posts)).toEqual(['1:rebuttal:done', '2:user:done', '2:rebuttal:done', '2:rebuttal:done', '2:rebuttal:done'])
+      // Ann sees the new post and the answer that was let finish; Cid was never asked the opening.
+      expect(prompts(discussion, 'Ann')[0]).toContain('New point')
+      expect(prompts(discussion, 'Ann')[0]).toContain('speaker="Bob"')
+      expect(prompts(discussion, 'Cid')).toHaveLength(1)
+    })
+
+    it('asks only the members a post names, unchanged', async () => {
+      random = () => 0
+      const discussion = await discussions.create(free())
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 3)
+      const bob = by(discussion, 'Bob')
+      await discussions.post(discussion.id, 'Bob, why?', [bob.id])
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 5)
+      expect(kinds(discussions.posts(discussion.id)).slice(-2)).toEqual(['1:user:done', '1:reply:done'])
+      expect(prompts(discussion, 'Bob').at(-1)).toContain('## 用户点名问你')
+      expect(prompts(discussion, 'Ann')).toHaveLength(1)
+    })
+
+    it('marks an answer that is only the skip marker as skipped, and shows it to no one', async () => {
+      random = () => 0
+      const echo = answer
+      answer = (member, prompt) => (member === 'Cid' ? '**[跳过]**' : echo(member, prompt))
+      const discussion = await discussions.create(free())
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 3)
+      const [bob, cid, ann] = discussions.posts(discussion.id)
+      expect(bob).toMatchObject({ skipped: false })
+      expect(cid).toMatchObject({ skipped: true, state: 'done' })
+      expect(ann).toMatchObject({ skipped: false })
+      expect(prompts(discussion, 'Ann')[0]).not.toContain('speaker="Cid"')
+      // A skip still introduced the member: its next turn is not given the group again.
+      await discussions.post(discussion.id, 'More?')
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 7)
+      expect(prompts(discussion, 'Cid')[1]).not.toContain('## 用户的开场消息')
+    })
+
+    it('has the first to answer a post answer it, never skip', async () => {
+      random = () => 0
+      const echo = answer
+      answer = (member, prompt) => (member === 'Bob' ? '[跳过]' : echo(member, prompt))
+      const discussion = await discussions.create(free())
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 3)
+      expect(prompts(discussion, 'Bob')[0]).not.toContain('只回复「[跳过]」')
+      expect(prompts(discussion, 'Bob')[0]).toContain('你是第一个回应这条消息的成员')
+      expect(prompts(discussion, 'Cid')[0]).toContain('只回复「[跳过]」')
+      // One that skips anyway is shown as what it said.
+      expect(discussions.posts(discussion.id)[0]).toMatchObject({ skipped: false, text: '[跳过]' })
+    })
+
+    it('has no summary, chair or pause; stop drops the rest of a pass', async () => {
+      random = () => 0
+      holding = true
+      const discussion = await discussions.create(free())
+      await until(() => held.length === 1)
+      await expect(discussions.control(discussion.id, 'pause')).rejects.toMatchObject({ reason: 'discussion-format' })
+      await expect(discussions.control(discussion.id, 'conclude')).rejects.toMatchObject({ reason: 'discussion-format' })
+      await discussions.control(discussion.id, 'stop')
+      holding = false
+      held.shift()!()
+      await until(() => quiet(discussion.id))
+      expect(speakers(discussion, discussions.posts(discussion.id))).toEqual(['Bob'])
+      expect(prompts(discussion, 'Bob')[0]).not.toContain('，主持人')
+    })
+
+    it('drops the rest of a pass a restart cut short, and takes posts after', async () => {
+      random = () => 0
+      holding = true
+      const discussion = await discussions.create(free())
+      await until(() => held.length === 1)
+      discussions.close()
+      serve()
+      await conversations.reconcile((await daemon.request('list', {})).sessions)
+      await discussions.reconcile()
+      holding = false
+      held.shift()!()
+      await until(() => quiet(discussion.id))
+      expect(speakers(discussion, discussions.posts(discussion.id))).toEqual(['Bob'])
+      await discussions.post(discussion.id, 'Still there?')
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 5)
+    })
+
+    it('takes members in and out between answers, whatever chairId it keeps', async () => {
+      random = () => 0
+      const discussion = await discussions.create(free())
+      await until(() => quiet(discussion.id) && discussions.posts(discussion.id).length === 3)
+      await discussions.addMember(discussion.id, { agent: 'claude', name: 'Dee' })
+      expect(discussions.posts(discussion.id).at(-1)).toMatchObject({ kind: 'notice', text: 'Dee 加入了群聊。' })
+      await discussions.removeMember(discussion.id, by(discussion, 'Cid').id)
+      await expect(discussions.newTopic(discussion.id, 'Other')).rejects.toMatchObject({ reason: 'discussion-format' })
+      expect(discussions.get(discussion.id).members.map((member) => member.name)).toEqual(['Ann', 'Bob', 'Dee'])
+    })
   })
 
   describe('a review', () => {
@@ -847,6 +1291,32 @@ describe('DiscussionService', () => {
       await until(() => state(discussion.id) === 'done')
       expect(splits).toBe(2)
       await expect(discussions.control(discussion.id, 'nextRound')).rejects.toMatchObject({ reason: 'discussion-format' })
+    })
+
+    it('lists the members by letter for the split and takes the parts given by letter, anonymous or not', async () => {
+      answer = (member, prompt) => prompt.includes('## 拆题') ? '分工：\n- A：查缓存放哪\n- 成员 B：查失效策略' : prompt.includes('## 汇总') ? 'report' : `${member} found`
+      for (const anonymous of [false, true]) {
+        const discussion = await discussions.create(research({ anonymous }))
+        await until(() => state(discussion.id) === 'done')
+        expect(prompts(discussion, 'Cid')[0]).toContain(anonymous ? '- A：成员 A' : '- A：Ann')
+        expect(prompts(discussion, 'Cid')[0]).toContain('不要启动子代理')
+        expect(prompts(discussion, 'Ann')[0]).toContain('查缓存放哪')
+        expect(prompts(discussion, 'Bob')[0]).toContain('查失效策略')
+      }
+    })
+
+    it('goes on from a split after the chair answered a mention in its round', async () => {
+      let splits = 0
+      answer = (member, prompt) => prompt.includes('## 拆题') ? (++splits, split) : prompt.includes('## 汇总') ? 'report' : prompt.includes('why?') ? 'because' : `${member} found`
+      const discussion = await discussions.create(research())
+      await discussions.control(discussion.id, 'pause')
+      await until(() => state(discussion.id) === 'paused')
+      await discussions.post(discussion.id, 'Cid, why?', [by(discussion, 'Cid').id])
+      await until(() => discussions.posts(discussion.id).some((post) => post.kind === 'reply' && post.state === 'done'))
+      await discussions.control(discussion.id, 'resume')
+      await until(() => state(discussion.id) === 'done')
+      expect(splits).toBe(1)
+      expect(prompts(discussion, 'Ann')[0]).toContain('查缓存放哪')
     })
 
     it('reports on the findings in once concluded, without one still failing', async () => {

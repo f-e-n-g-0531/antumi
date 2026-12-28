@@ -1,4 +1,4 @@
-// Bundles daemon, core, Antumi's MCP server and the phone and channel gateways into out/backend for a packaged app: one ESM file
+// Bundles daemon, core, Antumi's MCP server and the phone, channel and web gateways into out/backend for a packaged app: one ESM file
 // each, run by Electron's binary as plain Node (ELECTRON_RUN_AS_NODE), so users need no Node
 // install. node-pty stays external: its prebuilt binding is copied beside the bundles.
 import { execFileSync } from 'node:child_process'
@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { BACKEND_ENTRIES } from './backend-entries.mjs'
 import { assertLinuxBindingCompatible } from './linux-binding-compatibility.mjs'
 
 const desktop = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
@@ -18,33 +19,28 @@ rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
 mkdirSync(path.join(out, 'plugins/dsh'), { recursive: true })
 cpSync(path.join(repo, 'packages/dsh-runtime/dist/runtime.tgz'), path.join(out, 'plugins/dsh/runtime.tgz'))
+const help = path.join(out, 'builtin-skills/antumi-help')
+mkdirSync(path.join(help, 'references'), { recursive: true })
+cpSync(path.join(repo, 'packages/core/src/builtin-skills/antumi-help/SKILL.md'), path.join(help, 'SKILL.md'))
+for (const guide of ['GETTING-STARTED.md', 'GETTING-STARTED.en.md']) {
+  cpSync(path.join(repo, 'docs', guide), path.join(help, 'references', guide))
+}
+
+// Tells core which build it is (build-id.ts): a chat stage's cached items hold only for the build
+// that replayed them.
+const buildId = `${JSON.parse(readFileSync(path.join(repo, 'packages/core/package.json'), 'utf8')).version}+${Date.now()}`
 
 // Some bundled CJS dependencies call require() at runtime; give the ESM output one.
 const banner = `import { createRequire as __antumiRequire } from 'node:module';\nconst require = __antumiRequire(import.meta.url);\n`
 
-// With --linux-backend, the two programs only a backend on another Linux machine has, which the app
-// runs there (docs/WSL.md, docs/REMOTE.md): the tunnel helper, and what tells it which of daemon
-// and core to start. No app's own backend carries them.
+// With --linux-backend, the two programs only a backend on another machine has, a Linux one or a
+// Mac, which the app runs there (docs/WSL.md, docs/REMOTE.md): the tunnel helper, and what tells it
+// which of daemon and core to start. No app's own backend carries them.
 const forLinuxBackend = process.argv.includes('--linux-backend')
   ? [['backend-tunnel', 'packages/core/src/backend-tunnel-main.ts'], ['backend-control', 'packages/core/src/backend-control-main.ts']]
   : []
 
-for (const [name, entry] of [
-  ['daemon', 'packages/daemon/src/main.ts'],
-  ['core', 'packages/core/src/main.ts'],
-  ['usage-scan-worker', 'packages/core/src/usage-scan-worker.ts'],
-  ['mcp', 'packages/core/src/mcp-main.ts'],
-  // The phone gateway, which core forks beside itself (mobile-service.ts).
-  ['gateway', 'packages/core/src/gateway-main.ts'],
-  // The channel gateway, likewise (channel-service.ts): the chat platforms' connections.
-  ['channel-gateway', 'packages/core/src/channel-gateway-main.ts'],
-  ['wechat-ilink', 'packages/core/src/wechat-ilink-main.ts'],
-  // CodeArts' bridge, which an agent stage runs (codearts-bridge-command.ts).
-  ['codearts-bridge', 'packages/core/src/codearts-bridge-main.ts'],
-  // Antigravity's local Gemini compatibility relay, which a provider stage runs (gemini-relay-command.ts).
-  ['gemini-relay', 'packages/core/src/gemini-relay-main.ts'],
-  ...forLinuxBackend
-]) {
+for (const [name, entry] of [...BACKEND_ENTRIES, ...forLinuxBackend]) {
   await build({
     entryPoints: [path.join(repo, entry)],
     outfile: path.join(out, `${name}.mjs`),
@@ -54,6 +50,7 @@ for (const [name, entry] of [
     target: 'node22',
     external: ['node-pty'],
     banner: { js: banner },
+    define: { __ANTUMI_BUILD_ID__: JSON.stringify(buildId) },
     logLevel: 'warning'
   })
 }

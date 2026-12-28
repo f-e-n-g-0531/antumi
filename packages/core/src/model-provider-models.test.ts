@@ -39,11 +39,41 @@ describe('listedModel', () => {
     expect(listedModel({ id: 'd', max_tokens: 4096 }, 'openai-chat')).toMatchObject({ maxOutput: null })
   })
 
+  it('reads a models.dev list, where both halves sit under limit', () => {
+    const opencode = { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', limit: { context: 1000000, output: 384000 } }
+    expect(listedModel(opencode, 'openai-chat')).toMatchObject({ label: 'DeepSeek V4.1 Flash', contextWindow: 1000000, maxOutput: 384000 })
+    // An embedding says output 0, which is no output.
+    expect(listedModel({ id: 'text-embedding-3-small', limit: { context: 8192, output: 0 } }, 'openai-chat')).toMatchObject({ contextWindow: 8192, maxOutput: null })
+    // A flat name for either wins over limit, as the list said it more plainly.
+    expect(listedModel({ id: 'f', context_length: 131072, limit: { context: 200000, output: 32000 } }, 'openai-chat')).toMatchObject({ contextWindow: 131072, maxOutput: 32000 })
+    expect(listedModel({ id: 'i', modalities: { input: ['text', 'image/png'], output: ['text'] } }, 'openai-chat')).toMatchObject({ images: true })
+  })
+
+  it('reads the reasoning efforts a list names', () => {
+    expect(listedModel({ id: 'r', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }, 'openai-chat')).toMatchObject({ efforts: ['low', 'high', 'max'] })
+    // Repeated, unusable or missing efforts leave none.
+    expect(listedModel({ id: 'r', capabilities: { reasoning: { effort: ['low', 'low', ' ', 7, 'x'.repeat(41), 'very high'] } } }, 'openai-chat')).toMatchObject({ efforts: ['low'] })
+    expect(listedModel({ id: 'r', capabilities: { reasoning: { supported: true, toggle: true } } }, 'openai-chat')).toMatchObject({ efforts: [] })
+  })
+
   it('skips what has no usable id, and numbers that are no token count', () => {
     expect(listedModel({ name: 'no id' }, 'openai-chat')).toBeNull()
     expect(listedModel({ id: 'x'.repeat(201) }, 'openai-chat')).toBeNull()
     expect(listedModel('gpt', 'openai-chat')).toBeNull()
     expect(listedModel({ id: 'e', name: 'e', context_length: -1, max_output_tokens: 1.5 }, 'openai-chat')).toEqual({ id: 'e', label: null, contextWindow: null, maxOutput: null, efforts: [] })
+  })
+
+  it('keeps the conversation models and drops the kinds that are not, whatever their case', () => {
+    expect(listedModel({ id: 'a', type: 'chat' }, 'openai-chat')).toMatchObject({ id: 'a' })
+    // Anthropic's /v1/models says 'model' for each of its conversation models.
+    expect(listedModel({ id: 'b', type: 'model' }, 'anthropic')).toMatchObject({ id: 'b' })
+    expect(listedModel({ id: 'c' }, 'openai-chat')).toMatchObject({ id: 'c' })
+    expect(listedModel({ id: 'd', type: 'embedding' }, 'openai-chat')).toBeNull()
+    expect(listedModel({ id: 'e', type: 'decision' }, 'openai-chat')).toBeNull()
+    // Whitespace and case around the kind mean nothing.
+    expect(listedModel({ id: 'f', type: ' EMBEDDING ' }, 'openai-chat')).toBeNull()
+    expect(listedModel({ id: 'g', type: 'Decision' }, 'anthropic')).toBeNull()
+    expect(listedModel({ id: 'h', type: ' Chat ' }, 'openai-chat')).toMatchObject({ id: 'h' })
   })
 })
 
@@ -55,6 +85,55 @@ describe('fetchProviderModels', () => {
     expect(seen[0]?.headers.authorization).toBe(`Bearer ${KEY}`)
     expect(found.models.map((model) => [model.id, model.contextWindow])).toEqual([['qwen3.8-max', 262144], ['glm-5.3', null]])
     expect(found.endpoints).toEqual([{ wire: 'openai-responses', ok: true, count: 2, status: 200, message: null }])
+  })
+
+  it('takes what an OpenCode-shaped list says of each model', async () => {
+    const { base } = await serve(() => ({
+      status: 200,
+      body: {
+        object: 'list',
+        data: [
+          { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', limit: { context: 1000000, output: 384000 }, capabilities: { reasoning: { effort: ['low', 'high', 'max'] } } },
+          { id: 'mimo-v2.6-flash-free', name: 'MiMo-V2.6-Flash Free', limit: { context: 200000, output: 32000 }, modalities: { input: ['text', 'image/png'] } }
+        ]
+      }
+    }))
+    const found = await fetchProviderModels(openai(base), KEY)
+    expect(found.models).toEqual([
+      { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', contextWindow: 1000000, maxOutput: 384000, efforts: ['low', 'high', 'max'] },
+      { id: 'mimo-v2.6-flash-free', label: 'MiMo-V2.6-Flash Free', contextWindow: 200000, maxOutput: 32000, efforts: [], images: true }
+    ])
+  })
+
+  it('leaves the entries that are not conversation models out of a list that names their kind', async () => {
+    const { base } = await serve(() => ({
+      status: 200,
+      body: {
+        object: 'list',
+        data: [
+          { id: 'glm-5.3', type: 'chat' },
+          { id: 'text-embedding-3-small', type: 'embedding' },
+          { id: 'go-router', type: 'decision' },
+          { id: 'claude-haiku-5-5', type: 'model' }
+        ]
+      }
+    }))
+    const found = await fetchProviderModels(openai(base), KEY)
+    expect(found.models.map((model) => model.id)).toEqual(['glm-5.3', 'claude-haiku-5-5'])
+  })
+
+  it('drops non-conversation models across endpoints even when Anthropic labels every entry as model', async () => {
+    const { base } = await serve(({ url }) => ({
+      status: 200,
+      body: url.startsWith('/anthropic')
+        ? { data: [{ id: 'glm-5.3', type: 'model', display_name: 'GLM-5.3' }, { id: 'text-embedding-3-small', type: 'model' }, { id: 'jev-1.14', type: 'model' }] }
+        : { data: [{ id: 'glm-5.3', type: 'chat', limit: { context: 1_000_000, output: 131_072 } }, { id: 'text-embedding-3-small', type: 'embedding' }, { id: 'jev-1.14', type: 'decision' }] }
+    }))
+    const found = await fetchProviderModels({ ...anthropic(base, 'auth_token'), openai: openai(base).openai }, KEY)
+    expect(found.models).toEqual([
+      { id: 'glm-5.3', label: 'GLM-5.3', contextWindow: 1_000_000, maxOutput: 131_072, efforts: [] }
+    ])
+    expect(found.endpoints.map(({ wire, count }) => [wire, count])).toEqual([['anthropic', 1], ['openai-responses', 1]])
   })
 
   it('sends the provider\'s headers under its own auth', async () => {
@@ -80,11 +159,11 @@ describe('fetchProviderModels', () => {
   it('merges a model several endpoints list, keeping what any of them knows', async () => {
     const { base } = await serve(({ url }) => ({
       status: 200,
-      body: url.startsWith('/anthropic') ? { data: [{ id: 'shared', display_name: 'Shared' }, { id: 'only-a' }] } : { data: [{ id: 'shared', context_length: 1_000_000 }, { id: 'only-o' }] }
+      body: url.startsWith('/anthropic') ? { data: [{ id: 'shared', display_name: 'Shared' }, { id: 'only-a' }] } : { data: [{ id: 'shared', context_length: 1_000_000, capabilities: { reasoning: { effort: ['low', 'high'] } } }, { id: 'only-o' }] }
     }))
     const found = await fetchProviderModels({ ...anthropic(base, 'auth_token'), openai: openai(base).openai }, KEY)
     expect(found.models).toEqual([
-      { id: 'shared', label: 'Shared', contextWindow: 1_000_000, maxOutput: null, efforts: [] },
+      { id: 'shared', label: 'Shared', contextWindow: 1_000_000, maxOutput: null, efforts: ['low', 'high'] },
       { id: 'only-a', label: null, contextWindow: null, maxOutput: null, efforts: [] },
       { id: 'only-o', label: null, contextWindow: null, maxOutput: null, efforts: [] }
     ])
@@ -99,14 +178,15 @@ describe('fetchProviderModels', () => {
     expect(found.endpoints[0]).toEqual({ wire: 'anthropic', ok: false, count: 0, status: 401, message: 'invalid key ***' })
   })
 
+  // Only the late answer is timed tightly: a 4 MB reply on a busy machine can take longer than 100 ms.
   it.each([
-    ['a reply with no list', { status: 200, body: { hello: 'world' } }, /没有模型列表/],
-    ['a reply too large to read', { status: 200, body: 'x'.repeat(4 * 1024 * 1024 + 1) }, /回应太大/],
-    ['a redirect', { status: 302, body: {}, location: 'https://elsewhere.example.com/models' }, /连不上/],
-    ['no answer in time', { status: 200, body: { data: [] }, delayMs: 500 }, /秒内没有回应/]
-  ])('fails on %s', async (_label, answer, message) => {
+    ['a reply with no list', { status: 200, body: { hello: 'world' } }, /没有模型列表/, 4_000],
+    ['a reply too large to read', { status: 200, body: 'x'.repeat(4 * 1024 * 1024 + 1) }, /回应太大/, 4_000],
+    ['a redirect', { status: 302, body: {}, location: 'https://elsewhere.example.com/models' }, /连不上/, 4_000],
+    ['no answer in time', { status: 200, body: { data: [] }, delayMs: 500 }, /秒内没有回应/, 100]
+  ])('fails on %s', async (_label, answer, message, timeoutMs) => {
     const { base } = await serve(() => answer)
-    const found = await fetchProviderModels(openai(base), KEY, { timeoutMs: 100 })
+    const found = await fetchProviderModels(openai(base), KEY, { timeoutMs })
     expect(found.models).toEqual([])
     expect(found.endpoints[0]).toMatchObject({ ok: false, message: expect.stringMatching(message) })
   })

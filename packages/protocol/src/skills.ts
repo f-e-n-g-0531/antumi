@@ -2,8 +2,8 @@ import { z } from 'zod'
 import { AgentKind } from './agent'
 import { knowledgeBaseKind, type KnowledgeBase } from './knowledge'
 
-// Agent Skills: folders of SKILL.md that Antumi installs once, from git repositories pinned to a
-// commit, and hands to whichever agent it starts. Names follow the Agent Skills spec: lowercase,
+// Agent Skills: SKILL.md folders installed from Git or a folder on core and pinned to a commit.
+// Antumi hands them to agents at launch. Names follow the Agent Skills spec: lowercase,
 // digits and hyphens, the same as the skill's folder.
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
 export const SkillRepoId = z.string().regex(SLUG)
@@ -23,19 +23,31 @@ export const SkillActivation = z.object({
 })
 export type SkillActivation = z.infer<typeof SkillActivation>
 
+// Where a learned skill came from: the conversation it was summarized from.
+export const SkillRepoSource = z.object({ kind: z.literal('conversation'), conversationId: z.string().uuid() })
+export type SkillRepoSource = z.infer<typeof SkillRepoSource>
+
 // previousCommit: where an update came from, for one rollback; null until an update.
+// pluginId: set when a plugin owns the entry. It then holds no git repository: url is `plugin:<id>`
+// and commit a digest of the plugin's version and skills, which keeps an older client parsing it.
+// A learned entry has a local git repository like an imported folder (so rollback works); url is
+// `learned:<id>` and source names the conversation it was summarized from.
 export const SkillRepo = z.object({
   id: SkillRepoId,
+  // An HTTPS repository URL, the absolute path of an imported skill folder on core, or `learned:<id>`.
   url: z.string(),
   commit: CommitSha,
   previousCommit: CommitSha.nullable(),
   installedAt: z.number(),
   updatedAt: z.number(),
   plugin: z.object({ name: z.string(), version: z.string() }).nullable(),
+  pluginId: z.string().optional(),
   skills: z.array(SkillEntry),
   // Absent on repositories installed before activation settings; preserves feature-provided skills.
   activation: SkillActivation.optional(),
-  previousActivation: SkillActivation.nullable().optional()
+  previousActivation: SkillActivation.nullable().optional(),
+  // Set on repositories summarized from a conversation; the conversation may since be deleted.
+  source: SkillRepoSource.optional()
 })
 export type SkillRepo = z.infer<typeof SkillRepo>
 

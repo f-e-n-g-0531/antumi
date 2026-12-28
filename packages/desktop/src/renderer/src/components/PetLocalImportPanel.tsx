@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { RpcError, type PetConflictStrategy, type PetImportResult, type PetLocalScanCandidate } from '@antumi/protocol'
 import { canPickPet, pickPet } from '../desktop-bridge'
-import { getLocale, t } from '../i18n'
+import { contentText, t } from '../i18n'
 import { importLocalPet, isLatestPetSelectionIntent, nextPetSelectionIntent, scanLocalPets } from '../pet-library'
 import { setPreference } from '../preferences'
 import { formatBadgeLabel } from './PetDetailModal'
 import { DownloadIcon, FolderIcon, SearchIcon } from './icons'
+import { useHostKey } from '../core-store'
+import { useHostPlace } from '../host-place'
 
 export function describePetImportError(error: unknown): string {
   if (error instanceof RpcError) {
@@ -33,6 +35,8 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
   ecosystemSupported: boolean
   onImported?: (result: PetImportResult) => void
 }) {
+  const host = useHostKey()
+  const at = useHostPlace()
   const [scanning, setScanning] = useState(false)
   const [scannedOnce, setScannedOnce] = useState(false)
   const [candidates, setCandidates] = useState<PetLocalScanCandidate[]>([])
@@ -56,17 +60,17 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
     setNotice(null)
     setPendingConflict(null)
     try {
-      const result = await importLocalPet(sourcePath, conflict, source)
+      const result = await importLocalPet(host, sourcePath, conflict, source)
       if (isLatestPetSelectionIntent(token)) setPreference('petStyle', result.pet.id)
       onImported?.(result)
-      const localizedName = getLocale() === 'en' ? result.pet.name.en : result.pet.name.zh
+      const localizedName = contentText(result.pet.name)
       setNotice(
         result.renamedFrom
           ? t('Pet.importSuccessRenamed', { id: result.pet.id })
           : t('Pet.importSuccess', { name: localizedName || result.pet.id })
       )
       if (scannedOnce) {
-        const refreshed = await scanLocalPets().catch(() => null)
+        const refreshed = await scanLocalPets(host).catch(() => null)
         if (refreshed) setCandidates(refreshed)
       }
     } catch (caught) {
@@ -88,7 +92,7 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
   const handlePick = async (kind: 'zip' | 'directory') => {
     setError(null)
     setNotice(null)
-    const chosen = await pickPet(kind).catch(() => null)
+    const chosen = await pickPet(host, kind).catch(() => null)
     if (!chosen) return
     await runImport(chosen, 'reject', 'local', kind)
   }
@@ -99,7 +103,7 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
     setNotice(null)
     setPendingConflict(null)
     try {
-      const found = await scanLocalPets()
+      const found = await scanLocalPets(host)
       setCandidates(found)
       setScannedOnce(true)
     } catch (caught) {
@@ -150,7 +154,7 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
             onClick={() => void handleScan()}
           >
             <SearchIcon />
-            {scanning ? t('Pet.scanningCodex') : t('Pet.scanCodex')}
+            {scanning ? t('Pet.scanningCodex') : t('Pet.scanCodex', at)}
           </button>
         </div>
       </div>
@@ -198,10 +202,10 @@ export function PetLocalImportPanel({ ecosystemSupported, onImported }: {
       {scannedOnce && (
         <div className="pet-scan-results">
           {candidates.length === 0 ? (
-            <p className="settings-note">{t('Pet.scanEmpty')}</p>
+            <p className="settings-note">{t('Pet.scanEmpty', at)}</p>
           ) : (
             <>
-              <div className="pet-scan-summary">{t('Pet.scanFoundCount', { count: candidates.length })}</div>
+              <div className="pet-scan-summary">{t('Pet.scanFoundCount', { ...at, count: candidates.length })}</div>
               <div className="pet-scan-list">
                 {candidates.map((candidate) => {
                   const busy = importingKey === candidate.sourcePath

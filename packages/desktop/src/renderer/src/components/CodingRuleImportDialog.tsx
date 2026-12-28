@@ -14,13 +14,15 @@ import {
   type ImportedCodingRule
 } from '../coding-rule-import'
 import { useOccludesBrowser } from '../browser-occlusion'
-import { saveCodingRule } from '../core-store'
+import { saveCodingRule, useHostKey } from '../core-store'
 import { precedenceLabel } from '../coding-rules-presentation'
 import { t } from '../i18n'
 import { projectName } from './ProjectPicker'
 import { Segmented } from './SettingsControls'
 import { CloseIcon, DocumentIcon } from './icons'
+import { NamedTitle } from './HostPicker'
 import './coding-rules.css'
+import { ChatPicker } from './ChatPicker'
 
 export function importFormatLabel(format: CodingRuleImportFormat): string {
   switch (format) {
@@ -88,6 +90,7 @@ export function CodingRuleImportDialog({
   onImported: () => void
   onClose: () => void
 }) {
+  const host = useHostKey()
   useOccludesBrowser()
   const dialog = useRef<HTMLDialogElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -191,7 +194,7 @@ export function CodingRuleImportDialog({
     setSaving(true)
     let savedAny = false
     for (const entry of selected) {
-      const saved = await saveCodingRule({
+      const saved = await saveCodingRule(host, {
         name: entry.rule.name,
         description: entry.rule.description,
         content: entry.rule.content,
@@ -233,7 +236,7 @@ export function CodingRuleImportDialog({
     >
       <div className="modal-body">
         <header className="modal-header">
-          <h2 id={titleId}>{t('CodingRules.importDialogTitle')}</h2>
+          <NamedTitle id={titleId}>{t('CodingRules.importDialogTitle')}</NamedTitle>
           <button type="button" className="icon-button modal-close" aria-label={t('BackdropPicker.close')} onClick={close}>
             <CloseIcon />
           </button>
@@ -372,23 +375,16 @@ export function CodingRuleImportDialog({
                   <div className="coding-rules-field">
                     <span className="coding-rules-field-label">{t('CodingRules.fieldProject')}</span>
                     {projects.length > 0 && (
-                      <select
-                        className="input"
-                        value={customProjectMode ? CUSTOM_PROJECT : projectPath}
-                        onChange={(event) => {
-                          if (event.target.value === CUSTOM_PROJECT) {
+                      <ChatPicker label={t('CodingRules.fieldProject')} value={customProjectMode ? CUSTOM_PROJECT : projectPath} placeholder="" size="field" placement="below"
+                        options={[...projects.map((folder) => ({ value: folder, label: `${projectName(host, folder)} — ${folder}` })), { value: CUSTOM_PROJECT, label: t('CodingRules.fieldProjectCustom') }]}
+                        onChange={(value) => {
+                          if (value === CUSTOM_PROJECT) {
                             setCustomProjectMode(true)
                           } else {
                             setCustomProjectMode(false)
-                            setProjectPath(event.target.value)
+                            setProjectPath(value)
                           }
-                        }}
-                      >
-                        {projects.map((folder) => (
-                          <option key={folder} value={folder}>{projectName(folder)} — {folder}</option>
-                        ))}
-                        <option value={CUSTOM_PROJECT}>{t('CodingRules.fieldProjectCustom')}</option>
-                      </select>
+                        }} />
                     )}
                     {(customProjectMode || projects.length === 0) && (
                       <input

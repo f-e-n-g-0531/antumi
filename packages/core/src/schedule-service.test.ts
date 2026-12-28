@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { scheduledRunMessage, Task, type AgentKind, type AgentUsage, type ChatItem, type Routine, type ScheduledRun, type ScheduleTaskBlocker, type UnattendedMode } from '@antumi/protocol'
+import { conversationAlert, scheduledRunMessage, Task, WAKE_NOTE, type AgentKind, type AgentUsage, type ChatItem, type Routine, type ScheduledRun, type ScheduleTaskBlocker, type UnattendedMode } from '@antumi/protocol'
 import { CONTINUE_TEXT, SCHEDULED_GO_TEXT, UNATTENDED_NOTE } from './agent-prompt'
+import { memoriesIn, memoryFixture, REMEMBERED } from './memory-fixtures'
 import { AttachmentStore } from './attachment-store'
 import { pngBytes } from './image-fixtures'
 import { ConversationService } from './conversation-service'
@@ -14,6 +15,7 @@ import { Rejection } from './rejection'
 import { ScheduleService } from './schedule-service'
 import { UsageLimitResumes } from './usage-limit-resume'
 import { TaskStore } from './task-store'
+import { UserQuestions } from './user-questions'
 import { CredentialStore } from './credential-store'
 import { ModelProviderStore } from './model-providers'
 import { withTestDatabase } from './test-database'
@@ -51,6 +53,7 @@ describe('ScheduleService', () => {
   // it heard of.
   let routine: Routine | null
   let picked: AgentKind
+  let routinePass: () => Promise<void>
   let heard: ScheduledRun[]
   let beforeQuotaWait: ((agent: AgentKind) => Promise<void>) | undefined
 
@@ -90,7 +93,7 @@ describe('ScheduleService', () => {
       emit: (runs) => { announced = runs },
       limitChanged: (conversationId, limit) => limits.announce(conversationId, limit),
       routines: {
-        pass: async () => {},
+        pass: () => routinePass(),
         get: (id) => (routine?.id === id ? routine : null),
         pickAgent: () => picked,
         runChanged: (changed) => { heard.push(changed) }
@@ -134,6 +137,12 @@ describe('ScheduleService', () => {
     return new AttachmentStore(dir)
   }
 
+  function offersOpusAndSonnet(): void {
+    const models = ['opus', 'sonnet'].map((id) => ({ id, label: id, description: null, efforts: [], isDefault: id === 'sonnet' }))
+    vi.spyOn(conversations, 'chatCatalog').mockResolvedValue({ models })
+    daemon.models = models.map(({ id }) => ({ value: id, displayName: id }))
+  }
+
   function exhausted(resetsAt: number | null): AgentUsage[] {
     return [{ agent: 'claude', status: 'ok', plan: null, error: null, updatedAt: clock, resetCredits: null,
       windows: [{ kind: 'session', model: null, usedPercent: 100, windowMinutes: 300, resetsAt }] }]
@@ -167,6 +176,7 @@ describe('ScheduleService', () => {
     starts = []
     dependencies = new Map()
     routine = null
+    routinePass = async () => {}
     picked = 'claude'
     heard = []
     serve()
@@ -190,6 +200,25 @@ describe('ScheduleService', () => {
     await due()
     expect(run(scheduled.id)).toMatchObject({ status: 'failed', error: 'agent-unattended-unsupported' })
     expect(starts).toEqual([])
+  })
+
+  it('gives a scheduled message what the memory store has on it, and asks nothing about going on in Antumi\'s words', async () => {
+    let outside = false
+    const store2 = memoryFixture({ conversation: (id) => ({ ...conversations.get(id), ...(outside ? { autoInvestigationId: 'a' } : {}) }) })
+    schedules.setMemory(store2.additions)
+    const conversation = await conversations.create('claude', [])
+    schedules.create({ kind: 'conversation', conversationId: conversation.id, text: 'Tidy the docs' }, clock)
+    await due()
+    expect(memoriesIn(conversations.chatPage(conversation.id).items)).toEqual([[REMEMBERED]])
+    expect(store2.asked()).toEqual(['Tidy the docs'])
+    schedules.create({ kind: 'conversation', conversationId: conversation.id, text: '' }, clock)
+    await due()
+    outside = true
+    schedules.create({ kind: 'conversation', conversationId: conversation.id, text: 'And the tests' }, clock)
+    await due()
+    expect(memoriesIn(conversations.chatPage(conversation.id).items)).toEqual([[REMEMBERED], [], []])
+    expect(store2.asked()).toHaveLength(1)
+    expect(store2.remember).not.toHaveBeenCalled()
   })
 
   it('runs a conversation on a model provider whatever the agent\'s own quota says, and waits on no reset of it', async () => {
@@ -355,6 +384,28 @@ describe('ScheduleService', () => {
     expect(run(message.id)?.status).toBe('waiting')
   })
 
+  it('runs the pass asked for during one that fails, then and later, and only logs the failure', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let passes = 0
+    let failing = true
+    routinePass = async () => {
+      passes += 1
+      if (failing) {
+        failing = false
+        throw new Error('disk I/O error')
+      }
+    }
+    for (const total of [2, 4]) {
+      failing = total === 2
+      schedules.kick()
+      schedules.kick()
+      await vi.waitFor(() => expect(passes).toBe(total))
+      await settle()
+    }
+    expect(logged).toHaveBeenCalledOnce()
+    logged.mockRestore()
+  })
+
   it('goes one run per agent at a time, in the order the user put them', async () => {
     const first = await conversations.create('claude', [])
     const second = await conversations.create('claude', [])
@@ -424,6 +475,72 @@ describe('ScheduleService', () => {
     expect(run(c!.id)?.status).toBe('started')
   })
 
+  describe('with a cap on one model', () => {
+    const capped = (resetsAt: number): AgentUsage[] => [{ agent: 'claude', status: 'ok', plan: null, error: null, updatedAt: clock, resetCredits: null, windows: [
+      { kind: 'session', model: null, usedPercent: 10, windowMinutes: 300, resetsAt: clock + 4 * HOUR },
+      { kind: 'weekly', model: 'Opus', usedPercent: 100, windowMinutes: 10_080, resetsAt }
+    ] }]
+    beforeEach(() => { offersOpusAndSonnet() })
+    const message = async (model?: string) => {
+      const chat = await conversations.create('claude', [], undefined, { model })
+      return schedules.create({ kind: 'conversation', conversationId: chat.id, text: 'go' }, null)
+    }
+
+    it('holds back the runs on that model until it resets, and starts the others side by side', async () => {
+      const resetsAt = clock + 48 * HOUR
+      usage = capped(resetsAt)
+      daemon.reply = () => {}
+      const opus = await message('opus')
+      const others = [await message('sonnet'), await message()]
+      await due()
+      await due()
+      expect(run(opus.id)).toMatchObject({ status: 'waiting', resetsAt })
+      expect(others.map((each) => run(each.id)?.status)).toEqual(['started', 'started'])
+
+      clock = resetsAt + 5_000
+      usage = []
+      for (const { conversationId } of others.map((each) => run(each.id)!)) schedules.userActed(conversationId!, clock)
+      await due()
+      expect(run(opus.id)?.status).toBe('started')
+    })
+
+    it('looks again before the reset, as the conversation may be on another model by then', async () => {
+      usage = capped(clock + 48 * HOUR)
+      const chat = await conversations.create('claude', [], undefined, { model: 'opus' })
+      const scheduled = schedules.create({ kind: 'conversation', conversationId: chat.id, text: 'go' }, null)
+      await due()
+      expect(run(scheduled.id)?.status).toBe('waiting')
+      await conversations.setOption(chat.id, 'model', 'sonnet')
+      clock += 15 * 60_000
+      usage = capped(clock + 47 * HOUR)
+      await due()
+      expect(run(scheduled.id)?.status).toBe('started')
+    })
+
+    it('goes by the model a task is set to start on', async () => {
+      usage = capped(clock + 48 * HOUR)
+      task = { ...pendingTask(), launch: { model: 'opus' } }
+      const scheduled = schedules.create({ kind: 'task', taskId: 'task-1' }, null)
+      await due()
+      expect(run(scheduled.id)?.status).toBe('waiting')
+      expect(starts).toEqual([])
+      task = { ...pendingTask(), launch: { model: 'sonnet' } }
+      clock += 15 * 60_000
+      usage = capped(clock + 47 * HOUR)
+      await due()
+      expect(starts).toHaveLength(1)
+    })
+
+    it('asks for no other account or reset, which the cap on one model is not for', async () => {
+      const asked: AgentKind[] = []
+      beforeQuotaWait = async (agent) => { asked.push(agent) }
+      usage = capped(clock + 48 * HOUR)
+      await message('opus')
+      await due()
+      expect(asked).toEqual([])
+    })
+  })
+
   it('starts a task carried out unattended, and drops it once the task is started by hand or deleted', async () => {
     task = pendingTask()
     blocker = 'dependencies-unfinished'
@@ -461,6 +578,21 @@ describe('ScheduleService', () => {
     expect(run(scheduled.id)).toMatchObject({ status: 'failed', attempts: 2, error: 'missing-repo' })
     schedules.clear()
     expect(schedules.list()).toEqual([])
+  })
+
+  it('waits out a provider route that is still shutting down instead of failing the run', async () => {
+    task = pendingTask()
+    const scheduled = schedules.create({ kind: 'task', taskId: 'task-1' }, clock + HOUR)
+    clock += HOUR
+    startFails = new Rejection('provider-route-busy')
+    await due()
+    expect(run(scheduled.id)).toMatchObject({ status: 'waiting', attempts: 1, error: 'provider-route-busy' })
+    expect(starts).toHaveLength(1)
+
+    startFails = null
+    clock += 60_000
+    await due()
+    expect(run(scheduled.id)).toMatchObject({ status: 'started' })
   })
 
   it('keeps a capacity-blocked run queued without using retry attempts and starts when a slot opens', async () => {
@@ -599,6 +731,80 @@ describe('ScheduleService', () => {
       expect(statusOf(item)?.status).toBe('continued')
     })
 
+    // Claude exits 143 when stopped, Codex 0; a stop core made is logged as one either way, so the held message moves.
+    it.each([143, 0])('moves to another account when a limit interrupts a turn with a queued message held (stopped agent exits %i)', async (termExitCode) => {
+      daemon.termExitCode = termExitCode
+      let active = 'default'
+      conversations.setAccounts({
+        exists: () => true,
+        activeOf: () => active,
+        launch: async () => ({ id: active, env: active === 'default' ? null : { CLAUDE_CONFIG_DIR: `/accounts/${active}` } })
+      })
+      limits = new UsageLimitResumes(schedules, conversations, { list: () => usage }, (_conversationId, items) => emitted.push(...items), () => clock,
+        (_agent, spent) => (spent === active ? (active = 'work') : active))
+      const resetsAt = clock + HOUR
+      const answer = daemon.reply
+      let paused: string | null = null
+      daemon.reply = (sessionId, text) => {
+        if (paused === null) { paused = sessionId; return }
+        answer(sessionId, text)
+      }
+      const conversation = await conversations.create('claude', [])
+      const queueOfCurrentStage = () => {
+        const stageId = conversations.stages(conversation.id).at(-1)?.id
+        const state = conversations.chatPage(conversation.id).items.find((each) => each.kind === 'state' && each.stageId === stageId)
+        return state?.kind === 'state' ? state.queue : null
+      }
+      await conversations.send(conversation.id, 'refactor the payments module')
+      await settle()
+      expect(paused).not.toBeNull()
+      await conversations.send(conversation.id, 'queued while the turn runs', [], true)
+      expect(queueOfCurrentStage()).toEqual([expect.objectContaining({ text: 'queued while the turn runs', held: false })])
+      const session = conversations.stages(conversation.id).at(-1)?.providerSessionId
+
+      daemon.emit(paused!, { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetsAt / 1000 } })
+      daemon.emit(paused!, { type: 'result', subtype: 'success', is_error: true, result: "You've hit your session limit", duration_ms: 20 })
+      await settle()
+      const item = conversations.chatPage(conversation.id).items.find((each) => each.kind === 'usageLimit')
+      if (!item) throw new Error('no usage limit item')
+      expect(schedules.list()[0]).toMatchObject({ target: { kind: 'resume', switchedTo: 'work' }, notBefore: null })
+      expect(conversations.stages(conversation.id).at(-1)).toMatchObject({ account: 'work', providerSessionId: session })
+      expect(daemon.spawns.at(-1)?.env).toMatchObject({ CLAUDE_CONFIG_DIR: '/accounts/work' })
+      expect(daemon.spawns.at(-1)?.args).toEqual(expect.arrayContaining(['--resume', session]))
+      expect(queueOfCurrentStage()).toEqual([expect.objectContaining({ text: 'queued while the turn runs', held: true })])
+      await due()
+      expect(continues(conversation.id)).toHaveLength(1)
+      expect(statusOf(item)?.status).toBe('continued')
+    })
+
+    it.each(['rate limit', 'team member'])('keeps the %s out of ordinary quota resumes and automatic account switching', async (kind) => {
+      conversations.setAccounts({ exists: () => true, activeOf: () => 'default', launch: async () => ({ id: 'default', env: null }) })
+      const conversation = await conversations.create('claude', [])
+      const stage = conversations.stages(conversation.id).at(-1)!
+      const switchAccount = vi.fn(() => 'work')
+      limits = new UsageLimitResumes(schedules, conversations, { list: () => usage }, () => {}, () => clock, switchAccount)
+      const item: Extract<ChatItem, { kind: 'usageLimit' }> = {
+        kind: 'usageLimit', stageId: stage.id, id: 'limit:1', revision: 0, at: clock, message: 'limit reached',
+        resetsAt: clock + HOUR, autoContinue: false, status: 'waiting', continueAt: null, continuedAt: null, error: null,
+        ...(kind === 'rate limit' ? { rateLimited: true } : {})
+      }
+      vi.spyOn(conversations, 'get').mockReturnValue({
+        ...conversation, agent: 'workbuddy', ...(kind === 'team member' ? { squadRunId: 'squad-1' } : {})
+      })
+      vi.spyOn(conversations, 'chatItem').mockReturnValue(item)
+      limits.observe(conversation.id, [item])
+      expect(switchAccount).not.toHaveBeenCalled()
+      expect(schedules.list()).toEqual([])
+      const reason = kind === 'team member' ? 'squad-managed' : 'usage-limit-settled'
+      expect(() => limits.setAutoContinue(conversation.id, stage.id, item.id, true)).toThrow(expect.objectContaining({ reason }))
+      await expect(limits.retry(conversation.id, stage.id, item.id)).rejects.toMatchObject({ reason })
+
+      // An old core could already have queued one before the current core replays the turn.
+      const legacy = schedules.createResume(conversation.id, { stageId: stage.id, itemId: item.id }, item.resetsAt, { held: true })
+      await expect(schedules.runNow(legacy.id)).rejects.toMatchObject({ reason })
+      expect(continues(conversation.id)).toHaveLength(0)
+    })
+
     it('keeps a conversation on the account chosen for it: it starts and waits out its limit there, and moves only when switched', async () => {
       let active = 'default'
       const homes: Record<string, string> = { work: '/accounts/work', cn: '/accounts/cn' }
@@ -630,6 +836,45 @@ describe('ScheduleService', () => {
       expect(daemon.spawns.at(-1)?.args).toEqual(expect.arrayContaining(['--resume', session]))
       // Cleared, it follows the agent's active account again.
       expect((await conversations.setAccount(created.id, null)).chatOptions?.account).toBeNull()
+    })
+
+    it('starts an idle agent again before a message once its account was signed in as another, resuming the session', async () => {
+      let owner: string | null = 'first'
+      conversations.setAccounts({ exists: () => true, activeOf: () => 'default', launch: async () => ({ id: 'default', env: null }), signInOwner: async () => owner })
+      const { id } = await conversations.create('claude', [])
+      await conversations.send(id, 'refactor the payments module')
+      await settle()
+      const session = conversations.stages(id).at(-1)?.providerSessionId
+      const spawned = daemon.spawns.length
+      // The same sign-in, and one that cannot be read for now, leave it running.
+      await conversations.send(id, 'go on')
+      await settle()
+      owner = null
+      await conversations.send(id, 'go on')
+      await settle()
+      expect(daemon.spawns).toHaveLength(spawned)
+      owner = 'second'
+      await conversations.send(id, 'on the other account')
+      await settle()
+      expect(daemon.spawns).toHaveLength(spawned + 1)
+      expect(daemon.spawns.at(-1)?.args).toEqual(expect.arrayContaining(['--resume', session]))
+      expect(userTexts(id).at(-1)).toContain('on the other account')
+      await conversations.send(id, 'and on')
+      await settle()
+      expect(daemon.spawns).toHaveLength(spawned + 1)
+    })
+
+    it('resumes from a limit in a new process once its account was signed in as another', async () => {
+      let owner = 'first'
+      conversations.setAccounts({ exists: () => true, activeOf: () => 'default', launch: async () => ({ id: 'default', env: null }), signInOwner: async () => owner })
+      limits = new UsageLimitResumes(schedules, conversations, { list: () => usage }, (_conversationId, items) => emitted.push(...items), () => clock, () => null)
+      const { id } = await limitedChat(clock + HOUR)
+      const spawned = daemon.spawns.length
+      owner = 'second'
+      clock += HOUR + 5_000
+      await due()
+      expect(daemon.spawns).toHaveLength(spawned + 1)
+      expect(continues(id)).toHaveLength(1)
     })
 
     it('waits for the reset as before when no other account has quota', async () => {
@@ -668,7 +913,7 @@ describe('ScheduleService', () => {
       expect(statusOf(second.item)).toMatchObject({ resetsAt: clock + HOUR, continueAt: clock + HOUR + 5_000 })
     })
 
-    it('stays put once the user goes on another way, or turns it off; checking again makes a new resume', async () => {
+    it('settles the card when the user goes on, and lets an unticked card be checked again', async () => {
       const first = await limitedChat()
       // A limit the user's own message ran into, while it was being sent, stays.
       limits.cancelFor(first.id, clock - 1)
@@ -678,10 +923,7 @@ describe('ScheduleService', () => {
       await due()
       expect(continues(first.id)).toHaveLength(0)
       expect(statusOf(first.item)).toMatchObject({ status: 'cancelled', autoContinue: false })
-      limits.setAutoContinue(first.id, first.item.stageId, first.item.id, true)
-      expect(statusOf(first.item)).toMatchObject({ status: 'waiting', autoContinue: true })
-      await due()
-      expect(continues(first.id)).toHaveLength(1)
+      expect(() => limits.setAutoContinue(first.id, first.item.stageId, first.item.id, true)).toThrow(expect.objectContaining({ reason: 'usage-limit-settled' }))
 
       clock = Date.now()
       const second = await limitedChat(clock + HOUR)
@@ -692,6 +934,9 @@ describe('ScheduleService', () => {
       // Unchecked, the card stays for the user to check again or retry.
       expect(statusOf(second.item)).toMatchObject({ status: 'waiting', autoContinue: false, continueAt: null })
       expect(schedules.openCount()).toBe(0)
+      limits.setAutoContinue(second.id, second.item.stageId, second.item.id, true)
+      await due()
+      expect(continues(second.id)).toHaveLength(1)
     })
 
     it('lets one retry through at a time, and continues at once without waiting for the reset', async () => {
@@ -841,6 +1086,113 @@ describe('ScheduleService', () => {
       expect(statusOf(item)).toMatchObject({ status: 'continued' })
     })
 
+    it('retries a failed card at once and stays retryable until one attempt succeeds', async () => {
+      const { id, item } = await limitedChat(clock + HOUR)
+      const failContinue = vi.spyOn(conversations, 'continue')
+        .mockRejectedValueOnce(new Rejection('start-failed', 'first launch failed'))
+        .mockRejectedValueOnce(new Rejection('start-failed', 'second launch failed'))
+      try {
+        await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-retry-failed' })
+        expect(statusOf(item)).toMatchObject({ status: 'waiting', autoContinue: false, error: 'start-failed' })
+
+        // Retrying a failed card creates a fresh try instead of rejecting as usage-limit-settled.
+        await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-retry-failed' })
+        expect(statusOf(item)).toMatchObject({ status: 'waiting', autoContinue: false, error: 'start-failed' })
+      } finally {
+        failContinue.mockRestore()
+      }
+
+      await limits.retry(id, item.stageId, item.id)
+      await settle()
+      expect(continues(id)).toHaveLength(1)
+      expect(statusOf(item)).toMatchObject({ status: 'continued', error: null })
+      await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-settled' })
+    })
+
+    it('retries a failed card without sending a separately scheduled message early', async () => {
+      const resetsAt = clock + HOUR
+      const { id, item } = await limitedChat(resetsAt)
+      const failContinue = vi.spyOn(conversations, 'continue')
+        .mockRejectedValueOnce(new Rejection('start-failed', 'launch failed'))
+      try {
+        clock = resetsAt + 5_000
+        await due()
+      } finally {
+        failContinue.mockRestore()
+      }
+      expect(statusOf(item)).toMatchObject({ status: 'waiting', autoContinue: false, error: 'start-failed' })
+
+      const sendAt = clock + HOUR
+      const later = schedules.create({ kind: 'conversation', conversationId: id, text: 'send an hour later' }, sendAt)
+
+      await limits.retry(id, item.stageId, item.id)
+      await settle()
+      expect(continues(id)).toHaveLength(1)
+      expect(userTexts(id).some((text) => text.includes('send an hour later'))).toBe(false)
+      expect(statusOf(item)).toMatchObject({ status: 'continued', error: null })
+      expect(run(later.id)).toMatchObject({ status: 'waiting', notBefore: sendAt, target: { kind: 'conversation', conversationId: id, text: 'send an hour later' } })
+      expect(run(later.id)?.target).not.toHaveProperty('resumes')
+
+      clock = sendAt
+      await due()
+      expect(run(later.id)).toMatchObject({ status: 'started' })
+      expect(userTexts(id).at(-1)).toContain('send an hour later')
+    })
+
+    it('keeps a failed card settled across restart after the user sends another message', async () => {
+      const { id, item } = await limitedChat()
+      const failedRun = statusOf(item)?.runId
+      vi.spyOn(conversations, 'continue').mockRejectedValueOnce(new Rejection('start-failed'))
+      await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-retry-failed' })
+
+      clock += 1
+      const since = limits.mark()
+      await conversations.send(id, 'go on here')
+      limits.cancelFor(id, since)
+      await settle()
+      await schedules.stop()
+      serve()
+
+      expect(statusOf(item)).toMatchObject({ status: 'cancelled', autoContinue: false })
+      expect(run(failedRun ?? '')).toMatchObject({ status: 'failed', error: 'start-failed' })
+      await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-settled' })
+      expect(continues(id)).toHaveLength(0)
+    })
+
+    it('settles an earlier failed card when a new limit arrives in the same conversation', async () => {
+      const { id, item } = await limitedChat()
+      vi.spyOn(conversations, 'continue').mockRejectedValueOnce(new Rejection('start-failed'))
+      await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-retry-failed' })
+
+      const newer = { ...item, id: 'limit:newer', resetsAt: clock + 2 * HOUR }
+      limits.observe(id, [newer])
+      const scheduled = statusOf(newer)?.runId
+      expect(statusOf(item)).toMatchObject({ status: 'cancelled', autoContinue: false })
+      await expect(limits.retry(id, item.stageId, item.id)).rejects.toMatchObject({ reason: 'usage-limit-settled' })
+      expect(continues(id)).toHaveLength(0)
+      expect(run(scheduled ?? '')).toMatchObject({ status: 'waiting', resetsAt: newer.resetsAt })
+    })
+
+    it('does not send a resume that was superseded while the agent was being readied', async () => {
+      const { id, item } = await limitedChat()
+      let ready = () => {}
+      const pending = new Promise<void>((resolve) => { ready = resolve })
+      vi.spyOn(conversations, 'continue').mockImplementationOnce(async () => {
+        await pending
+        return conversations.get(id)
+      })
+      const retrying = limits.retry(id, item.stageId, item.id)
+      await settle()
+
+      const newer = { ...item, id: 'limit:newer', resetsAt: clock + 2 * HOUR }
+      limits.observe(id, [newer])
+      ready()
+      await expect(retrying).rejects.toMatchObject({ reason: 'usage-limit-retry-failed' })
+      expect(statusOf(item)).toMatchObject({ status: 'cancelled', autoContinue: false })
+      expect(statusOf(newer)).toMatchObject({ status: 'waiting', autoContinue: true })
+      expect(continues(id)).toHaveLength(0)
+    })
+
     it('counts limits in a row afresh once a turn finishes between them', async () => {
       limitTurns(1, null)
       const conversation = await conversations.create('claude', [])
@@ -870,6 +1222,21 @@ describe('ScheduleService', () => {
       }
     }
     const rows = () => withTestDatabase(database, (raw) => raw.prepare('SELECT id, status, conversation_id AS conversationId, routine_id AS routineId, due_at AS dueAt, finished_at AS finishedAt, outcome, seen_at AS seenAt, error FROM scheduled_runs ORDER BY created_at').all())
+
+    it('waits for the cap on the model a routine is set to, not on another', async () => {
+      const resetsAt = clock + 48 * HOUR
+      offersOpusAndSonnet()
+      usage = [{ agent: 'claude', status: 'ok', plan: null, error: null, updatedAt: clock, resetCredits: null,
+        windows: [{ kind: 'weekly', model: 'Opus', usedPercent: 100, windowMinutes: 10_080, resetsAt }] }]
+      routine = daily({ model: 'opus' })
+      const made = schedules.insertRoutineRun(routine, clock - 60_000, 'claude')!
+      await due()
+      expect(run(made.id)).toMatchObject({ status: 'waiting', resetsAt })
+      routine = daily({ model: 'sonnet' })
+      clock += 15 * 60_000
+      await due()
+      expect(rows()[0]).toMatchObject({ id: made.id, status: 'started' })
+    })
 
     it('runs a routine on its saved provider despite exhausted native quota', async () => {
       const credentials = new CredentialStore(path.join(root, 'credentials.json'))
@@ -902,7 +1269,7 @@ describe('ScheduleService', () => {
       const conversation = conversations.get(made.id)
       expect(conversation).toMatchObject({ id: made.id, routineId: ROUTINE_ID, titleLocked: true, agent: 'claude' })
       expect(conversation.title.startsWith('日报 · ')).toBe(true)
-      expect(userTexts(made.id)).toEqual([scheduledRunMessage(UNATTENDED_NOTE, '写今天的日报', '日报')])
+      expect(userTexts(made.id)).toEqual([scheduledRunMessage(UNATTENDED_NOTE, '写今天的日报', '日报', true)])
       expect(rows()).toEqual([expect.objectContaining({ id: made.id, status: 'started', conversationId: made.id, finishedAt: null })])
       expect(heard.map((each) => each.status)).toContain('started')
       // The list keeps the run while it is open only; once started it is the routine's history.
@@ -932,7 +1299,7 @@ describe('ScheduleService', () => {
       await due()
       expect(rows()[0]).toMatchObject({ status: 'started', conversationId: made.id })
       expect(store.list().map((each) => each.id)).toEqual([made.id])
-      expect(userTexts(made.id)).toEqual([scheduledRunMessage(UNATTENDED_NOTE, '写今天的日报', '日报')])
+      expect(userTexts(made.id)).toEqual([scheduledRunMessage(UNATTENDED_NOTE, '写今天的日报', '日报', true)])
     })
 
     it('blocks the next occurrence while a run is open or at work, skipped records notwithstanding', async () => {
@@ -1160,6 +1527,270 @@ describe('ScheduleService', () => {
       await due()
       expect(task?.autoRun).toBe(false)
       expect(starts).toEqual([])
+    })
+  })
+
+  describe("an agent's wake-ups for its own conversation", () => {
+    const wakeText = (note: string) => scheduledRunMessage(WAKE_NOTE, note, null, true)
+    const asks = (id: string) => daemon.emit(id, {
+      type: 'control_request', request_id: 'ask-1',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf build' }, tool_use_id: 'toolu_ask-1' }
+    })
+    const lastMode = () => daemon.spawns.map((spawn) => spawn.args).filter((args) => args.includes('stream-json')).map((args) => args[args.indexOf('--permission-mode') + 1]).at(-1)
+    async function chatIn(permissionMode: 'ask' | 'plan' | 'bypass') {
+      const chat = await conversations.create('claude', [], permissionMode === 'bypass' || undefined, { permissionMode })
+      conversations.setWakes(schedules)
+      return chat
+    }
+
+    it('keeps one over a restart of core, and starts the agent let go with it once it is time', async () => {
+      const chat = await chatIn('ask')
+      const { wake, waiting } = conversations.wakeMe(chat.id, { after_minutes: 20, note: '看 CI 过了没有' })
+      expect(waiting).toEqual([{ id: wake.id, at: clock + 20 * 60_000, note: '看 CI 过了没有' }])
+      expect(run(wake.id)).toMatchObject({ status: 'waiting', target: { kind: 'conversation', conversationId: chat.id, wake: true } })
+      expect(await conversations.releaseIdle(Date.now() + 31 * 60_000)).toBe(1)
+
+      await schedules.stop()
+      serve()
+      conversations.setWakes(schedules)
+      await conversations.reconcile((await daemon.request('list', {})).sessions)
+      schedules.start()
+      await due()
+      expect(userTexts(chat.id)).toEqual([])
+      clock += 20 * 60_000
+      await due()
+      expect(userTexts(chat.id)).toEqual([wakeText('看 CI 过了没有')])
+      expect(run(wake.id)).toMatchObject({ status: 'started', conversationId: chat.id })
+      expect(schedules.wakes(chat.id)).toEqual([])
+      await due()
+      expect(userTexts(chat.id)).toHaveLength(1)
+    })
+
+    it.each([true, false])('stays in the mode the conversation is in and leaves what it asks to the user (agent running: %s)', async (running) => {
+      mode = 'bypass'
+      const chat = await chatIn('ask')
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '清理构建' })
+      if (!running) await conversations.releaseIdle(Date.now() + 31 * 60_000)
+      const before = conversations.get(chat.id)
+      daemon.reply = asks
+      clock += 60_000
+      await due()
+      expect(lastMode()).toBe('default')
+      expect(modeSwitches(chat.id)).toEqual([])
+      expect(conversations.get(chat.id).chatOptions?.permissionMode).toBe('ask')
+      expect(conversations.chatPage(chat.id).items.find((item) => item.kind === 'approval')).toMatchObject({ resolution: null })
+      expect(conversations.isUnattended(chat.id)).toBe(true)
+      // Told of as any conversation that comes to wait on the user is.
+      expect(conversationAlert(before, conversations.get(chat.id), () => false)).toBe('waiting')
+    })
+
+    it('tells nobody of a wake-up with nothing to say, and says how to say so', async () => {
+      const chat = await chatIn('ask')
+      const { wake } = conversations.wakeMe(chat.id, { after_minutes: 1, note: '看 CI' })
+      const before = conversations.get(chat.id)
+      daemon.reply = (id) => {
+        daemon.emit(id, { type: 'assistant', uuid: 'u1', message: { id: 'm1', content: [{ type: 'text', text: 'NO_REPLY' }] }, parent_tool_use_id: null })
+        daemon.emit(id, { type: 'result', subtype: 'success', is_error: false, result: 'NO_REPLY', terminal_reason: 'completed', duration_ms: 5 })
+      }
+      clock += 60_000
+      await due()
+      expect(run(wake.id)).toMatchObject({ status: 'started' })
+      const after = conversations.get(chat.id)
+      expect(after.lastTurn).toMatchObject({ state: 'completed', quiet: true })
+      expect(conversationAlert(before, after, () => false)).toBeNull()
+    })
+
+    it('approves no plan waiting for the user, and goes after them', async () => {
+      mode = 'bypass'
+      const chat = await chatIn('plan')
+      daemon.reply = (id) => daemon.emit(id, { type: 'control_request', request_id: 'plan-1', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: '# Plan' }, tool_use_id: 'toolu_plan' } })
+      await conversations.send(chat.id, '先出计划')
+      await settle()
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '开始实现' })
+      clock += 60_000
+      await due()
+      expect(conversations.chatPage(chat.id).items.find((item) => item.kind === 'approval')).toMatchObject({ resolution: null })
+      expect(modeSwitches(chat.id)).toEqual([])
+      expect(userTexts(chat.id)).toEqual(['先出计划'])
+    })
+
+    it("goes by an automatic investigation's own rules while that has the conversation", async () => {
+      const chat = await chatIn('ask')
+      conversations.setAutomaticInvestigation({ owns: () => true, takeover: () => {}, unattended: () => ({ mode: 'acceptEdits', permission: 'ask', reads: 'only' }) })
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '看看回复' })
+      daemon.reply = asks
+      clock += 60_000
+      await due()
+      expect(conversations.chatPage(chat.id).items.find((item) => item.kind === 'approval')).toMatchObject({ resolution: 'denied' })
+    })
+
+    it('lets 24 follow one another with nothing done by the user, counting from the database, and then no more', async () => {
+      const chat = await chatIn('ask')
+      let refused: unknown = null
+      let turns = 0
+      const reply = daemon.reply
+      daemon.reply = (sessionId, text) => {
+        turns++
+        try { conversations.wakeMe(chat.id, { after_minutes: 1, note: `第 ${turns} 次` }) } catch (error) { refused = error }
+        reply(sessionId, text)
+      }
+      await conversations.send(chat.id, '盯着 CI')
+      await settle()
+      for (let index = 0; index < 25; index++) {
+        if (index === 10) {
+          // A turn a delegation's result began is no word of the user's either.
+          expect(refused).toBeNull()
+          conversations.cancelWake(chat.id, schedules.wakes(chat.id)[0]!.id)
+          await conversations.send(chat.id, '委派结果', [], false, false, 'agent-result:1')
+          await settle()
+          await schedules.stop()
+          serve()
+          conversations.setWakes(schedules)
+          await conversations.reconcile((await daemon.request('list', {})).sessions)
+        }
+        clock += 60_000
+        await due()
+      }
+      expect(refused).toMatchObject({ reason: 'wake-relay', message: expect.stringContaining('ask_user') })
+      expect(schedules.wakes(chat.id)).toEqual([])
+      // The user back in it, the count begins again.
+      refused = null
+      schedules.userActed(chat.id, clock)
+      await conversations.send(chat.id, '接着盯')
+      await settle()
+      expect(refused).toBeNull()
+      expect(schedules.wakes(chat.id)).toHaveLength(1)
+    })
+
+    it('counts from nothing for a wake-up already booked when the user does something, and in the turn of their schedule', async () => {
+      const chat = await chatIn('ask')
+      const nth = () => { const target = schedules.openFor(chat.id).at(-1)?.target; return target?.kind === 'conversation' ? target.nth : null }
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '一' })
+      expect(nth()).toBe(1)
+      const reply = daemon.reply
+      daemon.reply = (sessionId, text) => { conversations.wakeMe(chat.id, { after_minutes: 1, note: '再' }); reply(sessionId, text) }
+      clock += 60_000
+      await due()
+      expect(nth()).toBe(2)
+      schedules.userSeen(chat.id)
+      clock += 60_000
+      await due()
+      expect(nth()).toBe(1)
+      conversations.cancelWake(chat.id, schedules.wakes(chat.id)[0]!.id)
+      schedules.create({ kind: 'conversation', conversationId: chat.id, text: '用户约的' }, clock)
+      await due()
+      expect(nth()).toBe(1)
+    })
+
+    it("keeps no computer awake, unlike the user's own, and goes late once it wakes", async () => {
+      const chat = await chatIn('ask')
+      conversations.wakeMe(chat.id, { after_minutes: 5, note: '看 CI' })
+      expect(schedules.openCount()).toBe(0)
+      schedules.create({ kind: 'conversation', conversationId: chat.id, text: '用户约的' }, clock + 48 * HOUR)
+      expect(schedules.openCount()).toBe(1)
+      clock += 10 * HOUR
+      await due()
+      expect(userTexts(chat.id)).toEqual([wakeText('看 CI')])
+    })
+
+    it('leaves the conversation not done until it comes, and tells one called off with its agent let go', async () => {
+      const chat = await chatIn('ask')
+      expect(conversations.leftOpen(chat.id)).toBeNull()
+      const { wake } = conversations.wakeMe(chat.id, { after_minutes: 5, note: '看 CI' })
+      expect(conversations.leftOpen(chat.id)).toBe('wake')
+      await conversations.releaseIdle(Date.now() + 31 * 60_000)
+      expect(conversations.wakeCalledOff(chat.id)).toBe(false)
+      clock = Date.now() + 60_000
+      conversations.cancelWake(chat.id, wake.id)
+      expect(conversations.leftOpen(chat.id)).toBeNull()
+      expect(conversations.wakeCalledOff(chat.id)).toBe(true)
+    })
+
+    it('leaves one that allows everything so', async () => {
+      const chat = await chatIn('bypass')
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '继续' })
+      await conversations.releaseIdle(Date.now() + 31 * 60_000)
+      clock += 60_000
+      await due()
+      expect(lastMode()).toBe('bypassPermissions')
+      expect(userTexts(chat.id)).toEqual([wakeText('继续')])
+    })
+
+    it('holds five to a conversation, and takes another once one is cancelled', async () => {
+      const chat = await chatIn('ask')
+      const other = await conversations.create('claude', [])
+      const booked = [5, 4, 3, 2, 1].map((after_minutes) => conversations.wakeMe(chat.id, { after_minutes, note: String(after_minutes) }))
+      expect(booked.at(-1)!.waiting.map((each) => each.note)).toEqual(['1', '2', '3', '4', '5'])
+      expect(() => conversations.wakeMe(chat.id, { after_minutes: 6, note: '6' })).toThrow(expect.objectContaining({ reason: 'wake-limit', message: expect.stringContaining('先取消一个') }))
+      expect(() => conversations.cancelWake(other.id, booked[0]!.wake.id)).toThrow(expect.objectContaining({ reason: 'wake-not-found' }))
+      expect(conversations.cancelWake(chat.id, booked[0]!.wake.id).waiting).toHaveLength(4)
+      expect(run(booked[0]!.wake.id)).toMatchObject({ status: 'cancelled' })
+      expect(conversations.wakeMe(chat.id, { after_minutes: 6, note: '6' }).waiting).toHaveLength(5)
+      expect(() => conversations.wakeMe(other.id, { note: '没给时间' })).toThrow(expect.objectContaining({ reason: 'wake-time' }))
+    })
+
+    it('cancels them, and not what the user scheduled, once the conversation is put away or its task is over', async () => {
+      const chat = await chatIn('ask')
+      const own = schedules.create({ kind: 'conversation', conversationId: chat.id, text: '用户约的', wake: true }, clock + HOUR)
+      expect(own.target).not.toHaveProperty('wake')
+      const first = conversations.wakeMe(chat.id, { after_minutes: 20, note: '一' }).wake
+      schedules.conversationChanged(await conversations.setArchived(chat.id, true))
+      expect(run(first.id)).toMatchObject({ status: 'cancelled', error: 'wake-archived' })
+      expect(() => conversations.wakeMe(chat.id, { after_minutes: 20, note: '二' })).toThrow(expect.objectContaining({ reason: 'conversation-archived' }))
+      await conversations.setArchived(chat.id, false)
+      const second = conversations.wakeMe(chat.id, { after_minutes: 20, note: '二' }).wake
+      for (const status of ['running', 'review'] as const) {
+        schedules.taskChanged({ id: 'task-9', status, conversationId: chat.id })
+        expect(run(second.id)).toMatchObject({ status: 'waiting' })
+      }
+      schedules.taskChanged({ id: 'task-9', status: 'abandoned', conversationId: chat.id })
+      expect(run(second.id)).toMatchObject({ status: 'cancelled', error: 'task-finished' })
+      expect(run(own.id)).toMatchObject({ status: 'waiting' })
+      const third = conversations.wakeMe(chat.id, { after_minutes: 20, note: '三' }).wake
+      schedules.conversationDeleted(chat.id)
+      expect(run(third.id)).toMatchObject({ status: 'cancelled', error: 'conversation-not-found' })
+    })
+
+    it("leaves a question left for the user open, being no message of theirs", async () => {
+      const chat = await chatIn('ask')
+      const questions = new UserQuestions(database, { chats: conversations, ready: async () => {} })
+      conversations.setUserQuestions(questions)
+      conversations.askUser(chat.id, { questions: [{ question: '发到哪个分支？' }] })
+      conversations.wakeMe(chat.id, { after_minutes: 1, note: '看 CI' })
+      clock += 60_000
+      await due()
+      expect(userTexts(chat.id)).toEqual([wakeText('看 CI')])
+      expect(conversations.get(chat.id).userQuestion).toMatchObject({ title: '发到哪个分支？' })
+      await questions.stop()
+    })
+
+    it('takes no usage limit over: the stopped turn goes on once the quota is back', async () => {
+      const chat = await chatIn('ask')
+      const { wake } = conversations.wakeMe(chat.id, { after_minutes: 600, note: '晚点再看' })
+      limitTurns(1, clock + HOUR)
+      await conversations.send(chat.id, 'refactor the payments module')
+      await settle()
+      expect(run(wake.id)?.target).not.toHaveProperty('resumes')
+      expect(schedules.openFor(chat.id).map((each) => each.target.kind)).toEqual(['resume', 'conversation'])
+    })
+
+    it('tells its agent of the tool as it starts, only where it may', async () => {
+      await chatIn('ask')
+      const chat = await conversations.create('claude', [])
+      expect(JSON.stringify(daemon.spawns.at(-1))).toContain('wake_me 约一次叫醒')
+      expect(conversations.mayWake(chat.id)).toBe(true)
+      conversations.setHandedOutTask(() => true)
+      const handed = store.create('claude', root, [root], undefined, {}, tasks.create('T'))
+      expect(conversations.mayWake(handed.id)).toBe(false)
+      expect(() => conversations.wakeMe(handed.id, { after_minutes: 5, note: '看看' })).toThrow(expect.objectContaining({ reason: 'wake-unavailable' }))
+    })
+
+    it('says nothing of the tool where the user turned it off, and still wakes the chat for a pull request', async () => {
+      await chatIn('ask')
+      conversations.setToolsOff(['wakes'])
+      const chat = await conversations.create('claude', [])
+      expect(JSON.stringify(daemon.spawns.at(-1))).not.toContain('wake_me')
+      expect(conversations.mayWake(chat.id)).toBe(true)
     })
   })
 })

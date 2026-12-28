@@ -1,8 +1,10 @@
 import { z } from 'zod'
 import { ModelProviderId } from './model-provider-id'
 import { AttachmentId, MAX_CHAT_IMAGES } from './attachments'
+import { cronOccurrence, MAX_CRON_LENGTH, parseCron } from './cron'
+import { RoutinePrecheck } from './routine-precheck'
 import { ScheduledRun } from './schedule'
-import { AGENT_KINDS, MAX_TASK_REPOS } from './task'
+import { AGENT_KINDS, AgentKind, MAX_TASK_REPOS } from './task'
 
 // A routine sends its instructions unattended on a schedule, in a fresh or reused conversation.
 
@@ -13,6 +15,8 @@ const Time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)
 const Weekday = z.number().int().min(0).max(6)
 const HourlyMinute = z.number().int().min(0).max(59)
 
+export const CronExpression = z.string().max(MAX_CRON_LENGTH)
+
 export const RoutineSchedule = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('hourly'),
@@ -22,10 +26,16 @@ export const RoutineSchedule = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('daily'), time: Time }),
   z.object({ kind: z.literal('weekdays'), time: Time }),
   z.object({ kind: z.literal('weekly'), days: z.array(Weekday).min(1).max(7), time: Time }),
+  z.object({ kind: z.literal('cron'), expression: CronExpression }),
   // Only when the user starts it by hand.
   z.object({ kind: z.literal('manual') })
 ])
 export type RoutineSchedule = z.infer<typeof RoutineSchedule>
+
+export { MAX_CRON_LENGTH }
+export const CRON_PREVIEW_COUNT = 5
+export const CronPreview = z.object({ timeZone: z.string(), checkedAt: z.number(), times: z.array(z.number()).max(CRON_PREVIEW_COUNT) })
+export type CronPreview = z.infer<typeof CronPreview>
 
 // 'auto': whichever installed agent has quota when the run comes due.
 export const RoutineAgent = z.enum([...AGENT_KINDS, 'auto'])
@@ -56,6 +66,10 @@ const ProfileTarget = z.object({
   profileId: z.string().uuid(),
   into: z.enum(['new', 'home']),
   readOnly: z.boolean().optional(),
+  // Of a run with a conversation of its own (feature routine-home-notes): how it came out is noted in
+  // the agent's home conversation, where there is one then. Off where left out; an edit that leaves
+  // it out, as an older client's does, keeps it as it is.
+  noteHome: z.boolean().optional(),
   projectPaths: z.array(z.string().trim().min(1)).max(MAX_TASK_REPOS),
   text: z.string().trim().max(100000),
   images: z.array(AttachmentId).max(MAX_CHAT_IMAGES).optional()
@@ -63,6 +77,32 @@ const ProfileTarget = z.object({
 export type RoutineProfileTarget = z.infer<typeof ProfileTarget>
 export const RoutineTarget = z.discriminatedUnion('kind', [NewTarget, ProfileTarget])
 export type RoutineTarget = z.infer<typeof RoutineTarget>
+
+// What becomes of a run once its turn ends well (feature routine-handoff): its result goes on as a
+// task, in the routine's projects, given to a named agent or team to carry on with — a review's
+// findings handed to a developer that fixes them. autoStart: the task opens at once, unattended;
+// false keeps it pending for the user to start. A team's task cannot run unattended
+// (squad-schedule-unsupported), so a team handoff has no autoStart and always keeps the task.
+export const RoutineHandoff = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('agent'),
+    agent: AgentKind,
+    instruction: z.string().trim().max(10000).optional(),
+    autoStart: z.boolean().optional()
+  }),
+  z.object({
+    kind: z.literal('profile'),
+    profileId: z.string().uuid(),
+    instruction: z.string().trim().max(10000).optional(),
+    autoStart: z.boolean().optional()
+  }),
+  z.object({
+    kind: z.literal('squad'),
+    squadId: z.string().uuid(),
+    instruction: z.string().trim().max(10000).optional()
+  })
+])
+export type RoutineHandoff = z.infer<typeof RoutineHandoff>
 
 export const RoutineConversationMode = z.enum(['new', 'reuse'])
 export type RoutineConversationMode = z.infer<typeof RoutineConversationMode>
@@ -81,6 +121,7 @@ export const Routine = z.object({
   lastFiredAt: z.number().nullable(),
   // Runs that finished, or could not start, which the user has not looked at.
   unread: z.number().int().nonnegative(),
+  // The latest, but for those skipped for their precheck: they are in its history alone.
   lastRun: ScheduledRun.nullable(),
   // Why core paused it by itself (its runs kept failing, ROUTINE_PAUSED_BY_FAILURES, or the agent it
   // runs can no longer run); null or absent while it runs, or once the user paused or resumed it.
@@ -89,6 +130,12 @@ export const Routine = z.object({
   // The patrol the user turned on for the agent it runs (feature agent-patrol): how the switch on the
   // agent's page finds its routine again, whatever it has been renamed or changed to since.
   patrol: z.boolean().optional(),
+  // What a completed run is handed on to (feature routine-handoff): a task carrying its result to a
+  // named agent or team. null or absent: the run stands on its own.
+  handoff: RoutineHandoff.nullable().optional(),
+  // The command that decides whether a scheduled run goes at all (feature routine-precheck), run in
+  // the first of its projects; null or absent: every run goes.
+  precheck: RoutinePrecheck.nullable().optional(),
   createdAt: z.number(),
   updatedAt: z.number()
 })
@@ -98,7 +145,14 @@ export type Routine = z.infer<typeof Routine>
 export const RoutineSummary = Routine.pick({
   id: true, title: true, enabled: true, schedule: true, nextRunAt: true,
   conversationMode: true, conversationId: true, lastRun: true
-}).extend({ lastRun: ScheduledRun.omit({ result: true }).nullable() })
+}).extend({
+  lastRun: ScheduledRun.omit({ result: true }).nullable(),
+  // The saved agent it runs as, null for a bare agent's: a phone lists it on that agent's page
+  // without being sent what it is told to do. Older cores leave it out.
+  profileId: z.string().uuid().nullable().optional(),
+  // Its agent's patrol, which a phone names so; left out of any other, and by older cores.
+  patrol: Routine.shape.patrol
+})
 export type RoutineSummary = z.infer<typeof RoutineSummary>
 
 // Parsed one by one, so a routine a newer core describes differently drops alone.
@@ -110,7 +164,7 @@ export const RoutineList = z.array(z.unknown()).transform((routines) =>
 )
 
 // What the user may set; core keeps the rest.
-export const RoutineFields = Routine.pick({ title: true, schedule: true, target: true, enabled: true, conversationMode: true, patrol: true }).partial({ enabled: true })
+export const RoutineFields = Routine.pick({ title: true, schedule: true, target: true, enabled: true, conversationMode: true, patrol: true, handoff: true, precheck: true }).partial({ enabled: true })
 export type RoutineFields = z.infer<typeof RoutineFields>
 
 // Times are local to the machine core runs on, built only through the Date(y, m, d, h, mi)
@@ -142,7 +196,7 @@ function validHourly(every: number): boolean {
 // Every time the schedule names on the day `offset` days from `from`, ascending.
 function timesOn(schedule: RoutineSchedule, from: Date, offset: number): number[] {
   const day = (hour: number, minute: number) => new Date(from.getFullYear(), from.getMonth(), from.getDate() + offset, hour, minute, 0, 0).getTime()
-  if (schedule.kind === 'manual') return []
+  if (schedule.kind === 'manual' || schedule.kind === 'cron') return []
   if (schedule.kind === 'hourly') {
     const minute = schedule.minute ?? 0
     if (!validHourly(schedule.every) || !HourlyMinute.safeParse(minute).success) return []
@@ -159,6 +213,10 @@ function timesOn(schedule: RoutineSchedule, from: Date, offset: number): number[
 
 // The first time the schedule names strictly after `after`; null when it names none.
 export function nextOccurrence(schedule: RoutineSchedule, after: number): number | null {
+  if (schedule.kind === 'cron') {
+    const cron = parseCron(schedule.expression)
+    return cron ? cronOccurrence(cron, after, 1) : null
+  }
   const from = new Date(after)
   for (let offset = 0; offset <= DAYS_AHEAD; offset++) {
     const found = timesOn(schedule, from, offset).find((time) => time > after)
@@ -170,6 +228,10 @@ export function nextOccurrence(schedule: RoutineSchedule, after: number): number
 // The last time the schedule names at or before `at`: the one a machine that slept through
 // several makes up for.
 export function latestOccurrenceAtOrBefore(schedule: RoutineSchedule, at: number): number | null {
+  if (schedule.kind === 'cron') {
+    const cron = parseCron(schedule.expression)
+    return cron ? cronOccurrence(cron, at, -1) : null
+  }
   const from = new Date(at)
   for (let offset = 0; offset >= -DAYS_AHEAD; offset--) {
     const found = timesOn(schedule, from, offset).findLast((time) => time <= at)

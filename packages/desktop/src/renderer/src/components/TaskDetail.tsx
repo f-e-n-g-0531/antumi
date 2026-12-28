@@ -1,9 +1,10 @@
+import { PluginOriginPill } from './PluginOriginPill'
 import { SourceUpdatesPanel } from './SourceUpdatesPanel'
 import { SourceWritebackPanel } from './SourceWritebackPanel'
 import { localized, t, tr } from '../i18n'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { checkChangePrimary, checkEditProjects, shortTaskId, type Task } from '@antumi/protocol'
-import { selectConversation, selectTask, updateTask, useCore, useTaskCancelSupported } from '../core-store'
+import { selectConversation, selectTask, updateTask, useCore, useTaskCancelSupported, useHostKey } from '../core-store'
 import { dayAndTime } from '../labels'
 import { saveTaskText, unsavedTaskText, useTaskSaveState, type SaveState } from '../unsaved-edits'
 import { MarkdownEditor } from './MarkdownEditor'
@@ -13,6 +14,9 @@ import { ConversationSourceFix } from './SourceFixStatus'
 import { TaskChannelSourceCard } from './TaskChannelSourceCard'
 import { BoardCrumb } from './TaskBoard'
 import { TaskAlerts } from './TaskAlerts'
+import { RowHostMark } from './HostMark'
+import { OutOfReachNotice } from './OutOfReach'
+import { useOutOfReach } from '../host-links'
 import { TaskPlanCard } from './TaskPlanCard'
 import { TaskImages, useImageAdder } from './TaskImages'
 import { reopenTask, TaskStatusMenu, TaskSteps, TaskToolbar } from './TaskActions'
@@ -20,6 +24,7 @@ import { DependencyPicker, TaskDependents } from './DependencyPicker'
 import { ProjectPicker } from './ProjectPicker'
 import { TaskStarts } from './TaskStarts'
 import { TaskAutoRun } from './TaskAutoRun'
+import { PluginBadges } from './PluginBadges'
 
 // Drafts are local and saved on blur so a remote update never clobbers typing.
 function useDraft(value: string, save: (next: string) => void) {
@@ -51,23 +56,28 @@ function SaveIndicator({ taskId }: { taskId: string }) {
 function Lineage({ task, tasks }: { task: Task; tasks: Record<string, Task> }) {
   const link = (other: Task) => (
     <button type="button" className="link-button" onClick={() => selectTask(other.id)}>
-      「{other.title}」
+      {t('labels.quoted', { text: other.title })}
     </button>
   )
   const reopenable = useTaskCancelSupported()
   if (task.status === 'abandoned') {
     const successor = Object.values(tasks).find((other) => other.derivedFrom === task.id)
-    return (
-      <p className="lineage" data-abandoned="true">{tr('TaskDetail.cancelled', { value1: task.abandonReason ? `：${task.abandonReason}` : '', value2: successor
-          ? <>{tr('TaskDetail.continuedByThisWorktreeRemainsOnDisk', { value1: link(successor) })}</>
-          : reopenable && <button type="button" className="link-button" onClick={() => void reopenTask(task)}>{t('TaskActions.reopen')}</button> })}</p>
-    )
+    const reason = task.abandonReason
+    if (!successor && reopenable) {
+      const reopen = (children: ReactNode) => <button type="button" className="link-button" onClick={() => void reopenTask(task)}>{children}</button>
+      return <p className="lineage" data-abandoned="true">{reason ? tr('TaskDetail.cancelledBecauseReopen', { reason, link: reopen }) : tr('TaskDetail.cancelledReopen', { link: reopen })}</p>
+    }
+    const next = successor && tr('TaskDetail.continuedByThisWorktreeRemainsOnDisk', { value1: link(successor) })
+    return <p className="lineage" data-abandoned="true">{reason ? tr('TaskDetail.cancelledBecause', { reason, next }) : tr('TaskDetail.cancelled', { next })}</p>
   }
   const last = task.attempts.at(-1)
   if (last) {
     const branches = task.attempts.flatMap((attempt) => attempt.branches.map((kept) => kept.branch))
+    const previous = branches.length > 0 && tr('TaskDetail.previousChangesAreOnBranch', { value1: <span className="mono">{branches.join(t('labels.listSeparator'))}</span> })
     return (
-      <p className="lineage">{tr('TaskDetail.redoneTimes', { value1: task.attempts.length, value2: last.reason ? t('TaskDetail.lastReason', { value1: last.reason }) : '', value3: branches.length > 0 && <>{tr('TaskDetail.previousChangesAreOnBranch', { value1: <span className="mono">{branches.join('、')}</span> })}</> })}</p>
+      <p className="lineage">{last.reason
+        ? tr('TaskDetail.redoneTimesBecause', { count: task.attempts.length, reason: last.reason, previous })
+        : tr('TaskDetail.redoneTimes', { count: task.attempts.length, previous })}</p>
     )
   }
   const predecessor = task.derivedFrom ? tasks[task.derivedFrom] : undefined
@@ -75,7 +85,9 @@ function Lineage({ task, tasks }: { task: Task; tasks: Record<string, Task> }) {
     return null
   }
   return (
-    <p className="lineage">{tr('TaskDetail.redoneFromAbandoned', { value1: link(predecessor), value2: predecessor.abandonReason ? `：${predecessor.abandonReason}` : '' })}</p>
+    <p className="lineage">{predecessor.abandonReason
+      ? tr('TaskDetail.redoneFromAbandonedBecause', { task: link(predecessor), reason: predecessor.abandonReason })
+      : tr('TaskDetail.redoneFromAbandoned', { task: link(predecessor) })}</p>
   )
 }
 
@@ -88,11 +100,13 @@ export function TaskDetail({ taskId }: { taskId: string }) {
 }
 
 function TaskDetailBody({ task }: { task: Task }) {
+  const outOfReach = useOutOfReach() !== null
+  const host = useHostKey()
   const tasks = useCore((s) => s.tasks)
   // Text core has not confirmed yet wins over core's copy, so a failed save stays on screen.
   const title = useDraft(unsavedTaskText(task.id, 'title') ?? task.title, (next) => {
     if (next.trim()) {
-      saveTaskText(task.id, 'title', next.trim())
+      saveTaskText(host, task.id, 'title', next.trim())
     }
   })
   const dependents = Object.values(tasks).filter((other) => other.dependsOn.includes(task.id))
@@ -103,13 +117,17 @@ function TaskDetailBody({ task }: { task: Task }) {
       <header className="detail-header">
         <BoardCrumb />
         <span className="muted mono">{shortTaskId(task.id)}</span>
+        <RowHostMark />
         <TaskAlerts task={task} />
         <SourceLink source={task.source} />
+        {task.plugin && <PluginOriginPill pluginId={task.plugin} />}
+        <PluginBadges kind="task" id={task.id} />
         <SaveIndicator taskId={task.id} />
         <TaskToolbar task={task} view="detail" />
       </header>
+      <OutOfReachNotice />
 
-      <div className="task-detail-layout">
+      <div className="task-detail-layout" inert={outOfReach || undefined}>
         <div className="task-detail-heading">
           <input className="input title-input" {...title} maxLength={200} aria-label={t('ConversationList.title')} />
           <Lineage task={task} tasks={tasks} />
@@ -174,7 +192,7 @@ function TaskDetailBody({ task }: { task: Task }) {
           <MarkdownEditor
             className="task-detail-details"
             value={unsavedTaskText(task.id, 'details') ?? task.details}
-            onSave={(next) => saveTaskText(task.id, 'details', next)}
+            onSave={(next) => saveTaskText(host, task.id, 'details', next)}
             label={t('NewTaskDialog.taskDetails')}
             hint={t('TaskDetail.goalContextAcceptanceCriteriaImportantFilesMarkdownSupported')}
           />

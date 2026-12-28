@@ -51,11 +51,11 @@ Antumi 通过 ACP 接入 Antigravity，兼容 **agy 原生 ACP** 和 **独立 An
 
 在 设置 → 账号 中添加 Antigravity 账号，终端面板会显示授权进度，浏览器打开 Google 登录页。每个账号的 `GEMINI_HOME` 指向 `~/.antumi/agent-accounts/antigravity/<账号id>`，凭据独立保存；本机账号继续使用原有目录。
 
-账号共享全局配置、规则、技能和独立 ACP Server 的会话历史（`antigravity-acp/conversations`）。agy 原生 ACP 的 `antigravity-cli-acp/conversations` 按账号隔离，不跨账号共享 SQLite，也不与独立 ACP Server 混用；删除添加的账号前，历史会归档到本机 Gemini home 的 `antigravity-cli-acp/archived-conversations/<账号id>/`。Antumi 通过只读扫描统一展示活动账号及归档历史；跨后端通过摘要移交。设置中可重命名、重新登录、删除添加的账号。额度按账号分别读取，开启自动切换后可按额度读数选择其他有余额的账号。服务将额度不足作为普通回复文字时，不保证当轮自动重试。
+账号共享全局配置、规则、技能和独立 ACP Server 的会话历史（`antigravity-acp/conversations`）。agy 原生 ACP 的 `antigravity-cli-acp/conversations` 按账号隔离，不跨账号共享 SQLite，也不与独立 ACP Server 混用；删除添加的账号前，历史会归档到本机 Gemini home 的 `antigravity-cli-acp/archived-conversations/<账号id>/`。Antumi 通过只读扫描统一展示活动账号及归档历史；跨后端通过摘要移交。设置中可重命名、重新登录、删除添加的账号。本机账号不能删除，但可以退出登录（`accounts.signOut`）：只删 Antumi 让两个后端保存的 `antigravity-acp/acp_token.json`、`antigravity-cli-acp/antigravity-oauth-token` 和 `antigravity-acp-meta.json`，会话和设置不动；独立 `agy` 自己的登录不碰，原生 ACP 会继续沿用它，界面会提示到 `agy` 里退出。额度按账号分别读取，开启自动切换后可按额度读数选择其他有余额的账号。服务将额度不足作为普通回复文字时，不保证当轮自动重试。
 
 ## 权限模式
 
-Antumi 会根据当前运行时返回的 ACP `configOptions` 动态展示可用权限模式，不模拟后端原生不支持的通用模式。只读阶段（团队队长、只读成员、只读智能体及只读委派）锁定在 `default`（「逐项确认」）模式下运行，并由 Antumi 在 ACP 权限请求层自动拒绝所有文件编辑、删除和移动操作；命令执行仍按审批流逐项确认（不是操作系统沙箱）。
+Antumi 会根据当前运行时返回的 ACP `configOptions` 动态展示可用权限模式，不模拟后端原生不支持的通用模式。只读阶段（只读成员、只读智能体及只读委派）锁定在 `default`（「逐项确认」）模式下运行，并由 Antumi 在 ACP 权限请求层自动拒绝所有文件编辑、删除和移动操作；命令执行仍按审批流逐项确认（不是操作系统沙箱）。
 
 `agy` 原生 ACP（以 `agy` 1.5.17 实测为准）支持以下五种模式：
 
@@ -80,13 +80,13 @@ Antumi 会根据当前运行时返回的 ACP `configOptions` 动态展示可用�
 - `agy` 原生 ACP 的「全部放行」（`bypass`）通过官方启动参数 `--dangerously-skip-permissions` 实现，需经会话 `allowBypass` 显式授权，仅作用于当前子进程，不改写 `settings.json` 或其他账号配置。因为 `agy` 同一进程内切换 `mode` 不会撤销该启动参数，在回合空闲时进入或退出「全部放行」会自动重启 `agy` 进程并通过 `session/resume` 续接同一会话，确保退出后权限审批真实恢复。
 - `agy` 原生 ACP 运行时会按实际返回的 `configOptions` 动态展示 `default / accept-edits / auto / plan`；独立 ACP Server 不支持 `auto` 与 `plan`。
 - 跨后端继续历史会话时，若原会话保存的权限模式不被目标后端支持，会自动回退到「逐项确认」（`ask`）。
-- 两种后端均支持只读工作阶段（团队队长、只读成员与只读委派）：会话锁定在 `default` 模式，Antumi 自动拒绝文件写入类权限请求，命令仍走审批确认。群聊成员默认以「全部放行」运行（加成员时可改），靠讨论规则保持只读。
+- 两种后端均支持只读工作阶段（只读成员与只读委派）：会话锁定在 `default` 模式，Antumi 自动拒绝文件写入类权限请求，命令仍走审批确认。群聊成员默认以「全部放行」运行（加成员时可改），靠讨论规则保持只读。
 - 两种后端均支持无人值守的定时任务和例程。「稳妥」使用「自动接受编辑」，需要额外审批的命令由 Antumi 拒绝；「全部放行」使用对应后端的放行模式。
 - Antigravity 担任队长时，两种后端均默认「直接开始」。实测 `agy` 原生 ACP 1.5.21 在规划模式下写好实现计划后结束回合，未发送计划审批请求。
 
-## 用量额度
+## 额度
 
-两种后端均在 设置 → 用量额度和底部用量栏显示 Antigravity 的额度，复用同一账号的额度监控。检查不改写凭据；以下接口细节与独立 ACP Server 自己的 `/usage` 命令相同（1.4.1 的 `ccpa_client.retrieve_user_quota_summary`）：
+两种后端均在 设置 → 额度和底部用量栏显示 Antigravity 的额度，复用同一账号的额度监控。检查不改写凭据；以下接口细节与独立 ACP Server 自己的 `/usage` 命令相同（1.4.1 的 `ccpa_client.retrieve_user_quota_summary`）：
 
 - 凭据文件里没有访问令牌，只有 `refresh_token`、OAuth client 和登录时解析出的 `project_id`。Antumi 用它向 Google 换一个访问令牌，只保存在内存里，提前一分钟过期，从不改写凭据文件。
 - 向 `v1internal:retrieveUserQuotaSummary` POST `{"project": project_id}`，先请求 `daily-cloudcode-pa`，失败再请求 `cloudcode-pa`。服务按账号是否走 Cloud 条款选其中一个，但选择结果不保存。User-Agent 与服务发出的格式相同，`host_path` 是 `antumi/1`。
@@ -105,14 +105,18 @@ Antumi 会根据当前运行时返回的 ACP `configOptions` 动态展示可用�
 
 ## 模型服务商（Gemini API）
 
-在「设置 → 模型服务商」中填写 Gemini API 地址后，Antigravity 会话可直接走自定义 Gemini 服务或兼容中转站（需要本机安装 `agy`，服务商会话始终使用 `agy-cli` 后端）：
+在「设置 → 模型服务商」中填写 Gemini API 地址后，Antigravity 会话可直接走自定义 Gemini 服务或兼容中转站（需要本机安装 `agy`，模型服务商会话始终使用 `agy-cli` 后端）：
 
 - **地址与鉴权**：可填根地址（如 `https://generativelanguage.googleapis.com`）或带 `/v1`、`/v1beta`、`/models` 后缀的地址，Antumi 自动归一化；支持 `x-goog-api-key`（默认）和 `Authorization: Bearer` 两种鉴权方式，并支持「跟随 Antigravity 代理」或「直连（绕过代理）」。
-- **本地兼容转发（`gemini-relay`）**：每个服务商阶段由 daemon 启动独立的回环转发进程（仅监听 `127.0.0.1` 随机端口并校验每阶段随机 Token），`agy` 与用户 MCP 服务器不接触真实上游密钥；core 或桌面端重启不会打断正在进行的会话。转发层同时负责：
+- **本地兼容转发（`gemini-relay`）**：每个模型服务商阶段由 daemon 启动独立的回环转发进程（仅监听 `127.0.0.1` 随机端口并校验每阶段随机 Token），`agy` 与用户 MCP 服务器不接触真实上游密钥；core 或桌面端重启不会打断正在进行的会话。转发层同时负责：
   - 按配置附加鉴权头、自定义请求头与代理策略；
   - 将 `agy 1.5.22` 工具回传中 `functionResponse` 错标为 `role: "model"` 的轮次修正为 `role: "user"`，避免兼容中转站忽略工具结果导致循环调用；
   - 流式过滤上游 SSE 注释保活行（如 `: PING`），避免 `google-genai-sdk` 报 `invalid stream chunk`。
-- **模型 ID 与权限模式边界**：`agy acp --stdio` 在 `gemini-api-key` 模式下目前只接受其内置的 Gemini 模型 ID（如 `gemini-4-neon`、`gemini-4-carbon`、`gemini-3.8-flash`、`gemini-3.1-pro` 等），且不开放 `auto`（「自动判断」）模式，服务商会话仅提供 `ask` / `acceptEdits` / `plan` / `bypass`。
+- **模型 ID 与权限模式边界**：`agy acp --stdio` 在 `gemini-api-key` 模式下目前只接受其内置的 Gemini 模型 ID（如 `gemini-4-neon`、`gemini-4-carbon`、`gemini-3.8-flash`、`gemini-3.1-pro` 等），且不开放 `auto`（「自动判断」）模式，模型服务商会话仅提供 `ask` / `acceptEdits` / `plan` / `bypass`。
+
+## 工具预算
+
+Antigravity 给所有 MCP 服务器的工具定义共用一份预算（约 2 万 token），超了会静默丢掉最大的几个工具，Agent 也不会说。Antumi 自己的工具表因此保持精简，管理类工具默认关闭；还接了别的 MCP 服务器、工具不够用时，可以在 设置 → 运行与权限 → 内置工具 关掉用不上的组（终端、Pull Request、内置浏览器等），从下次启动起生效。见 [ARCHITECTURE.md](ARCHITECTURE.md)「Antumi 工具的开关与体积」。
 
 ## 已知边界
 

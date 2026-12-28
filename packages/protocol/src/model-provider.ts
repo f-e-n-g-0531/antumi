@@ -15,7 +15,7 @@ export type ProviderWire = z.infer<typeof ProviderWire>
 export { ModelProviderId }
 
 export const MODEL_PROVIDER_PRESET_IDS = [
-  'volcengine-agent-plan', 'volcengine-coding-plan', 'zhipu-glm-coding', 'zai-glm-coding', 'kimi-code', 'minimax-cn', 'minimax', 'bailian-token-plan', 'deepseek'
+  'volcengine-agent-plan', 'volcengine-coding-plan', 'zhipu-glm-coding', 'zai-glm-coding', 'kimi-code', 'minimax-cn', 'minimax', 'bailian-token-plan', 'deepseek', 'opencode-go'
 ] as const
 export const ModelProviderPresetId = z.enum(MODEL_PROVIDER_PRESET_IDS)
 export type ModelProviderPresetId = z.infer<typeof ModelProviderPresetId>
@@ -95,6 +95,7 @@ export const ProviderModel = z.object({
   maxOutput: z.number().int().positive().nullable(),
   efforts: z.array(z.string().min(1).max(40)).max(10),
   reasoningSummaries: z.boolean().optional(),
+  fast: z.boolean().optional(),
   images: z.boolean().optional()
 })
 export type ProviderModel = z.infer<typeof ProviderModel>
@@ -106,7 +107,7 @@ export function sameModels(models: readonly ProviderModel[], others: readonly Pr
     const other = others[index]
     return other !== undefined && model.id === other.id && model.label === other.label && model.contextWindow === other.contextWindow && model.maxOutput === other.maxOutput
       && model.efforts.join('\n') === other.efforts.join('\n') && (model.reasoningSummaries ?? false) === (other.reasoningSummaries ?? false)
-      && (model.images ?? false) === (other.images ?? false)
+      && (model.fast ?? false) === (other.fast ?? false) && (model.images ?? false) === (other.images ?? false)
   })
 }
 
@@ -157,6 +158,7 @@ export const ModelProvider = z.object({
   modelsFromPreset: z.boolean().optional(),
   // Older cores leave these out: no headers, small jobs on the provider.
   headers: ProviderHeaders.optional(),
+  codexWebSocket: z.boolean().optional(),
   smallJobs: ProviderSmallJobs.optional(),
   hasKey: z.boolean(),
   revision: z.number().int().nonnegative(),
@@ -188,6 +190,7 @@ export const ModelProviderInput = z.object({
   apiKey: z.string().trim().min(1).max(4096).nullable(),
   // Left out (an older client), what was saved stays.
   headers: ProviderHeaders.optional(),
+  codexWebSocket: z.boolean().optional(),
   smallJobs: ProviderSmallJobs.optional()
 })
 export type ModelProviderInput = z.infer<typeof ModelProviderInput>
@@ -274,6 +277,7 @@ export const ProviderRoute = z.object({
   smallModel: z.string(),
   // Absent on stages that ran before them: no headers, small jobs on the provider.
   headers: ProviderHeaders.optional(),
+  codexWebSocket: z.boolean().optional(),
   smallJobs: ProviderSmallJobs.optional()
 })
 export type ProviderRoute = z.infer<typeof ProviderRoute>

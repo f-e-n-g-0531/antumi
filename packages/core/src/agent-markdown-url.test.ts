@@ -1,0 +1,87 @@
+import { describe, expect, it } from 'vitest'
+import { fetchAgentMarkdown, rawMarkdownUrl } from './agent-markdown-url'
+
+const reply = (body: ConstructorParameters<typeof Response>[0], init: ResponseInit = {}) => new Response(body, init)
+const fake = (response: Response): typeof fetch => async () => response
+
+describe('rawMarkdownUrl', () => {
+  it('rewrites file pages to raw links', () => {
+    expect(rawMarkdownUrl('https://github.com/o/r/blob/main/agents/a.md').href).toBe('https://raw.githubusercontent.com/o/r/main/agents/a.md')
+    expect(rawMarkdownUrl('https://gitee.com/o/r/blob/master/a.md').href).toBe('https://gitee.com/o/r/raw/master/a.md')
+    expect(rawMarkdownUrl('https://gitlab.com/g/s/r/-/blob/main/a.md').href).toBe('https://gitlab.com/g/s/r/-/raw/main/a.md')
+  })
+  it('keeps other https links', () => {
+    expect(rawMarkdownUrl('https://raw.githubusercontent.com/o/r/main/a.md').href).toBe('https://raw.githubusercontent.com/o/r/main/a.md')
+    expect(rawMarkdownUrl('https://example.com/a.md').href).toBe('https://example.com/a.md')
+  })
+  it('rejects non-https and non-file links', () => {
+    expect(() => rawMarkdownUrl('http://example.com/a.md')).toThrow(expect.objectContaining({ reason: 'markdown-url-invalid' }))
+    expect(() => rawMarkdownUrl('javascript:alert(1)')).toThrow(expect.objectContaining({ reason: 'markdown-url-invalid' }))
+    expect(() => rawMarkdownUrl('nope')).toThrow(expect.objectContaining({ reason: 'markdown-url-invalid' }))
+    expect(() => rawMarkdownUrl('https://github.com/o/r/tree/main/agents')).toThrow(expect.objectContaining({ reason: 'markdown-url-not-file' }))
+    expect(() => rawMarkdownUrl('https://github.com/o/r')).toThrow(expect.objectContaining({ reason: 'markdown-url-not-file' }))
+  })
+})
+
+describe('fetchAgentMarkdown', () => {
+  it('returns the text, file name and fetched url', async () => {
+    const result = await fetchAgentMarkdown('https://github.com/o/r/blob/main/a%20b.md', fake(reply('---\nname: x\n---\nhi')))
+    expect(result).toEqual({ text: '---\nname: x\n---\nhi', name: 'a b.md', url: 'https://raw.githubusercontent.com/o/r/main/a%20b.md' })
+  })
+  it('rejects an HTTP error', async () => {
+    await expect(fetchAgentMarkdown('https://example.com/a.md', fake(reply('no', { status: 404 })))).rejects.toMatchObject({ reason: 'markdown-url-failed', message: 'HTTP 404' })
+  })
+  it('stops reading past the cap', async () => {
+    let pulled = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++
+        controller.enqueue(new Uint8Array(64 * 1024).fill(97))
+      }
+    })
+    await expect(fetchAgentMarkdown('https://example.com/a.md', fake(reply(body)))).rejects.toMatchObject({ reason: 'markdown-url-too-large' })
+    expect(pulled).toBeLessThan(10)
+  })
+  it('rejects a body with NUL bytes', async () => {
+    await expect(fetchAgentMarkdown('https://example.com/a.md', fake(reply(new Uint8Array([97, 0, 98]))))).rejects.toMatchObject({ reason: 'markdown-url-not-text' })
+  })
+  describe('a redirect', () => {
+    const redirecting = (hops: Record<string, string>): { seen: string[]; fetch: typeof fetch } => {
+      const seen: string[] = []
+      return { seen, fetch: async (input) => {
+        const url = String(input)
+        seen.push(url)
+        const to = hops[url]
+        return to === undefined ? reply('hi') : reply(null, { status: 302, headers: { location: to } })
+      } }
+    }
+    const hosts: Record<string, string[]> = { 'cdn.example.com': ['93.184.216.34'], 'fake.example.com': ['198.18.0.7'], 'inside.example.com': ['93.184.216.34', '10.0.0.5'] }
+    const resolve = async (host: string) => hosts[host] ?? []
+
+    it('is followed to a public address, relative ones too', async () => {
+      const web = redirecting({ 'https://example.com/a.md': '/b.md', 'https://example.com/b.md': 'https://cdn.example.com/c.md', 'https://cdn.example.com/c.md': 'https://fake.example.com/d.md' })
+      expect(await fetchAgentMarkdown('https://example.com/a.md', web.fetch, resolve)).toEqual({ text: 'hi', name: 'd.md', url: 'https://fake.example.com/d.md' })
+    })
+    it.each([
+      ['http://cdn.example.com/a.md', 'markdown-url-invalid'],
+      ['https://127.0.0.1:8443/a.md', 'markdown-url-failed'],
+      ['https://[::1]/a.md', 'markdown-url-failed'],
+      ['https://198.18.0.7/a.md', 'markdown-url-failed'],
+      ['https://inside.example.com/a.md', 'markdown-url-failed'],
+      ['https://unknown.example.com/a.md', 'markdown-url-failed']
+    ])('is refused to %s before anything is asked there', async (to, reason) => {
+      const web = redirecting({ 'https://example.com/a.md': to })
+      await expect(fetchAgentMarkdown('https://example.com/a.md', web.fetch, resolve)).rejects.toMatchObject({ reason })
+      expect(web.seen).toEqual(['https://example.com/a.md'])
+    })
+    it('ends after a few', async () => {
+      const web = redirecting({ 'https://example.com/a.md': 'https://example.com/a.md' })
+      await expect(fetchAgentMarkdown('https://example.com/a.md', web.fetch, resolve)).rejects.toMatchObject({ reason: 'markdown-url-failed' })
+      expect(web.seen).toHaveLength(6)
+    })
+  })
+  it('reports a network error', async () => {
+    const failing: typeof fetch = async () => { throw new Error('ECONNRESET') }
+    await expect(fetchAgentMarkdown('https://example.com/a.md', failing)).rejects.toMatchObject({ reason: 'markdown-url-failed', message: 'ECONNRESET' })
+  })
+})

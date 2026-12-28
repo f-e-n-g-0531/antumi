@@ -1,9 +1,10 @@
 import { SupportActions } from './ContactAuthor'
-import { getLocale, localized, t, tr } from '../i18n'
+import { getLanguage, localized, t, tr } from '../i18n'
 import { useEffect, useRef, useState, type ReactNode, type MouseEvent } from 'react'
 import type { GitAction, GitBranch, GitCommit, GitComparison, GitDetail, GitHistory, GitResult, GitStatus, GitTag, GitTarget } from '@antumi/protocol'
 import { checkGitOperation, gitTargetKey, RpcError, trackedBranch } from '@antumi/protocol'
-import { perform, openGit, openTerminal, useCore } from '../core-store'
+import { openTerminal, useCore, useHostKey, usePerform } from '../core-store'
+import { openGit } from '../window-store'
 import { gitGraph } from '../git-graph'
 import { commitRefs } from '../git-refs'
 import { GitBranchTree } from './GitBranchTree'
@@ -15,6 +16,7 @@ import { CommitMessageButton } from './CommitMessageButton'
 import { commitSubject, commitWithWrittenMessage, useCanWriteCommitMessage, useWritingCommit } from '../written-commits'
 import { GitRefLabel, GitRefName } from './GitRefLabel'
 import { ContextMenu, MenuItem, menuPoint, MenuRadioItem, MenuSubmenu, type MenuPoint } from './ContextMenu'
+import { NamedTitle } from './HostPicker'
 import { FileDiffView, FileList, useFocusCount } from './Inspector'
 import { createDiffFileNavigation, groupCommitFiles, orderedCommitFiles } from '../diff-file-navigation'
 import { BranchIcon, CheckIcon, ClockIcon, CloseIcon, CherryPickIcon, CommitIcon, CompareIcon, ContinueIcon, CopyIcon, FetchIcon, LinkIcon, MergeIcon, PencilIcon, PlusIcon, PushIcon, RebaseIcon, RevertIcon, StarIcon, TagIcon, TrashIcon, UpdateIcon } from './icons'
@@ -25,7 +27,8 @@ import { describeGitAction, handGitProblemToAgent } from '../git-handoff'
 import { setPreference, usePreferences } from '../preferences'
 import { CopyButton } from './CopyButton'
 import { projectName } from './ProjectPicker'
-import { dockGitWithNavigation, thisPanelKind } from '../panel-window-page'
+import { thisPanelKind } from '../panel-window-kind'
+import { dockGitWithNavigation } from '../panel-window-page'
 
 function ReadState({ error, retry, children }: { error: string | null; retry: () => void; children?: ReactNode }) {
   return error ? <p className="git-message" role="alert">{error}<SupportActions error={error} /> <button className="button" onClick={retry}>{t('ChatContextMenu.retry')}</button></p> : <>{children}</>
@@ -48,6 +51,8 @@ type DialogKind = 'create' | 'tag' | 'detach' | 'rename' | 'delete' | 'push' | '
 type DialogChoice = { kind: DialogKind; branch?: GitBranch; commit?: GitCommit; source?: GitTag; from?: string }
 
 export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: GitTarget; updatedAt?: number; refresh?: number }) {
+  const host = useHostKey()
+  const perform = usePerform()
   const rpc = useCore((s) => s.rpc)
   const revision = useCore((s) => s.gitRevision)
   const focus = useFocusCount()
@@ -117,8 +122,8 @@ export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: 
   }))
   // The dialog is gone by then: the agent writes the message, and the commit follows behind it.
   const commitWritten = async (push: boolean) => {
-    const done = await commitWithWrittenMessage(target, async (message) => (await run({ kind: 'commit', message, push })) || null)
-    if (done) setNote({ message: t('GitInspector.committed', { value1: commitSubject(done.message), value2: push ? t('GitInspector.andPushed') : '' }) })
+    const done = await commitWithWrittenMessage(host, target, async (message) => (await run({ kind: 'commit', message, push })) || null)
+    if (done) setNote({ message: t('GitInspector.committed', { value1: commitSubject(done.message), pushed: push ? 'yes' : 'no' }) })
   }
   const updateSupported = rpc?.features.includes('git-update') ?? false
   // As IntelliJ's Update: the branch checked out asks how once it has diverged; any other just fast-forwards.
@@ -237,7 +242,7 @@ export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: 
           ? <button className="button" disabled={!currentBranch?.upstream || !can({ kind: 'update', ref: currentBranch.ref })} onClick={() => { if (currentBranch) update(currentBranch) }}><UpdateIcon />Update</button>
           : <button className="button" disabled={!can({ kind: 'pull' }) || !status.branch || !status.upstream || status.changes > 0} onClick={() => void run({ kind: 'pull' })}><UpdateIcon />Pull</button>}
         <button className="button" disabled={!can({ kind: 'push' }) || !status.branch || !status.remotes.length} onClick={() => (pushTargetSupported ? openPush() : setDialog({ kind: 'push' }))}><PushIcon />Push</button>
-        {target.kind !== 'project' && rpc?.features.includes('git-projects') && <button className="button ghost" onClick={() => openGit(status.directory)}>{t('GitPage.openInGit')}</button>}
+        {target.kind !== 'project' && rpc?.features.includes('git-projects') && <button className="button ghost" onClick={() => openGit(host, status.directory)}>{t('GitPage.openInGit')}</button>}
         <button className="button" disabled={!can({ kind: 'commit', message: 'commit', push: false }) || !status.branch || (!status.changes && !(amendSupported && status.head))} onClick={() => setDialog({ kind: 'commit' })}><CommitIcon />Commit</button>
         {status.readOnly && <span className="git-toolbar-note muted" role="status">{t('GitPage.planningReadOnly')}</span>}
         {status.taskId && target.kind === 'project' && <span className="git-toolbar-note muted">{t('GitPage.taskBound')}</span>}
@@ -255,10 +260,10 @@ export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: 
         {status.conflicts.map((file) => <ConflictRow key={file} target={target} directory={status.directory} file={file} disabled={disabled} resolve={() => void run({ kind: 'resolve', file })} />)}
         <div className="git-toolbar">
           <button className="button" onClick={async () => {
-            const terminal = await openTerminal(status.directory)
-            if (terminal && thisPanelKind() === 'git') dockGitWithNavigation({ type: 'terminal', id: terminal.id })
+            const terminal = await openTerminal(host, status.directory)
+            if (terminal && thisPanelKind() === 'git') dockGitWithNavigation(host, { type: 'terminal', id: terminal.id })
           }}>{t('GitInspector.openTerminal')}</button>
-          {status.conflicts.length > 0 && <button className="button" data-tooltip={t('GitHandoff.handOffHint')} onClick={() => void handGitProblemToAgent({ operation: status.rebase ? 'rebase' : status.picking ?? 'merge', message: null, conflicts: status.conflicts }, { directory: status.directory, branch: status.branch })}>{t('GitHandoff.handOff')}</button>}
+          {status.conflicts.length > 0 && <button className="button" data-tooltip={t('GitHandoff.handOffHint')} onClick={() => void handGitProblemToAgent(host, { operation: status.rebase ? 'rebase' : status.picking ?? 'merge', message: null, conflicts: status.conflicts }, { directory: status.directory, branch: status.branch })}>{t('GitHandoff.handOff')}</button>}
           {(status.operation === 'merge' || status.rebase || status.picking) && <>
             <button className="button" disabled={disabled || status.conflicts.length > 0} onClick={() => void run({ kind: 'continue' })}><ContinueIcon />{status.rebase ? t('GitInspector.continueRebase') : status.picking === 'cherry-pick' ? t('GitPage.finishPick') : status.picking === 'revert' ? t('GitPage.finishRevert') : t('GitInspector.finishMerge')}</button>
             <button className="button" disabled={disabled} onClick={() => setDialog({ kind: 'abort' })}><CloseIcon />{status.rebase ? t('GitInspector.abortRebase') : status.picking === 'cherry-pick' ? t('GitPage.abortPick') : status.picking === 'revert' ? t('GitPage.abortRevert') : t('GitInspector.abortMerge')}</button>
@@ -275,7 +280,7 @@ export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: 
         </div>
         <div className="git-details">
           <button className="button git-detail-back" onClick={() => setDetailView(false)}>{t('GitInspector.backToHistory')}</button>
-          {comparison ? <Comparison key={comparison} target={target} gitRef={comparison} what={status.tags?.some((entry) => entry.ref === comparison) ? t('GitPage.tags') : status.branches.some((entry) => entry.ref === comparison) ? t('GitInspector.branches_1030') : t('GitInspector.commit')} direct={direct} setDirect={setDirect} refreshKey={refreshKey} retry={retry} />
+          {comparison ? <Comparison key={comparison} target={target} gitRef={comparison} kind={status.tags?.some((entry) => entry.ref === comparison) ? 'tag' : status.branches.some((entry) => entry.ref === comparison) ? 'branch' : 'commit'} direct={direct} setDirect={setDirect} refreshKey={refreshKey} retry={retry} />
             : selectedCommit ? <CommitDetail key={selectedCommit} target={target} sha={selectedCommit} refreshKey={refreshKey} retry={retry} /> : <p className="git-message muted">{t('GitInspector.selectACommitToViewItsMessageFiles')}</p>}
         </div>
       </GitLayout>
@@ -292,11 +297,12 @@ export function GitRepository({ target, updatedAt = 0, refresh = 0 }: { target: 
 }
 
 function ConflictRow({ target, directory, file, disabled, resolve }: { target: GitTarget; directory: string; file: string; disabled: boolean; resolve: () => void }) {
+  const host = useHostKey()
   const conversationId = useCore((s) => target.kind === 'conversation' ? target.id : target.kind === 'task' ? s.tasks[target.id]?.conversationId ?? '' : '')
   const resolved = { path: `${directory.replace(/[\\/]$/, '')}/${file}`, root: directory, relative: file, kind: 'file' as const }
   return <div className="git-conflict-row"><span className="mono" title={file}>{file}</span>
-    {conversationId && <button className="button" onClick={() => showResolvedFile({ conversationId, roots: [directory] }, resolved, null)}>{t('chatTools.preview')}</button>}
-    <button className="button" onClick={() => void openResolvedFile(resolved)}>{t('ChatBrowserCard.open')}</button>
+    {conversationId && <button className="button" onClick={() => showResolvedFile(host, { conversationId, roots: [directory] }, resolved, null)}>{t('chatTools.preview')}</button>}
+    <button className="button" onClick={() => void openResolvedFile(host, resolved)}>{t('ChatBrowserCard.open')}</button>
     <button className="button" disabled={disabled} onClick={resolve}>{t('GitInspector.markResolved')}</button>
   </div>
 }
@@ -336,11 +342,11 @@ function History({ target, gitRef, query, refreshKey, remotes, selected, pick, a
           event.preventDefault(); const bounds = event.currentTarget.getBoundingClientRect(); setMenu({ commit, at: { x: bounds.left, y: bounds.bottom } })
         }
       }}
-      title={`${commit.sha}\n${commit.subject}\n${commit.author} · ${new Date(commit.date).toLocaleString(getLocale())}`}>
+      title={`${commit.sha}\n${commit.subject}\n${commit.author} · ${new Date(commit.date).toLocaleString(getLanguage())}`}>
       {/* Each row as wide as its own lanes, as IDEA's log: a busy stretch does not push every subject right. */}
       <svg className="git-graph" width={Math.max(16, graph[index]?.width ?? 0)} height="32" aria-hidden="true">{graph[index]?.paths.map((path, i) => <path key={i} d={path.d} data-color={path.color} />)}<circle cx={8 + (graph[index]?.lane ?? 0) * 12} cy="16" r="3" data-color={graph[index]?.color} /></svg>
       <span className="git-commit-subject"><GitRefLabel refs={commitRefs(commit.refs, remotes)} />{commit.subject}</span>
-      <span className="git-commit-author muted" title={commit.author}>{commit.author}</span><time className="git-commit-date muted" dateTime={commit.date} title={new Date(commit.date).toLocaleString(getLocale())}>{new Date(commit.date).toLocaleDateString(getLocale())}</time>
+      <span className="git-commit-author muted" title={commit.author}>{commit.author}</span><time className="git-commit-date muted" dateTime={commit.date} title={new Date(commit.date).toLocaleString(getLanguage())}>{new Date(commit.date).toLocaleDateString(getLanguage())}</time>
     </button>)}
     {!busy && history?.commits.length === 0 && <p className="git-message muted">{t('GitInspector.noMatchingCommits')}</p>}
     {busy && <p className="git-message muted">{t('GitInspector.loadingHistory')}</p>}
@@ -401,7 +407,7 @@ function CommitDetail({ target, sha, refreshKey, retry }: { target: GitTarget; s
   const detailNavigation = file ? createDiffFileNavigation(detailFiles, detailFiles.indexOf(file), setFile) : null
   return <ReadState error={result?.error ?? null} retry={retry}>
     {!detail ? <p className="git-message muted">{t('GitInspector.loadingCommit')}</p> : <>
-      <div className="git-detail-meta"><CopyButton text={sha} label={t('GitInspector.copyFullSha')}><span className="mono">{sha.slice(0, 8)}</span></CopyButton><span>{detail.commit.author}</span><time>{new Date(detail.commit.date).toLocaleString(getLocale())}</time></div>
+      <div className="git-detail-meta"><CopyButton text={sha} label={t('GitInspector.copyFullSha')}><span className="mono">{sha.slice(0, 8)}</span></CopyButton><span>{detail.commit.author}</span><time>{new Date(detail.commit.date).toLocaleString(getLanguage())}</time></div>
       <CommitMessage message={detail.message} />
       <CommitBranches target={target} sha={sha} refreshKey={refreshKey} />
       {detail.commit.parents.length > 1 && <div className="git-parent">{tr('GitInspector.compareParentCommit', { value1: <ChatPicker label={t('GitInspector.compareParentCommit_1053')} value={detail.parent ?? ''} placeholder={t('GitInspector.parent1')} placement="below"
@@ -418,7 +424,7 @@ function CommitFiles({ files, select }: { files: GitDetail['files']; select: (fi
   return <div className="git-commit-files">{folders.map(([folder, entries]) => folder ? <details key={folder} open><summary title={folder}>{folder} · {entries.length}</summary><FileList files={entries} onOpen={select} /></details> : <FileList key="root" files={entries} onOpen={select} />)}{!files.length && <p className="git-message muted">{t('GitInspector.noFileChanges')}</p>}</div>
 }
 
-function Comparison({ target, gitRef, what, direct, setDirect, refreshKey, retry }: { target: GitTarget; gitRef: string; what: string; direct: boolean; setDirect: (value: boolean) => void; refreshKey: string; retry: () => void }) {
+function Comparison({ target, gitRef, kind, direct, setDirect, refreshKey, retry }: { target: GitTarget; gitRef: string; kind: 'tag' | 'branch' | 'commit'; direct: boolean; setDirect: (value: boolean) => void; refreshKey: string; retry: () => void }) {
   const rpc = useCore((s) => s.rpc)
   const [file, setFile] = useState<string | null>(null)
   const key = `${gitRef}:${direct}:${refreshKey}`
@@ -429,13 +435,14 @@ function Comparison({ target, gitRef, what, direct, setDirect, refreshKey, retry
   const comparison = result?.data
   const comparisonFiles = comparison ? orderedCommitFiles(comparison.files) : []
   const comparisonNavigation = file ? createDiffFileNavigation(comparisonFiles, comparisonFiles.indexOf(file), setFile) : null
+  const range = comparison && <span className="mono">{comparison.base.slice(0, 8)} → {comparison.target.slice(0, 8)}</span>
   return <>
     <label className="git-parent">{tr('GitInspector.compareEndpointsDirectly', { value1: <input type="checkbox" checked={direct} onChange={(event) => { setDirect(event.target.checked); setFile(null) }} /> })}</label>
     <ReadState error={result?.error ?? null} retry={retry}>
       {!comparison ? <p className="git-message muted">{t('GitInspector.comparing')}</p> : <>
-        <p className="git-message">{tr('GitInspector.currentBranchHasUniqueCommitsSelectedHasUnique', { value1: comparison.ahead, what: what, value3: comparison.behind })}</p>
-        <p className="git-message muted">{direct ? t('GitInspector.bothEndpoints') : t('GitInspector.commonAncestorToSelected', { what: what })}：<span className="mono">{comparison.base.slice(0, 8)} → {comparison.target.slice(0, 8)}</span></p>
-        <div className="git-comparison-commits">{comparison.commits.map((commit) => <div key={commit.sha}><span className="git-branch-badge">{commit.side === 'current' ? t('GitInspector.currentBranch') : t('GitInspector.selected', { what: what })}</span> <span className="mono muted">{commit.sha.slice(0, 8)}</span> {commit.subject}</div>)}{comparison.commits.length >= 100 && <p className="muted">{t('GitInspector.onlyTheFirst100CommitsAreShownOpen')}</p>}</div>
+        <p className="git-message">{t('GitInspector.currentBranchHasUniqueCommitsSelectedHasUnique', { value1: comparison.ahead, kind, value3: comparison.behind })}</p>
+        <p className="git-message muted">{direct ? tr('GitInspector.bothEndpoints', { range }) : tr('GitInspector.commonAncestorToSelected', { kind, range })}</p>
+        <div className="git-comparison-commits">{comparison.commits.map((commit) => <div key={commit.sha}><span className="git-branch-badge">{commit.side === 'current' ? t('GitInspector.currentBranch') : t('GitInspector.selected', { kind })}</span> <span className="mono muted">{commit.sha.slice(0, 8)}</span> {commit.subject}</div>)}{comparison.commits.length >= 100 && <p className="muted">{t('GitInspector.onlyTheFirst100CommitsAreShownOpen')}</p>}</div>
         <CommitFiles files={comparison.files} select={setFile} />
         {file && rpc && <FileDiffView file={file} loadKey={`${key}:${file}`} commentKey={`git:${gitTargetKey(target)}\0${target.project}\0${comparison.base}..${comparison.target}\0${file}`} load={() => rpc.call('git.diff', { ...target, sha: comparison.target, base: comparison.base, file })} onBack={() => setFile(null)} navigation={comparisonNavigation} />}
       </>}
@@ -453,6 +460,8 @@ function resultNote(action: GitAction, result: GitResult, rebasing: boolean): st
   return result.stash === 'kept' ? `${done} ${t('GitInspector.stashKept', { branch: branch || 'HEAD' })}` : done
 }
 function ActionDialog({ choice, target, status, busy, run, commitWritten, close }: { choice: DialogChoice; target: GitTarget; status: GitStatus; busy: boolean; run: (action: GitAction) => Promise<boolean>; commitWritten: (push: boolean) => void; close: () => void }) {
+  const host = useHostKey()
+  const perform = usePerform()
   useOccludesBrowser()
   const dialog = useRef<HTMLDialogElement>(null)
   const [name, setName] = useState(choice.kind === 'push' ? status.upstream?.split('/').slice(1).join('/') || status.branch || '' : choice.kind === 'rename' ? choice.branch?.name ?? '' : '')
@@ -470,7 +479,7 @@ function ActionDialog({ choice, target, status, busy, run, commitWritten, close 
     let current = true
     void perform((rpc) => rpc.call('git.detail', { ...target, sha: status.head ?? 'HEAD' })).then((detail) => { if (current && detail) setMessage((written) => written.trim() ? written : detail.message.trim()) })
     return () => { current = false }
-  }, [amend])
+  }, [amend, perform])
   // Its commit already upstream: amending rewrites what others may have.
   const pushed = Boolean(status.upstream) && status.ahead === 0
   const [confirm, setConfirm] = useState('')
@@ -500,14 +509,19 @@ function ActionDialog({ choice, target, status, busy, run, commitWritten, close 
   const enabled = !busy && (choice.kind === 'commit' ? Boolean(message.trim()) || (writable && !amend) : ['create', 'tag', 'rename', 'push'].includes(choice.kind) ? Boolean(name.trim()) : choice.kind === 'delete' && choice.branch?.remote ? confirm === `${choice.branch.remote}/${choice.branch.name}` : true)
   return <dialog ref={dialog} className="modal branch-dialog git-dialog" onCancel={(event) => { event.preventDefault(); if (!busy) close() }}>
     <div className="modal-body">
-      <h2>{choice.kind === 'abort' && status.rebase ? t('GitInspector.abortRebaseTitle') : choice.kind === 'abort' && status.picking ? t(status.picking === 'revert' ? 'GitPage.abortRevertTitle' : 'GitPage.abortPickTitle') : choice.kind === 'update' && choice.branch ? t('GitInspector.updateBranch', { branch: choice.branch.name }) : TITLES[choice.kind]}</h2><p className="muted">{projectName(target.project)} · {status.branch ?? t('GitInspector.detachedHead')}</p>
+      <NamedTitle>{choice.kind === 'abort' && status.rebase ? t('GitInspector.abortRebaseTitle') : choice.kind === 'abort' && status.picking ? t(status.picking === 'revert' ? 'GitPage.abortRevertTitle' : 'GitPage.abortPickTitle') : choice.kind === 'update' && choice.branch ? t('GitInspector.updateBranch', { branch: choice.branch.name }) : TITLES[choice.kind]}</NamedTitle><p className="muted">{projectName(host, target.project)} · {status.branch ?? t('GitInspector.detachedHead')}</p>
       {(choice.kind === 'create' || choice.kind === 'tag' || choice.kind === 'rename' || choice.kind === 'push') && <label>{choice.kind === 'tag' ? t('GitInspector.tagName') : t('GitInspector.branchName')}<input className="input" autoFocus value={name} onChange={(event) => setName(event.target.value)} /></label>}
-      {choice.kind === 'create' && <><label>{tr('GitInspector.startingPoint', { value1: <select className="input" value={source} onChange={(event) => setSource(event.target.value)}><option value="HEAD">{t('GitInspector.headCurrentCommit')}</option>{choice.commit && <option value={choice.commit.sha}>{choice.commit.sha.slice(0, 8)} · {choice.commit.subject}</option>}{status.tags?.map((tag) => <option key={tag.ref} value={tag.ref}>{tag.name}</option>)}{status.branches.map((branch) => <option key={branch.ref} value={branch.ref}>{branch.remote ? `${branch.remote}/` : ''}{branch.name}</option>)}</select> })}</label>{target.kind !== 'task' && !status.taskId && <label>{tr('GitInspector.switchAfterCreating', { value1: <input type="checkbox" checked={checkout} onChange={(event) => setCheckout(event.target.checked)} /> })}</label>}</>}
+      {choice.kind === 'create' && <><div className="git-dialog-field">{tr('GitInspector.startingPoint', { value1: <ChatPicker label={t('TaskStarts.startingPoint')} value={source} placeholder="" size="field" placement="below" onChange={setSource}
+          search={{ label: t('ConversationBranches.searchBranches'), empty: t('ConversationBranches.noMatchingBranches') }}
+          options={[{ value: 'HEAD', label: t('GitInspector.headCurrentCommit') },
+            ...(choice.commit ? [{ value: choice.commit.sha, label: `${choice.commit.sha.slice(0, 8)} · ${choice.commit.subject}` }] : []),
+            ...(status.tags?.map((tag) => ({ value: tag.ref, label: tag.name })) ?? []),
+            ...status.branches.map((branch) => ({ value: branch.ref, label: `${branch.remote ? `${branch.remote}/` : ''}${branch.name}` }))]} /> })}</div>{target.kind !== 'task' && !status.taskId && <label>{tr('GitInspector.switchAfterCreating', { value1: <input type="checkbox" checked={checkout} onChange={(event) => setCheckout(event.target.checked)} /> })}</label>}</>}
       {choice.kind === 'tag' && choice.commit && <p>{tr('GitInspector.createALightweightTagAtTheTagStays', { value1: <span className="mono">{choice.commit.sha.slice(0, 8)}</span>, value2: choice.commit.subject })}</p>}
       {choice.kind === 'detach' && choice.commit && <p>{tr('GitInspector.checkOutWithDetachedHeadCreateABranch', { value1: <span className="mono">{choice.commit.sha.slice(0, 8)}</span>, value2: choice.commit.subject })}</p>}
       {choice.kind === 'detach' && choice.source && <p>{t('GitPage.detachTag', { tag: choice.source.name })}</p>}
       {choice.kind === 'rebase' && choice.branch && <p>{t('GitPage.rebaseConfirm', { current: choice.from ?? status.branch ?? '', target: choice.branch.remote ? `${choice.branch.remote}/${choice.branch.name}` : choice.branch.name })}</p>}
-      {choice.kind === 'push' && <label>Remote<select className="input" value={remote} onChange={(event) => setRemote(event.target.value)}>{status.remotes.map((remote) => <option key={remote}>{remote}</option>)}</select></label>}
+      {choice.kind === 'push' && <div className="git-dialog-field">Remote<ChatPicker label="Remote" value={remote} placeholder="" size="field" placement="below" onChange={setRemote} options={status.remotes.map((remote) => ({ value: remote, label: remote }))} /></div>}
       {choice.kind === 'commit' && <><textarea className="input branch-commit-message" aria-label={t('ConversationBranches.commitMessage')} autoFocus maxLength={10000} placeholder={writable ? t('GitInspector.commitTitleBlankLineThenDetailsLeaveEmpty') : t('GitInspector.commitTitleBlankLineThenDetails')} value={message} onChange={(event) => setMessage(event.target.value)} />
         {amendable && <label className="git-push-remember"><input type="checkbox" checked={amend} disabled={!status.changes} onChange={(event) => setAmend(event.target.checked)} />{t('GitPage.amend')}</label>}
         <p className="muted">{amend ? (pushed ? t('GitPage.amendPushed', { upstream: status.upstream ?? '' }) : t('GitPage.amendExplained')) : t('GitInspector.commitAllChangesInThisRepositoryLocalCommits')}</p></>}

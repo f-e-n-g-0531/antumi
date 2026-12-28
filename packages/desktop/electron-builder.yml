@@ -7,33 +7,49 @@ directories:
 files:
   - out/**
   - '!out/backend/**'
+  - '!out/renderer/**'
 # node-pty is named directly: a from under a node_modules path sidesteps the matcher's
 # built-in node_modules exclusion, which silently dropped it from backend/.
 extraResources:
+  # The interface, for the window and for core, which serves it to browsers (docs/WEB.md) and reads no
+  # asar. Not asarUnpack: electron-builder makes one glob of every file named, and this many break it.
+  - from: out/renderer
+    to: renderer
   - from: build
     to: icons
     filter: ['icon-win.png', 'icon-win.ico']
   - from: out/backend
     to: backend
     filter: ['*.mjs']
+  # Stop Node's package lookup inside the app. Reading a parent project's package.json
+  # can trigger a macOS folder prompt before the daemon even starts.
+  - from: build/backend-package.json
+    to: backend/package.json
+  - from: out/backend/builtin-skills
+    to: backend/builtin-skills
   - from: out/backend/plugins
     to: backend/plugins
   - from: out/backend/node_modules/node-pty
     to: backend/node_modules/node-pty
-  # The backend as another Linux machine runs it: a WSL distro on Windows, an SSH host anywhere
-  # (docs/WSL.md, docs/REMOTE.md), packed on Linux by pack-linux-backend. A build made without it
-  # simply offers neither.
+  # The backend as another machine runs it: a WSL distro on Windows, a Linux or macOS SSH host
+  # anywhere (docs/WSL.md, docs/REMOTE.md), packed by pack-linux-backend on Linux and by
+  # pack-mac-backend. A build made without it simply offers neither.
   - from: build/linux-backend
     to: linux-backend
 # All native code arrives prebuilt (node-pty via bundle-backend); nothing to rebuild.
 npmRebuild: false
+# The links other apps open a conversation with: in the mac app's Info.plist and the deb's desktop entry.
+# The Windows installer writes none by itself: see build/installer.nsh.
+protocols:
+  - name: Antumi
+    schemes: [antumi]
 # With no certificate the mac app would ship a broken signature and get no system notifications.
 afterPack: scripts/mac-adhoc-sign.mjs
 mac:
   category: public.app-category.developer-tools
   extendInfo:
     NSMicrophoneUsageDescription: Antumi uses the microphone for built-in voice input in chat composers.
-  # From docs/branding/antumi-icon-neural.png, laid on macOS's icon grid: an 824px rounded square on a
+  # From docs/branding/antumi-icon-knot.png, laid on macOS's icon grid: an 824px rounded square on a
   # 1024px canvas, with room for its shadow.
   icon: build/icon.png
   # Every installer is named <version>-<os>-<arch>, so a download says which system it is for. The

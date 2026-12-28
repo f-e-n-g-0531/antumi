@@ -1,32 +1,54 @@
+import { ChatBackdrop } from './ChatBackdrop'
 import { useDiscussionAttachments } from './DiscussionAttachments'
-import { t, tr } from '../i18n'
-import { useEffect, useRef, useState } from 'react'
-import { DEFAULT_DISCUSSION_REQUIREMENTS, MAX_DISCUSSION_MEMBERS, MIN_DISCUSSION_MEMBERS, type AgentKind, type Discussion, type DiscussionFormat, type DiscussionPreset } from '@antumi/protocol'
-import { closeConversationDraft, openDiscussionPresets, selectDiscussion, useCore, useDiscussionFormatsSupported, useDiscussionMemberModesSupported, useDiscussionModelProvidersSupported, useDiscussionPresetsSupported, useDiscussionProfilesSupported, useDiscussionRequirementsSupported, type DraftCarry } from '../core-store'
-import { composerDraft } from '../composer-drafts'
+import { getLanguage, t, tr } from '../i18n'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { DEFAULT_DISCUSSION_REQUIREMENTS, MAX_DISCUSSION_MEMBERS, MAX_DISCUSSION_TEXT, MIN_DISCUSSION_MEMBERS, type AgentKind, type Discussion, type DiscussionFormat, type DiscussionPreset } from '@antumi/protocol'
+import { useCore, useDiscussionFormatsSupported, useDiscussionFreeSupported, useDiscussionMemberModesSupported, useDiscussionModelProvidersSupported, useDiscussionPresetsSupported, useDiscussionProfilesSupported, useDiscussionRequirementsSupported, useHostKey } from '../core-store'
+import { type DraftCarry, closeConversationDraft, openDiscussionPresets, selectDiscussion, showError, useWindow } from '../window-store'
+import { rememberConfigurationHost } from '../front-host'
+import { composerDraft, newConversationSlot } from '../composer-drafts'
 import { createDiscussion, defaultMemberName, discussionPresetDraftSettings, loadDiscussionPosts, memberAsJoining, memberProfileUnavailable, type DiscussionDraftSettings, type DiscussionMemberDraft } from '../discussions'
 import { useInstalledAgents } from '../installed-agents'
 import { agentLabel } from '../labels'
+import { useHostPreferences } from '../host-preferences'
 import { usePreferences } from '../preferences'
 import { useChatTypeface } from '../chat-typeface'
 import { useShortcutLabel } from '../keyboard-shortcuts'
 import { ChatPicker } from './ChatPicker'
 import { sendsMessage } from './ChatComposer'
-import { DiscussionMemberRow } from './DiscussionMemberRow'
+import { DiscussionFlowStrip } from './DiscussionFlowStrip'
+import { DiscussionFormatCards } from './DiscussionFormatCards'
+import { discussionModeBlocked } from '../discussion-member-mode'
+import { DiscussionMemberCard } from './DiscussionMemberCard'
 import { DiscussionRoundsPicker } from './DiscussionRoundsPicker'
-import { ChevronDownIcon, CloseIcon, EnterIcon } from './icons'
-import { ProjectPicker } from './ProjectPicker'
+import { CloseIcon, EnterIcon, GearIcon, LockIcon, SlidersIcon } from './icons'
+import { Popover } from './Popover'
+import { ProjectPicker, projectNames } from './ProjectPicker'
 import { DiscussionRequirements } from './DiscussionRequirements'
 import { DraftModeSwitch } from './DraftModeSwitch'
-import { chosenFormat, defaultRounds, DISCUSSION_FORMATS, discussionTurns, FORMAT_REASON, REASON_OF, recommendFormat, type FormatChoice } from '../discussion-formats'
+import { availableFormats, chosenFormat, defaultRounds, DISCUSSION_FORMATS, FORMAT_REASON, REASON_OF, recommendFormat, type FormatChoice } from '../discussion-formats'
+import { flowSteps, memberRole } from '../discussion-flow'
 import { useFormatSuggestion } from '../discussion-format-suggestion'
 import { debateStances } from '../discussion-requirements'
+import { hostKeys, perHost } from '../hosts'
+import type { HostKey } from '../../../shared/backend-location'
+import { membersThere, moveProjects } from '../host-change'
+import { hostName } from '../host-links'
+import { createdOn } from '../new-work-host'
+import { ChangedHint, ProjectsHint } from './ChangedHint'
+import { HostPicker } from './HostPicker'
+import { hostsReady } from '../host-ready'
 import { useVoiceInput } from '../voice/use-voice-input'
+import { selectAgain, selectionOf } from '../field-selection'
 import { VoiceErrorNotice, VoiceInputButton, VoicePreviewBar } from './VoiceInputButton'
+import './discussion-draft.css'
+
+// Saved configs shown as chips; the rest are under 更多.
+const PRESET_CHIPS = 3
 
 // What the page holds besides what is written, kept while the app runs so switching to one agent
 // and back finds the members as they were.
-let kept: DiscussionDraftSettings | null = null
+const keptOf = perHost((): { settings: DiscussionDraftSettings | null } => ({ settings: null }))
 
 function membersFor(installed: readonly AgentKind[], carry: DraftCarry | null): DiscussionMemberDraft[] {
   const first = carry?.agent ?? installed[0] ?? 'claude'
@@ -106,6 +128,7 @@ export function applyPresetChoiceToDraft(
 // projects sit above it, and the members and options are in the middle. One begun from another
 // group starts with its members, projects and options, for a topic of its own.
 export function DiscussionDraft({ from, preset = null }: { from: Discussion | null; preset?: DiscussionPreset | null }) {
+  const host = useHostKey()
   const installed = useInstalledAgents()
   const sendKey = useShortcutLabel('send-message')
   const width = usePreferences((p) => p.chatWidth)
@@ -118,17 +141,19 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
   const profilesSupported = useDiscussionProfilesSupported()
   const modesSupported = useDiscussionMemberModesSupported()
   // From one agent's draft: what was written, its projects, and its agent as the first member.
-  const [carry] = useState(() => useCore.getState().conversationDraftCarry)
-  const requested = useCore((s) => s.conversationDraftProjects)
+  const [carry] = useState(() => useWindow.getState().conversationDraftCarry)
+  const requested = useWindow((s) => s.conversationDraftProjects)
   const [appliedPreset, setAppliedPreset] = useState<DiscussionPreset | null>(() => (from ? null : preset))
   // Going on from what a group chat produced, the format asked for comes along.
   const [settings] = useState<DiscussionDraftSettings>(() => {
-    const base = from ? settingsFrom(from) : preset ? discussionPresetDraftSettings(preset) : kept ?? {
+    const base = carry?.movedGroup ? carry.movedGroup.settings : from ? settingsFrom(from) : preset ? discussionPresetDraftSettings(preset) : keptOf(host).settings ?? {
       choice: 'auto', members: membersFor(installed, providersSupported ? carry : carry && { ...carry, modelProvider: null }), chair: 0, rounds: null, anonymous: false, requirements: DEFAULT_DISCUSSION_REQUIREMENTS
     }
     return carry?.format ? { ...base, choice: carry.format, rounds: null } : base
   })
   const [topic, setTopic] = useState(() => carry?.text ?? '')
+  const trimmedTopic = topic.trim()
+  const topicTooLong = trimmedTopic.length > MAX_DISCUSSION_TEXT
   const topicInput = useRef<HTMLTextAreaElement>(null)
   const [projectPaths, setProjectPaths] = useState<string[]>(() => [...(from?.projectPaths ?? carry?.projects ?? requested?.paths ?? [])])
   const [choice, setChoice] = useState<FormatChoice>(settings.choice)
@@ -137,22 +162,39 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
   const [roundsPicked, setRoundsPicked] = useState(settings.rounds)
   const [anonymous, setAnonymous] = useState(settings.anonymous)
   const [requirements, setRequirements] = useState(settings.requirements)
-  const [optionsOpen, setOptionsOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
+  // The member whose editor is open, and whether the requirements are.
+  const [editing, setEditing] = useState<string | null>(null)
+  const [requirementsOpen, setRequirementsOpen] = useState(false)
+  const closeEditor = useCallback(() => setEditing(null), [])
+  const closeRequirements = useCallback(() => setRequirementsOpen(false), [])
+  const [starting, setBusy] = useState(false)
+  // Being set to another host, which takes what is attached along first.
+  const [moving, setMoving] = useState(false)
+  const busy = starting || moving
+  const moved = carry?.movedGroup
+  // What the change of host is still told of, until each is touched.
+  const [projectsTold, setProjectsTold] = useState(true)
+  const [changed, setChanged] = useState<Readonly<Record<string, string>>>(() => moved?.changed ?? {})
+  const touchMember = (key: string) => setChanged(({ [key]: _touched, ...rest }) => rest)
+  const shown = useRef(false)
+  useEffect(() => { shown.current = true; return () => { shown.current = false } }, [])
+  useEffect(() => selectAgain(topicInput.current, moved?.selection), [moved])
   const voice = useVoiceInput({ textarea: topicInput, setText: setTopic, disabled: busy, resetKey: from?.id ?? 'new-discussion' })
-  useEffect(() => { if (!from && !appliedPreset) kept = { choice, members, chair, rounds: roundsPicked, anonymous, requirements } }, [from, appliedPreset, choice, members, chair, roundsPicked, anonymous, requirements])
+  useEffect(() => { if (!from && !appliedPreset) keptOf(host).settings = { choice, members, chair, rounds: roundsPicked, anonymous, requirements } }, [from, appliedPreset, choice, members, chair, roundsPicked, anonymous, requirements, host])
   const formatsSupported = useDiscussionFormatsSupported()
-  const available: readonly DiscussionFormat[] = formatsSupported ? ['roundtable', 'review', 'research'] : ['roundtable']
+  const freeSupported = useDiscussionFreeSupported()
+  const available = availableFormats({ formats: formatsSupported, free: freeSupported })
   // Auto follows what is written: the rule's guess at once, then a member agent's small model's
   // judgement once typing pauses. The format a start runs is what the page shows throughout.
-  const quickModels = usePreferences((p) => p.quickModels)
-  const suggestion = useFormatSuggestion(topic, members.map((member) => ({ agent: member.agent, ...(quickModels[member.agent] ? { model: quickModels[member.agent] } : {}) })), formatsSupported && choice === 'auto')
+  const quickModels = useHostPreferences((p) => p.quickModels)
+  const suggestion = useFormatSuggestion(trimmedTopic, members.map((member) => ({ agent: member.agent, ...(quickModels[member.agent] ? { model: quickModels[member.agent] } : {}) })), formatsSupported && choice === 'auto' && !topicTooLong)
   const judged = suggestion.format && available.includes(suggestion.format) ? suggestion.format : null
   const recommended = judged ? { format: judged, reason: REASON_OF[judged] } : recommendFormat(topic, available)
   const format = chosenFormat(choice, recommended.format, available)
   const reviewing = format === 'review'
-  // Research runs in three steps, with no rounds to pick.
+  // Research runs in three steps, and a free chat in none, with no rounds to pick.
   const researching = format === 'research'
+  const free = format === 'free'
   // Rounds and revisions are different counts: a pick for one does not carry to the other.
   const shownFormat = useRef(format)
   useEffect(() => {
@@ -177,8 +219,11 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
     setAnonymous(next.anonymous)
     setRequirements(next.requirements)
   }
+  // The first few by when they changed, and the one applied though older.
+  const presetChips = sortedPresets.slice(0, PRESET_CHIPS)
+  if (appliedPreset && !presetChips.some((item) => item.id === appliedPreset.id)) presetChips.splice(PRESET_CHIPS - 1, 1, appliedPreset)
+  const morePresets = sortedPresets.filter((item) => !presetChips.some((chip) => chip.id === item.id))
   const rounds = roundsPicked ?? defaultRounds(format)
-  const turns = discussionTurns(format, members.length, rounds)
   // A debate also sets who argues which side and who judges; the stances stay the user's to change.
   const pickPreset = (preset: string) => {
     if (preset !== 'debate') return
@@ -187,20 +232,34 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
     setChair(stances.chair)
   }
   // Switching draft type leaves the single chat's attachments in its draft.
-  const [imagesLeft] = useState(() => composerDraft(null).images.length)
+  const [imagesLeft] = useState(() => composerDraft(newConversationSlot(host, hostKeys())).images.length)
   // Names in use more than once would make @ ambiguous. A saved agent's member goes by the agent.
   const joining = members.map((member) => (profilesSupported ? memberAsJoining(member, profiles) : member))
+  const blockedModeIndex = modesSupported ? joining.findIndex((member) => discussionModeBlocked(member.agent, member.permissionMode)) : -1
   const names = joining.map((member) => (member.name ?? defaultMemberName(member.agent, member.model ?? null)).trim())
-  const unavailable = profilesSupported && members.some((member) => memberProfileUnavailable(member, profiles))
+  const unavailableNames = profilesSupported ? members.flatMap((member, index) => (memberProfileUnavailable(member, profiles) ? [profiles[member.profileId ?? '']?.name ?? names[index] ?? ''] : [])) : []
+  const unavailable = unavailableNames.length > 0
   const clash = names.find((name, index) => names.indexOf(name) !== index)
-  const attachments = useDiscussionAttachments(busy)
-  const canStart = !busy && !voice.active && !attachments.waiting && (!attachments.hasAttachments || attachments.enabled)
-    && (topic.trim() !== '' || attachments.hasAttachments) && members.length >= MIN_DISCUSSION_MEMBERS && !clash && names.every(Boolean) && !unavailable
+  const attachments = useDiscussionAttachments(busy, undefined, moved?.attachments)
+  const canStart = !busy && !voice.active && !topicTooLong && !attachments.waiting && (!attachments.hasAttachments || attachments.enabled)
+    && (trimmedTopic !== '' || attachments.hasAttachments) && members.length >= MIN_DISCUSSION_MEMBERS && !clash && names.every(Boolean) && !unavailable
+  const attachTopic = () => {
+    const file = new File([topic], t('DiscussionDraft.topicAttachmentName'), { type: 'text/plain' })
+    void attachments.addText(file, () => {
+      setTopic((current) => current === topic ? '' : current)
+      topicInput.current?.focus()
+    })
+  }
 
   // Rows settle their modes in the same commit, so each change applies to the latest list.
-  const update = (index: number, next: DiscussionMemberDraft) => setMembers((current) => current.map((each, at) => (at === index ? next : each)))
-  const add = () => setMembers([...members, { key: crypto.randomUUID(), agent: installed[members.length % Math.max(installed.length, 1)] ?? 'claude', name: null, role: '' }])
+  const update = (index: number, next: DiscussionMemberDraft) => { touchMember(next.key); setMembers((current) => current.map((each, at) => (at === index ? next : each))) }
+  const add = () => {
+    const key = crypto.randomUUID()
+    setMembers([...members, { key, agent: installed[members.length % Math.max(installed.length, 1)] ?? 'claude', name: null, role: '' }])
+    setEditing(key)
+  }
   const remove = (index: number) => {
+    setEditing(null)
     setMembers(members.filter((_, at) => at !== index))
     setChair((current) => (current === index ? 0 : current > index ? current - 1 : current))
   }
@@ -210,11 +269,40 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
     ...(first?.modelProvider ? { modelProvider: first.modelProvider } : {}),
     model: first?.model ?? null
   })
+  // The page set to another host: its members looked up there, what is attached put there.
+  const setHost = async (next: HostKey) => {
+    if (busy || attachments.waiting) return
+    setMoving(true)
+    try {
+      await hostsReady(next)
+      const [projects, there, attached] = await Promise.all([moveProjects(host, next, projectPaths), membersThere(host, next, members), attachments.moveTo(host, next)])
+      if (!shown.current) return
+      if (!attached) return showError(t('HostChoice.imagesNotMoved', { host: hostName(next) }))
+      const settings = { choice, members: there.members, chair, rounds: roundsPicked, anonymous, requirements }
+      keptOf(next).settings = settings
+      useWindow.setState({
+        conversationDraftHost: next, conversationDraftProjects: null, discussionDraftFrom: null, discussionDraftPreset: null,
+        conversationDraftCarry: {
+          text: topic, projects: projects.paths, agent: null, model: null,
+          movedGroup: { settings, changed: there.changed, projects: projects.missing.length > 0 ? projectNames(host, projects.missing) : null, attachments: attached, selection: selectionOf(topicInput.current) }
+        }
+      })
+    } catch (error) {
+      showError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (shown.current) setMoving(false)
+    }
+  }
   const start = async () => {
     if (!canStart) return
+    const blockedMember = members[blockedModeIndex]
+    if (blockedMember) {
+      setEditing(blockedMember.key)
+      return
+    }
     setBusy(true)
-    const created = await createDiscussion({
-      topic: topic.trim(),
+    const created = await createDiscussion(host, {
+      topic: trimmedTopic,
       ...attachments.value,
       ...(requirementsSupported ? { requirements: requirements.trim() } : {}),
       projectPaths,
@@ -235,13 +323,56 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
     })
     setBusy(false)
     if (!created) return
-    kept = null
+    createdOn(host)
+    keptOf(host).settings = null
     void loadDiscussionPosts(created.id)
     selectDiscussion(created.id)
   }
   const startLabel = [t('DiscussionDraft.startDiscussion'), sendKey].filter(Boolean).join(' · ')
+  // Saved presets, beside the formats they set, so the mode switch above stays where it is on both pages.
+  const presetRow = presetsSupported && (
+    <div className="discussion-draft-presets" role="group" aria-label={t('DiscussionDraft.presetLabel')}>
+      {sortedPresets.length > 0 && <span className="discussion-draft-presets-label">{t('DiscussionDraft.presetStart')}</span>}
+      {presetChips.map((item) => {
+        const applied = item.id === appliedPreset?.id
+        return (
+          <button
+            key={item.id}
+            type="button"
+            className="discussion-draft-chip"
+            aria-pressed={applied}
+            disabled={busy}
+            data-tooltip={item.description || t('DiscussionPresets.metaSummary', { count: item.members.length, format: DISCUSSION_FORMATS[item.format].label })}
+            onClick={() => selectPreset(applied ? '' : item.id)}
+          >
+            {item.name}
+          </button>
+        )
+      })}
+      {morePresets.length > 0 && (
+        <ChatPicker
+          label={t('DiscussionDraft.presetLabel')}
+          value={null}
+          placeholder={t('DiscussionDraft.presetMore')}
+          placement="below"
+          align="end"
+          disabled={busy}
+          options={morePresets.map((item) => ({
+            value: item.id,
+            label: item.name,
+            description: item.description || t('DiscussionPresets.metaSummary', { count: item.members.length, format: DISCUSSION_FORMATS[item.format].label })
+          }))}
+          onChange={selectPreset}
+        />
+      )}
+      <button type="button" className="discussion-draft-chip discussion-draft-manage" disabled={busy} onClick={() => { openDiscussionPresets(); rememberConfigurationHost(host) }}>
+        <GearIcon />{t('DiscussionDraft.managePresets')}
+      </button>
+    </div>
+  )
   return (
     <section className="detail terminal-view conversation-view" aria-label={t('DiscussionDraft.newGroupChat')}>
+      <ChatBackdrop />
       <header className="detail-header conversation-header">
         <span className="terminal-view-title">{t('DiscussionDraft.newGroupChat')}</span>
         <div className="toolbar">
@@ -249,115 +380,118 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
         </div>
       </header>
       <div className="terminal-body">
-        <div className="chat-view" data-width={width} {...typeface}>
+        <div className="chat-view chat-draft-view discussion-draft-view" data-width={width} {...typeface}>
           <div className="chat-list chat-draft">
+            <DraftModeSwitch mode="group" carry={toSingle} disabled={busy} />
             <div className="chat-draft-start discussion-draft-start">
-              <DraftModeSwitch mode="group" carry={toSingle} disabled={busy} />
-              {presetsSupported && (
-                <div className="discussion-draft-preset">
-                  <span className="discussion-draft-format-label">{t('DiscussionDraft.presetLabel')}</span>
-                  {sortedPresets.length > 0 && (
-                    <ChatPicker
-                      label={t('DiscussionDraft.presetLabel')}
-                      value={appliedPreset?.id ?? ''}
-                      placeholder={appliedPreset?.name ?? t('DiscussionDraft.presetPlaceholder')}
-                      placement="below"
-                      disabled={busy}
-                      options={[
-                        { value: '', label: t('DiscussionDraft.presetCustom') },
-                        ...sortedPresets.map((item) => ({
-                          value: item.id,
-                          label: item.name,
-                          description: item.description || t('DiscussionPresets.metaSummary', { count: item.members.length, format: DISCUSSION_FORMATS[item.format].label })
-                        }))
-                      ]}
-                      onChange={selectPreset}
-                    />
-                  )}
-                  <button type="button" className="link-button" disabled={busy} onClick={openDiscussionPresets}>
-                    {t('DiscussionDraft.managePresets')}
-                  </button>
-                </div>
-              )}
+              {!formatsSupported && presetRow}
               {appliedPreset
                 ? <p className="discussion-draft-from">{t('DiscussionDraft.presetApplied', { name: appliedPreset.name })}</p>
                 : from && <p className="discussion-draft-from">{tr('DiscussionDraft.reuseMembersProjectsAndSettingsFromEachMember', { value1: from.title })}</p>}
-              <div className="discussion-draft-format">
-                {formatsSupported && (
-                  <>
-                    <span className="discussion-draft-format-label">{t('discussionFormats.label')}</span>
-                    <ChatPicker
-                      label={t('discussionFormats.label')}
-                      value={choice}
-                      placeholder={t('discussionFormats.label')}
-                      placement="below"
-                      disabled={busy}
-                      options={[
-                        { value: 'auto', label: topic.trim() ? t('discussionFormats.autoWith', { format: DISCUSSION_FORMATS[recommended.format].label }) : t('discussionFormats.auto'), description: t('discussionFormats.autoDescription') },
-                        ...available.map((each) => ({ value: each, label: DISCUSSION_FORMATS[each].label, description: DISCUSSION_FORMATS[each].description }))
-                      ]}
-                      onChange={(value) => {
-                        const next = value === 'auto' ? 'auto' : available.find((each) => each === value)
-                        if (next) setChoice(next)
-                      }}
-                    />
-                  </>
-                )}
-                <span className="discussion-draft-format-flow muted">{tr('discussionFormats.flowAndTurns', { flow: <b>{DISCUSSION_FORMATS[format].flow}</b>, turns: turns.least === turns.most ? String(turns.most) : `${turns.least}–${turns.most}` })}</span>
-              </div>
-              {formatsSupported && choice === 'auto' && recommended.reason && (
-                <p className="chat-draft-hint muted">
-                  {t('discussionFormats.recommended', { format: DISCUSSION_FORMATS[recommended.format].label, reason: FORMAT_REASON[recommended.reason] })}
-                  {suggestion.state === 'asking' && <span className="discussion-draft-judging">{t('discussionFormats.checking')}</span>}
-                  {judged && suggestion.model && <span className="discussion-draft-judging">{t('discussionFormats.judgedBy', { model: suggestion.model })}</span>}
-                </p>
+              {formatsSupported && (
+                <section className="discussion-draft-section">
+                  <div className="discussion-draft-section-head">
+                    <h3 className="discussion-draft-section-label">{t('discussionFormats.label')}</h3>
+                    {presetRow}
+                  </div>
+                  <DiscussionFormatCards
+                    choices={['auto', ...available]}
+                    value={choice}
+                    resolved={format}
+                    disabled={busy}
+                    onChange={setChoice}
+                  />
+                  <p className="discussion-draft-about" role="status">
+                    {choice !== 'auto'
+                      ? DISCUSSION_FORMATS[format].about
+                      : recommended.reason
+                        ? t('discussionFormats.recommended', { format: DISCUSSION_FORMATS[recommended.format].label, reason: FORMAT_REASON[recommended.reason] })
+                        : t('discussionFormats.autoPending')}
+                    {choice === 'auto' && suggestion.state === 'asking' && <span className="discussion-draft-judging">{t('discussionFormats.checking')}</span>}
+                    {choice === 'auto' && judged && suggestion.model && <span className="discussion-draft-judging">{t('discussionFormats.judgedBy', { model: suggestion.model })}</span>}
+                  </p>
+                </section>
               )}
-              <div className="discussion-draft-field">
-                <ul className="discussion-draft-members" aria-label={t('DiscussionDraft.members')}>
+              <section className="discussion-draft-section">
+                <h3 className="discussion-draft-section-label">
+                  {t('DiscussionDraft.discussionMembers')}
+                  <span className="discussion-draft-count">{t('DiscussionDraft.memberCount', { count: members.length, max: MAX_DISCUSSION_MEMBERS })}</span>
+                </h3>
+                <ul className="discussion-draft-cards" aria-label={t('DiscussionDraft.discussionMembers')}>
                   {members.map((member, index) => (
-                    <DiscussionMemberRow
+                    <DiscussionMemberCard
                       key={member.key}
                       member={member}
                       index={index}
+                      name={names[index] ?? ''}
+                      role={memberRole(format, index, chair)}
+                      lead={free || chair === index ? null : reviewing ? 'author' : 'chair'}
                       agents={installed}
                       takenProfiles={members.flatMap((each, at) => (at !== index && each.profileId ? [each.profileId] : []))}
-                      chair={chair === index}
-                      chairGroup="discussion-chair"
-                      author={reviewing}
                       busy={busy}
                       removable={members.length > MIN_DISCUSSION_MEMBERS}
+                      editing={editing === member.key}
+                      onEdit={() => setEditing(member.key)}
+                      onClose={closeEditor}
                       onChange={(next) => update(index, next)}
                       onRemove={() => remove(index)}
-                      onChair={() => setChair(index)}
+                      onLead={() => setChair(index)}
                     />
                   ))}
+                  {members.length < MAX_DISCUSSION_MEMBERS && (
+                    <li>
+                      <button type="button" className="discussion-draft-card-add" disabled={busy} onClick={add}>{t('DiscussionDraft.addMember')}</button>
+                    </li>
+                  )}
                 </ul>
-                {members.length < MAX_DISCUSSION_MEMBERS && (
-                  <button type="button" className="link-button discussion-draft-add" disabled={busy} onClick={add}>{t('DiscussionDraft.addMember')}</button>
-                )}
+                {members.map((member, index) => changed[member.key] !== undefined && <p key={member.key} className="discussion-draft-changed">
+                  {names[index]}<ChangedHint was={changed[member.key] ?? ''} now={[agentLabel(member.agent), member.model].filter(Boolean).join(' · ')} />
+                </p>)}
+                {blockedModeIndex >= 0 && <p className="discussion-draft-error" role="status">
+                  {t('DiscussionDraft.memberPermissionBlocked', { name: names[blockedModeIndex] ?? '' })}
+                </p>}
                 {clash && <p className="discussion-draft-error">{tr('DiscussionDraft.twoMembersAreNamedRenameOneSoThey', { clash: clash })}</p>}
-              </div>
-              <div className="discussion-draft-settings" data-open={optionsOpen || undefined}>
-                <button type="button" className="discussion-draft-settings-toggle" aria-expanded={optionsOpen} onClick={() => setOptionsOpen(!optionsOpen)}>
-                  <ChevronDownIcon />
-                  {t(reviewing ? 'DiscussionDraft.reviewSettingsSummary' : researching ? 'DiscussionDraft.researchSettingsSummary' : 'DiscussionDraft.settingsSummary', { rounds, anonymous: anonymous ? t('DiscussionDraft.anonymousShort') : '', requirements: requirements.trim() === DEFAULT_DISCUSSION_REQUIREMENTS ? t('DiscussionDraft.defaultRequirements') : requirements.trim() ? t('DiscussionDraft.customRequirements') : t('DiscussionDraft.noRequirements') })}
-                </button>
-                {optionsOpen && (
-                  <div className="discussion-draft-settings-body">
-                    {requirementsSupported && <DiscussionRequirements value={requirements} onChange={setRequirements} disabled={busy} roundtable={format === 'roundtable'} onPreset={pickPreset} />}
-                    <div className="discussion-draft-options">
-                      <DiscussionRoundsPicker format={format} value={rounds} placement="above" disabled={busy} onChange={setRoundsPicked} />
-                      <label data-tooltip={t('DiscussionDraft.useMemberABWithoutRevealingAgentOr')}>{tr('DiscussionDraft.anonymousPeerReview', { value1: <input type="checkbox" checked={anonymous} disabled={busy} onChange={(event) => setAnonymous(event.target.checked)} /> })}</label>
-                    </div>
-                  </div>
-                )}
-              </div>
+                {unavailableNames.map((name) => <p key={name} className="discussion-draft-error">{t('DiscussionDraft.profileUnavailableNote', { name })}</p>)}
+              </section>
+              <section className="discussion-draft-section">
+                <div className="discussion-draft-section-head">
+                  <h3 className="discussion-draft-section-label">{t('discussionFlow.label')}</h3>
+                  <DiscussionRoundsPicker compact format={format} value={rounds} placement="above" disabled={busy} onChange={setRoundsPicked} />
+                </div>
+                <DiscussionFlowStrip steps={flowSteps(format, members.length, chair, rounds)} members={joining} names={names} />
+              </section>
               {imagesLeft > 0 && <p className="chat-draft-hint muted">{t('DiscussionDraft.imagesStayBehind', { count: imagesLeft })}</p>}
             </div>
           </div>
           <div className="chat-dock">
             <div className="chat-dock-header chat-draft-projects">
-              <ProjectPicker projects={projectPaths.map((path) => ({ path, worktreePath: null }))} onChange={setProjectPaths} locked={busy} />
+              <HostPicker value={host} onChange={(next) => { if (next) void setHost(next) }} label={t('BackendLocation.title')} upOnly placement="above" disabled={busy || attachments.waiting} />
+              <ProjectPicker projects={projectPaths.map((path) => ({ path, worktreePath: null }))} onChange={(paths) => { setProjectsTold(false); setProjectPaths(paths) }} locked={busy} />
+              {moved?.projects && projectsTold && <ProjectsHint was={moved.projects} all={projectPaths.length === 0} />}
+              <div className="discussion-draft-options">
+                <label className="switch" data-tooltip={t('DiscussionDraft.useMemberABWithoutRevealingAgentOr')}>
+                  {t('DiscussionDraft.anonymousReview')}
+                  <input type="checkbox" role="switch" checked={anonymous} disabled={busy} onChange={(event) => setAnonymous(event.target.checked)} />
+                  <span className="switch-track" />
+                </label>
+                {requirementsSupported && (
+                  <span className="menu-anchor">
+                    <button type="button" className="chat-picker" aria-haspopup="dialog" aria-expanded={requirementsOpen} disabled={busy} onClick={() => setRequirementsOpen(!requirementsOpen)}>
+                      <SlidersIcon />
+                      <span className="chat-picker-value">{requirements.trim() === DEFAULT_DISCUSSION_REQUIREMENTS
+                        ? t('DiscussionDraft.requirementsLabel')
+                        : t('DiscussionDraft.requirementsPill', { state: requirements.trim() ? t('DiscussionDraft.requirementsCustom') : t('DiscussionDraft.requirementsNone') })}</span>
+                    </button>
+                    {requirementsOpen && (
+                      <Popover label={t('DiscussionRequirements.discussionRequirementsOptional')} align="end" side="above" onClose={closeRequirements}>
+                        <div className="discussion-draft-requirements-panel">
+                          <DiscussionRequirements value={requirements} onChange={setRequirements} disabled={busy} roundtable={format === 'roundtable'} onPreset={pickPreset} />
+                        </div>
+                      </Popover>
+                    )}
+                  </span>
+                )}
+              </div>
             </div>
             <div className="chat-input-card" data-working={busy || undefined} {...attachments.handlers}>
               {attachments.preview}
@@ -368,9 +502,10 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
                 autoFocus
                 value={topic}
                 disabled={busy}
-                maxLength={20000}
                 aria-label={t('DiscussionDraft.topic')}
-                placeholder={reviewing ? t('DiscussionDraft.whatShouldBeDrafted') : researching ? t('DiscussionDraft.whatShouldBeResearched') : t('DiscussionDraft.whatShouldBeDiscussedDescribeTheQuestionAnd')}
+                aria-invalid={topicTooLong || undefined}
+                aria-describedby={topicTooLong ? 'discussion-draft-topic-limit' : undefined}
+                placeholder={reviewing ? t('DiscussionDraft.whatShouldBeDrafted') : researching ? t('DiscussionDraft.whatShouldBeResearched') : free ? t('DiscussionDraft.whatToSayFirst') : t('DiscussionDraft.topicHint')}
                 onChange={(event) => setTopic(event.target.value)}
                 onKeyDown={(event) => {
                   if (voice.onKeyDown(event)) return
@@ -381,14 +516,25 @@ export function DiscussionDraft({ from, preset = null }: { from: Discussion | nu
               />
               <VoicePreviewBar voice={voice} />
               <VoiceErrorNotice voice={voice} />
+              {topicTooLong && (
+                <div className="discussion-draft-topic-error">
+                  <span id="discussion-draft-topic-limit" role="status">
+                    {t(attachments.enabled ? 'DiscussionDraft.topicTooLongWithAttachments' : 'DiscussionDraft.topicTooLong', { max: MAX_DISCUSSION_TEXT.toLocaleString(getLanguage()) })}
+                  </span>
+                  {attachments.enabled && (
+                    <button type="button" className="link-button" disabled={busy || voice.active || attachments.waiting} onClick={attachTopic}>
+                      {t('DiscussionDraft.attachTopic')}
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="chat-options">
                 {attachments.picker}
-                <span className="discussion-draft-readonly" data-tooltip={t('DiscussionDraft.membersReadOnlyHint')}>{t('DiscussionDraft.membersReadOnly')}</span>
-                {!researching && <span className="chat-options-note muted">{reviewing ? t('DiscussionDraft.revisions', { value1: rounds }) : t('DiscussionDraft.rounds_823', { value1: rounds })}</span>}
                 <span className="chat-dock-spacer" />
+                <span className="discussion-draft-readonly" data-tooltip={t('DiscussionDraft.membersReadOnlyHint')} data-tooltip-side="top-end"><LockIcon />{t('DiscussionDraft.membersReadOnly')}</span>
                 <VoiceInputButton voice={voice} />
                 <button type="button" className="button primary discussion-draft-start" data-tooltip={startLabel} data-tooltip-side="top-end" disabled={!canStart} onClick={() => void start()}>
-                  {busy ? t('DiscussionDraft.starting') : reviewing ? t('DiscussionDraft.startReview') : researching ? t('DiscussionDraft.startResearch') : t('DiscussionDraft.startDiscussion')}
+                  {busy ? t('DiscussionDraft.starting') : reviewing ? t('DiscussionDraft.startReview') : researching ? t('DiscussionDraft.startResearch') : free ? t('DiscussionDraft.startFreeChat') : t('DiscussionDraft.startDiscussion')}
                   <EnterIcon />
                 </button>
               </div>

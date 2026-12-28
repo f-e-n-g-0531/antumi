@@ -69,6 +69,20 @@ describe('CLI install identity and release versions', () => {
     expect(bundled).toMatchObject({ channel: 'desktop', command: null, latestUrl: null })
   })
 
+  it.each(['', '0123456789abcdef\\'])('leaves updates to Codex Desktop for its Windows bin folder (%s)', async (subdir) => {
+    const home = 'C:\\Users\\me'
+    const file = home + '\\AppData\\Local\\OpenAI\\Codex\\bin\\' + subdir + 'codex.exe'
+    const probes: string[][] = []
+    const target = await resolveCliTarget('codex', {
+      ...environment, checks: [{ tool: 'codex', status: 'ok', version: '1.0.0', path: file, signedIn: true }]
+    }, host({ platform: 'win32', home, run: async ({ args }) => {
+      probes.push(args)
+      return args[0] === '--version' ? 'codex-cli 1.0.0' : '  update   Update Codex'
+    } }))
+    expect(target).toMatchObject({ channel: 'desktop', command: null, latestUrl: null })
+    expect(probes).toEqual([])
+  })
+
   it.each(['npm', 'pnpm', 'bun'] as const)('proves %s ownership through the actual package bin', async (manager) => {
     const root = manager === 'bun' ? '/home/.bun/install/global/node_modules' : '/global/node_modules'
     const packageRoot = `${root}/@openai/codex`
@@ -112,10 +126,10 @@ describe('CLI install identity and release versions', () => {
     })
     expect(await resolveCliTarget('dsh', installed, npm)).toMatchObject({ channel: 'npm', version: '0.2.2-rc.5',
       command: { command: 'npm', args: ['install', '-g', '@deepseek-ai/dsh@latest'] }, latestUrl: 'https://registry.npmjs.org/@deepseek-ai/dsh/latest',
-      checkedVersion: '0.2.2-rc.5', rollback: { command: 'npm', args: ['install', '-g', '@deepseek-ai/dsh@0.2.2-rc.5'] } })
+      checkedVersion: '0.3.0-rc.2', rollback: { command: 'npm', args: ['install', '-g', '@deepseek-ai/dsh@0.3.0-rc.2'] } })
     // The checked release still shows on an installation nobody owns, with no command to go back by.
     const unowned = await resolveCliTarget('dsh', installed, { ...npm, canonical: async (file) => file })
-    expect(unowned).toMatchObject({ channel: 'unknown', command: null, latestUrl: null, checkedVersion: '0.2.2-rc.5' })
+    expect(unowned).toMatchObject({ channel: 'unknown', command: null, latestUrl: null, checkedVersion: '0.3.0-rc.2' })
     expect(unowned?.rollback).toBeUndefined()
   })
 
@@ -142,11 +156,30 @@ describe('CLI install identity and release versions', () => {
       run: async ({ command, args }) => {
         if (args[0] === '--version') return 'codex-cli 1.0.0'
         if (command !== 'brew') throw new Error('missing')
-        if (args[0] === '--prefix') return '/opt/homebrew/Caskroom/codex'
+        if (args[0] === '--prefix') {
+          if (args.includes('--cask')) throw new Error('invalid option: --cask')
+          if (args.length === 1) return '/opt/homebrew'
+          throw new Error('No available formula with the name "codex"')
+        }
         return JSON.stringify({ casks: [{ version: '2.0.0', installed: '1.0.0' }] })
       }
     }))
     expect(target).toMatchObject({ channel: 'homebrew', command: { command: 'brew', args: ['upgrade', '--cask', 'codex'] }, latestUrl: 'https://formulae.brew.sh/api/cask/codex.json' })
+  })
+
+  it('leaves a CLI outside the cask\'s folder alone, without asking brew about the cask', async () => {
+    const probes: string[][] = []
+    const target = await resolveCliTarget('codex', environment, host({
+      canonical: async (file) => file === '/bin/codex' ? '/opt/homebrew/Caskroom/codex-nightly/1.0.0/codex' : file,
+      run: async ({ command, args }) => {
+        if (args[0] === '--version') return 'codex-cli 1.0.0'
+        if (command !== 'brew') throw new Error('missing')
+        probes.push(args)
+        return args[0] === '--prefix' ? '/opt/homebrew' : JSON.stringify({ casks: [{ version: '2.0.0', installed: '1.0.0' }] })
+      }
+    }))
+    expect(target).toMatchObject({ channel: 'unknown', command: null })
+    expect(probes).toEqual([['--prefix']])
   })
 
   describe('OpenCode from Homebrew', () => {
@@ -328,5 +361,7 @@ describe('CLI install identity and release versions', () => {
     expect(await latestCliVersion(feed, async () => new Response(JSON.stringify({ tag_name: 'rust-v1.2.3' })))).toBe('1.2.3')
     await expect(latestCliVersion(feed, async () => new Response('', { status: 503 }))).rejects.toThrow('agent-cli-network')
     expect(await latestCliVersion(feed, async () => new Response('{}'))).toBeNull()
+    expect(await latestCliVersion(feed, async () => new Response('2.1.352\n', { headers: { 'Content-Type': 'text/plain' } }))).toBe('2.1.352')
+    await expect(latestCliVersion(feed, async () => new Response('<html>busy</html>'))).rejects.toThrow()
   })
 })

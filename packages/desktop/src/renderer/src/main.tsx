@@ -11,26 +11,43 @@ import { startCodeFont } from './code-font'
 import { startCloseBehavior } from './close-behavior'
 import { followDesktopPet, DesktopPetWindow } from './components/DesktopPetWindow'
 import { followRequestPopup, RequestPopup } from './components/RequestPopup'
-import { startCoreConnection, useCore } from './core-store'
+import { startHostConnection } from './core-store'
+import { useWindow } from './window-store'
 import { startDesktopPetHost } from './desktop-pet-host'
 import { startPanelWindowHost } from './panel-window-host'
-import { startPanelWindowPage, thisPanelKind } from './panel-window-page'
+import { startPluginPanels } from './plugin-panel-arrivals'
+import { thisPanelKind } from './panel-window-kind'
+import { startPanelWindowPage } from './panel-window-page'
 import { PanelWindow } from './components/PanelWindow'
 import { CloseConfirmDialog } from './components/CloseConfirmDialog'
+import { AddPullRequestDialog } from './components/AddPullRequestDialog'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import { ContactAuthorDialog } from './components/ContactAuthor'
 import { WindowErrorBoundary } from './components/WindowErrorBoundary'
 import { ServerFolderDialog } from './components/ServerFolderDialog'
 import { SettingsPage } from './components/SettingsPage'
-import { applyTitleBar } from './desktop-bridge'
+import { applyTitleBar, onConversationLinked } from './desktop-bridge'
+import { openLinkedConversation } from './linked-conversation'
 import { startInboxSeen } from './inbox-news'
-import { startNotifications } from './notifications'
+import { closeAllOf } from './host-leaving'
+import { startHostLinks } from './host-links'
+import { onHostLeaving } from './hosts'
+import { startNotifications, startWindowNotifications } from './notifications'
 import { startDisabledAgentsMirror } from './installed-agents'
 import { startUnattendedWidenedNotice } from './unattended-widened'
+import { startHostFilters } from './host-filter'
+import { startProjectKeys } from './project-keys'
 import { startProjectColorsMirror } from './project-colors'
+import { followHostPreferences } from './host-preferences'
+import { followNewWorkHost } from './new-work-host'
 import { followPreferences } from './preferences'
+import { followDismissedPetFailures } from './pet-dismissed-failures'
 import { startUnsavedEditRetries } from './unsaved-edits'
 import { startUiLanguage } from './language'
+import { languageReady } from './i18n'
+import { HostsKnown } from './components/HostScopes'
+import { startWindowHosts } from './window-host'
+import { startWebFiles } from './web-files'
 import { startWorktreeUpdates } from './worktree-store'
 
 // The card of waiting requests (main's request-popup.ts) is this page too, with only what it needs:
@@ -41,15 +58,26 @@ const panelKind = thisPanelKind()
 // The pet's playground (components/PetPlayground.tsx): the stage with a stand-in for the app, no core.
 const settingsPreview = import.meta.env.DEV && ['#pet-settings', '#settings'].includes(location.hash)
 const playground = location.hash === '#pet-playground' || settingsPreview
-if (settingsPreview) useCore.setState({ settingsOpen: true, settingsSection: location.hash === '#pet-settings' ? 'pet' : 'appearance' })
+if (settingsPreview) useWindow.setState({ settingsOpen: true, settingsSection: location.hash === '#pet-settings' ? 'pet' : 'appearance' })
 if (window.antumi?.platform) document.documentElement.dataset.platform = window.antumi.platform
 
 startUiLanguage()
 followPreferences()
+followHostPreferences()
+followNewWorkHost()
+followDismissedPetFailures()
 
+onHostLeaving(closeAllOf)
+startHostLinks()
+startHostFilters()
+
+// Everything that is of a host starts once that host is up: at once on this machine, and on a server
+// when the connection to it is, before which there is nothing to show of it.
+//
 // Outside React so StrictMode's double-mount can't start two loops.
 if (playground) {
-  if (new URLSearchParams(location.search).has('port')) startCoreConnection('requests')
+  const connects = new URLSearchParams(location.search).has('port')
+  void startWindowHosts((host) => connects ? startHostConnection(host, 'requests') : () => {})
   startAppearance()
   startBackgroundRest()
   startCodeFont()
@@ -57,58 +85,71 @@ if (playground) {
   document.documentElement.dataset.window = 'desktop-pet'
   const stopDesktopPet = followDesktopPet()
   window.addEventListener('beforeunload', stopDesktopPet, { once: true })
-  startCoreConnection('pet')
+  void startWindowHosts((host) => startHostConnection(host, 'pet'))
   startAppearance()
   startCodeFont()
 } else if (popup) {
   document.documentElement.dataset.window = 'request-popup'
   followRequestPopup()
-  startCoreConnection('requests')
+  void startWindowHosts((host) => startHostConnection(host, 'requests'))
   startAppearance()
   startCodeFont()
 } else if (panelKind) {
-  startPanelWindowPage()
-  startCoreConnection()
+  startPanelWindowPage(startWindowHosts((host) => startHostConnection(host)))
   startAppearance()
   startBackgroundRest()
   startCodeFont()
 } else {
-  startCoreConnection()
   startAppearance()
   startBackgroundRest()
   startCodeFont()
   applyTitleBar()
-  startUnsavedEditRetries()
-  startWorktreeUpdates()
-  startNotifications()
-  const stopDesktopPetHost = startDesktopPetHost()
-  window.addEventListener('beforeunload', stopDesktopPetHost, { once: true })
-  startInboxSeen()
-  startDisabledAgentsMirror()
-  startUnattendedWidenedNotice()
-  startProjectColorsMirror()
-  startPanelWindowHost()
   startCloseBehavior()
+  // What speaks for every host at once, told by each as it comes and goes.
+  startWindowNotifications()
+  onConversationLinked(openLinkedConversation)
+  startProjectKeys()
+  startPanelWindowHost()
+  startPluginPanels()
+  window.addEventListener('beforeunload', startDesktopPetHost(), { once: true })
+  void startWindowHosts((host) => {
+    const stops = [
+      startHostConnection(host),
+      startUnsavedEditRetries(host),
+      startWorktreeUpdates(host),
+      startWebFiles(host),
+      startNotifications(host),
+      startInboxSeen(host),
+      startDisabledAgentsMirror(host),
+      startUnattendedWidenedNotice(host),
+      startProjectColorsMirror(host)
+    ]
+    return () => stops.forEach((stop) => stop())
+  })
 }
 
 const root = document.getElementById('root')
 if (!root) {
   throw new Error('missing #root')
 }
-createRoot(root).render(
+// A language that is not bundled arrives as its own chunk: render once it is in, never in another.
+void languageReady().then(() => createRoot(root).render(
   <StrictMode>
     <WindowErrorBoundary>
-      {desktopPet
-        ? <DesktopPetWindow />
-        : (
-          <>
-            {settingsPreview ? <div className="app"><SettingsPage /></div> : playground ? <PetPlayground /> : popup ? <RequestPopup /> : panelKind ? <PanelWindow kind={panelKind} /> : <App />}
-            <ConfirmDialog />
-            <CloseConfirmDialog />
-            <ServerFolderDialog />
-          </>
-        )}
+      <HostsKnown>
+        {desktopPet
+          ? <DesktopPetWindow />
+          : (
+            <>
+              {settingsPreview ? <div className="app"><SettingsPage /></div> : playground ? <PetPlayground /> : popup ? <RequestPopup /> : panelKind ? <PanelWindow kind={panelKind} /> : <App />}
+              <AddPullRequestDialog />
+              <ConfirmDialog />
+              <CloseConfirmDialog />
+              <ServerFolderDialog />
+            </>
+          )}
+      </HostsKnown>
     </WindowErrorBoundary>
     {!desktopPet && <ContactAuthorDialog />}
   </StrictMode>
-)
+))

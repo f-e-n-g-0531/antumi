@@ -1,14 +1,16 @@
+import { useHostKey } from '../host-scope'
 import { AgentCalls } from './AgentCalls'
 import { useAgentCalls, useAgentCallsSupported } from '../agent-calls'
 import { t, tr } from '../i18n'
 import { HelperPanel } from './HelperPanel'
-import { useHelper, useHelperSupported } from '../helper-conversations'
+import { useHelper, useHelperSupported, withHelperTab } from '../helper-conversations'
 import { SquadWorkPanel } from './SquadWorkPanel'
 import { GitInspector } from './GitInspector'
 import { useEffect, useState } from 'react'
 import { openTodoCount, type RepoChanges, type Task, type SquadRun } from '@antumi/protocol'
 import { pathShortener, type PlanItem } from '../chat-state'
-import { clearInspectorFile, refreshConversationRuleSnapshots, setInspectorOpen, setTaskInspectorTab, showInspectorFile, showTaskPlan, useCodingRulesEnabled, useConversationRuleSnapshots, useCore } from '../core-store'
+import { refreshConversationRuleSnapshots, useCodingRulesEnabled, useConversationRuleSnapshots, useCore } from '../core-store'
+import { clearInspectorFile, setInspectorOpen, setTaskInspectorTab, showInspectorFile, showTaskPlan, useWindow } from '../window-store'
 import { createDiffFileNavigation, flattenInspectorChanges } from '../diff-file-navigation'
 import { changedFileIndex } from '../inspector-file'
 import { usePreferences } from '../preferences'
@@ -18,8 +20,6 @@ import { ProjectGroups, ProjectRow, useProjectHeads } from './BranchStatus'
 import { ChatPlanView } from './ChatPlan'
 import { ChangedFiles, CommitList, fetchTaskChanges, FileDiffView, GIT_TABS, InspectorPanel, useFocusCount, type InspectorTab } from './Inspector'
 import { TodoPanel } from './TodoPanel'
-import { PullRequestPanel } from './PullRequestPanel'
-import { pullRequestsHost, usePullRequests } from '../pull-requests'
 import { useConversationTodos, useTodosShown } from '../conversation-todos'
 import { projectName } from './ProjectPicker'
 import { WireLogView } from './WireLogView'
@@ -50,6 +50,7 @@ function useTaskChanges(taskId: string, updatedAt: number, refreshCount: number)
 }
 
 function ChangeList({ changes, onOpen }: { changes: RepoChanges[] | null; onOpen: (repo: string, file: string) => void }) {
+  const host = useHostKey()
   if (changes === null) return <p className="inspector-empty muted">{t('ConversationInspector.loadingChanges')}</p>
   const compared = changes.filter((repo) => repo.base)
   if (compared.length === 0) return <p className="inspector-empty muted">{t('TaskInspector.thisTaskHasNoWorktreeYetAgentChanges')}</p>
@@ -57,7 +58,7 @@ function ChangeList({ changes, onOpen }: { changes: RepoChanges[] | null; onOpen
     <div className="branch-status inspector-repos">
       <ProjectGroups items={compared}>
         {(repo, primary) => (
-          <section key={repo.path} className="branch-status-project inspector-repo" data-primary={primary || undefined} aria-label={projectName(repo.path)}>
+          <section key={repo.path} className="branch-status-project inspector-repo" data-primary={primary || undefined} aria-label={projectName(host, repo.path)}>
             <ProjectRow path={repo.path} branch={repo.branch}>
               <span className="inspector-row-since">{tr('TaskInspector.since', { value1: <span className="mono">{repo.base}</span> })}</span>
             </ProjectRow>
@@ -94,23 +95,22 @@ export function TaskInspector({ task, widthRatio, onWidthRatioChange, plans = []
   const helper = useHelper(helperSupported ? conversationId : null)
   const gitRevision = useCore((state) => state.gitRevision)
   const rpc = useCore((state) => state.rpc)
-  const wanted = useCore((state) => state.taskInspectorTab)
-  const selectedPlan = useCore((state) => state.taskInspectorPlan)
+  const wanted = useWindow((state) => state.taskInspectorTab)
+  const selectedPlan = useWindow((state) => state.taskInspectorPlan)
   const worktree = task.repos.some((repo) => repo.worktreePath !== null)
   const todosShown = useTodosShown() && task.conversationId !== null
   const todos = useConversationTodos(todosShown ? task.conversationId : null)
   const codingRulesEnabled = useCodingRulesEnabled() && Boolean(parent)
   const ruleSnapshots = useConversationRuleSnapshots(codingRulesEnabled ? conversationId : null)
   const rulesSummary = summarizeConversationRules(ruleSnapshots, Boolean(parent?.codingRulesDisabled))
-  const pullRequests = usePullRequests(task.id)
   const sourceUpdates = useSourceUpdateSummary(task.source ? { kind: 'task', id: task.id } : null)
-  const tabs: InspectorTab[] = [...(helper ? ['helper' as const] : []), ...(calls?.length ? ['delegation' as const] : []),...(squadRuns.length ? ['squad' as const] : []),...(worktree ? GIT_TABS : []), ...(pullRequests.length > 0 ? ['pullRequest' as const] : []), ...(sourceUpdates ? ['source' as const] : []), ...(plans.length > 0 ? ['plan' as const] : []), ...(todosShown ? ['todos' as const] : []), ...(codingRulesEnabled && rulesSummary.visible ? ['rules' as const] : []), ...(wire && task.conversationId ? ['wire' as const] : [])]
+  const tabs = withHelperTab([...(calls?.length ? ['delegation' as const] : []),...(squadRuns.length ? ['squad' as const] : []),...(worktree ? GIT_TABS : []), ...(sourceUpdates ? ['source' as const] : []), ...(plans.length > 0 ? ['plan' as const] : []), ...(todosShown ? ['todos' as const] : []), ...(codingRulesEnabled && rulesSummary.visible ? ['rules' as const] : []), ...(wire && task.conversationId ? ['wire' as const] : [])], helperSupported, helper)
   const tab = tabs.includes(wanted) ? wanted : (tabs[0] ?? 'changes')
   const [refreshCount, setRefreshCount] = useState(0)
   const [gitMaximized, setGitMaximized] = useState(false)
   useEffect(() => { setGitMaximized(false) }, [wanted, task.id])
 
-  const selected = useCore((state) => state.inspectorFile?.kind === 'task' && state.inspectorFile.id === task.id ? state.inspectorFile : null)
+  const selected = useWindow((state) => state.inspectorFile?.kind === 'task' && state.inspectorFile.id === task.id ? state.inspectorFile : null)
   const selectedFolder = task.repos.find((repo) => repo.path === selected?.project)?.worktreePath
   const changedFilesView = usePreferences((state) => state.changedFilesView)
   const changes = useTaskChanges(task.id, task.updatedAt, refreshCount)
@@ -130,7 +130,6 @@ export function TaskInspector({ task, widthRatio, onWidthRatioChange, plans = []
   return (
     <InspectorPanel
       label={t('TaskInspector.taskInspector')}
-      pullRequestsOnGitLab={pullRequestsHost(pullRequests) === 'gitlab'}
       maximized={tab === 'branch' && gitMaximized}
       ratio={widthRatio}
       onRatioChange={onWidthRatioChange}
@@ -164,8 +163,6 @@ export function TaskInspector({ task, widthRatio, onWidthRatioChange, plans = []
           <WireLogView conversationId={task.conversationId} />
         ) : tab === 'source' ? (
           <SourceUpdatesPanel key={task.id} target={{ kind: 'task', id: task.id }} inspector />
-        ) : tab === 'pullRequest' ? (
-          <PullRequestPanel task={task} />
         ) : tab === 'plan' ? (
           <ChatPlanView conversationId={task.conversationId ?? null} plans={plans} selected={selectedPlan} onSelect={showTaskPlan} note={planNote} />
         ) : tab === 'branch' ? (

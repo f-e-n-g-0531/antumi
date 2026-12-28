@@ -1,3 +1,4 @@
+import type { AgentKind } from '../agent'
 import type { ChatCommand, ChatPermissionMode } from '../chat'
 import type { InstructionDelivery } from '../coding-rules'
 import type { ModelPrice } from '../model-cost'
@@ -9,9 +10,17 @@ export type AgentModeText = { label: string; description: string }
 // the agent's rules here rather than re-encoding them, and a new agent is one more descriptor.
 export type AgentDescriptor = {
   label: string
-  translations?: { en: Partial<Pick<AgentDescriptor, 'label' | 'modes' | 'backendNames' | 'environment' | 'usageWhere' | 'nativePlanRun' | 'accountKeys' | 'accountSites'>> }
+  // Where a card has room for a few letters only; the full label stays in its tooltip.
+  shortLabel?: string
+  // Required in system.hello reads before sending this agent to a client with a closed enum.
+  clientRead?: string
+  translations?: { en: Partial<Pick<AgentDescriptor, 'label' | 'modes' | 'backendNames' | 'environment' | 'usageWhere' | 'nativePlanRun' | 'accountKeys' | 'accountSites' | 'accountCheckin' | 'nativeCheckin'>> }
   // The command the user runs themselves, to sign in or refresh its credentials.
   cli: string
+  // Set only when two agents always use the same installation, including its detector and updater.
+  cliOwner?: AgentKind
+  // Where it makes worktrees of its own (for its subagents), inside a project; `/` between folders.
+  worktreeDir?: string
   // How Antumi delivers start-up instructions to this agent. Unset means 'first-message'
   // (prepended silently to the first non-command turn on the wire).
   instructionDelivery?: InstructionDelivery
@@ -29,6 +38,9 @@ export type AgentDescriptor = {
   backendNames?: Readonly<Record<string, string>>
   // What it ran on before it had a choice: a stage that recorded none, and an install from then.
   legacyBackend?: string
+  // A chat stage lists reasoning levels only for the model it runs, not the whole catalog, so a
+  // stopped chat's next model and effort come from the catalog.
+  partialStageCatalog?: boolean
   // Backend used whenever this agent runs on a model provider, overriding the active native runtime.
   providerBackend?: string
   // Modes available when running on a model provider, where they differ from backendModes/startModes.
@@ -39,6 +51,12 @@ export type AgentDescriptor = {
   // picked with it and starts here only where the agent has neither bypass nor a careful unattended
   // mode; members keep read-only by their prompt whatever the mode.
   discussionMode: ChatPermissionMode
+  // Whether bypass can coexist with protected reference directories.
+  bypassWithReferences?: false
+  bypassMode?: ChatPermissionMode
+  legacyPermissionModes?: Readonly<Partial<Record<ChatPermissionMode, ChatPermissionMode | null>>>
+  runtimeAutoMode?: true
+  modelIdLabel?: (id: string) => string
   // What it works in as a squad's leader or read-only member: its folders stay read-only whatever
   // the mode, so not a planning mode, in which it would propose a plan rather than do the work.
   readOnlyMode: ChatPermissionMode
@@ -47,6 +65,8 @@ export type AgentDescriptor = {
   // accepting edits.
   unattendedModes?: readonly ChatPermissionMode[]
   capabilities: {
+    // An isolated native store is shared by this agent or scoped to its selected account.
+    isolatedHistory?: 'agent' | 'account'
     // False when a stage required to keep its workspace read-only cannot start. Unset means supported.
     readOnly?: boolean
     // False when its plan mode cannot offer a plan for approval and handoff to a team.
@@ -68,11 +88,15 @@ export type AgentDescriptor = {
     skills: boolean
     // Takes the user's MCP servers at its start, beside Antumi's (Settings → MCP).
     userMcp: boolean
+    // False when the agent cannot take Antumi's own server either (delegation, to-dos, memory).
+    antumiMcp?: false
     // The wires it can reach a third-party model provider over, the one it prefers first; none, and
     // it only runs on its own account.
     modelProviders: readonly ProviderWire[]
     // Signs in to more than one account, each in a config folder of its own (agent-account.ts).
     accounts: boolean
+    // Takes a speed tier when a session opens, from those its model list offers for the account.
+    serviceTiers?: true
     // Starts with only the named MCP tools able to act: no native machine access, none of the user's
     // settings, MCP servers, skills or plugins. What a stranger's question may run on (a chat
     // platform's, docs/CHANNELS.md). images: whether it still takes pictures then, as it does where
@@ -83,6 +107,11 @@ export type AgentDescriptor = {
     // too late is refused or runs at once, where whoever waits on the turn can see it. Unset: it
     // takes none into a turn, or may run one later with nothing said, after the work was handed back.
     managedSteer?: boolean
+    // A turn of its own follows when work it left running in the background ends (Claude Code starts
+    // one, Antumi starts it for Codex), unless the user stopped that work: a conversation another one
+    // manages waits for that turn before its result is read. Unset: nothing comes after its turn, so
+    // its end is the work's.
+    backgroundWake?: true
     // Streaming metrics a turn can report for its model requests. Unset: the protocol exposes none.
     turnMetrics?: { ttfb?: boolean; tps?: boolean }
     // The memory its CLI keeps by itself still comes along when it runs as a saved agent: it has no
@@ -100,11 +129,28 @@ export type AgentDescriptor = {
   // Reads each account's credits with a token the user gives it (WorkBuddy's), and may claim the day's check-in on the sites
   // that have one: the editions of accountKeys whose service has a check-in.
   accountCredits?: { checkinEditions: readonly string[] }
+  // The editions of accountKeys whose accounts may also be signed in in the browser, as the service's own client does it; core renews
+  // the sign-in. Older clients offer it only where accountCredits is set.
+  accountBrowserSignIn?: { editions: readonly string[] }
+  // Claims the day's check-in with each account's own sign-in (TRAE's: there is no token to give), where that sign-in is at one
+  // of these sites (accountSites ids). enable: the switch, off by default, before which none of it is read; hint: what the switch
+  // that claims it every day says of it; deviceMissing: what this computer needs before it can claim one (AccountCheckin.blocked);
+  // signInUnsupported: what an account is told whose kind of sign-in has no check-in to read (AccountCheckin.unsupported).
+  accountCheckin?: { sites: readonly string[]; enable: { label: string; hint: string }; hint: string; deviceMissing: string; signInUnsupported?: string }
+  // For a single-account agent whose check-in status is only read, never claimed (Doubao's): signInUnsupported is what an
+  // account is told where its sign-in cannot be read to show the status; deviceMissing: what this computer needs before it
+  // can be read; appUrl: the link that opens the app the user checks in in.
+  nativeCheckin?: { signInUnsupported: string; deviceMissing: string; appUrl: string; ended?: string }
+  // Daily login reward claimed with the desktop app's sign-in, outside managed accounts.
+  desktopLoginPoints?: true
   // What its conversations make with the account they run as, spending that account's credits: tools only its own conversations get.
   accountMedia?: readonly ('image' | 'video')[]
   // Needs Antumi's MCP step-progress tool because its headless protocol leaves out its own checklist tool.
   mcpStepChecklist?: true
-  // Has plugin marketplaces of its own, browsed and installed from in Settings → Accounts.
+  // The user's own account can be signed out (accounts.signOut): what it signs in with is kept for Antumi alone, so no other
+  // program of theirs is signed out with it.
+  accountSignOut?: true
+  // Has plugin marketplaces of its own, browsed and installed from its tab in Settings → Skills.
   accountPlugins?: true
   // Its file tools reach only the primary project: it gets at the others, a task's reference
   // projects among them, through commands alone. Clients say so where it is given several.
@@ -131,11 +177,15 @@ export type AgentDescriptor = {
   // Where a usage reset can be used.
   usageWhere: string
   quotaAutomation?: { model: string; resetCredits: boolean }
-  // Its product on limitreset.net, which gathers the resets its service announces for everyone.
+  // The product core asks the community reset trackers about (reset-announcements.ts): limitreset.net's
+  // name for it, or one only a site of its own follows.
   resetTracker?: string
   // The models it is cheapest on, for a small one-off job such as translating a reply: preferred
   // first, each matched against its catalog in the catalog's order (newest first). See quickModel.
   quickModels?: readonly RegExp[]
+  // One-off quick jobs never fall back to the agent's default model when none of quickModels is in
+  // its catalog (they run over its chat driver, where the default may be its dearest).
+  quickNeedsModel?: true
   // The files it keeps its memory across conversations in. Saving to them after its answer is
   // bookkeeping, so a finished turn folds that away rather than its answer.
   memoryFiles?: RegExp

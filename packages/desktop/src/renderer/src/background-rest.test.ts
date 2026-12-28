@@ -25,8 +25,10 @@ function stubWindow() {
   return { state, fire, resting: () => 'resting' in dataset }
 }
 
-async function start() {
+// Pausing is off until the user turns it on.
+async function start({ pause = true } = {}) {
   const module = await import('./background-rest')
+  if (pause) (await import('./preferences')).setPreference('pauseBackgroundAnimations', true)
   module.startBackgroundRest()
   return module
 }
@@ -37,6 +39,13 @@ beforeEach(() => {
 })
 
 describe('background rest', () => {
+  it('keeps animating in the background until the user asks it to pause', async () => {
+    const win = stubWindow()
+    win.state.focused = false
+    await start({ pause: false })
+    expect(win.resting()).toBe(false)
+  })
+
   it('rests while another window has the keyboard', async () => {
     const win = stubWindow()
     const { useBackgroundRest } = await start()
@@ -62,6 +71,24 @@ describe('background rest', () => {
     // The window itself loses the keyboard: the page blurs too.
     page.listener?.('tab-1', false)
     expect(win.resting()).toBe(true)
+  })
+
+  it('applies the preference immediately while the window is unfocused', async () => {
+    const win = stubWindow()
+    win.state.focused = false
+    const { useBackgroundRest } = await start()
+    const { setPreference } = await import('./preferences')
+    expect(win.resting()).toBe(true)
+
+    setPreference('pauseBackgroundAnimations', false)
+    expect(win.resting()).toBe(false)
+    expect(useBackgroundRest.getState().resting).toBe(false)
+    win.fire('blur')
+    expect(win.resting()).toBe(false)
+
+    setPreference('pauseBackgroundAnimations', true)
+    expect(win.resting()).toBe(true)
+    expect(useBackgroundRest.getState().resting).toBe(true)
   })
 
   it('follows the keyboard from one page to another whichever order the news comes in', async () => {

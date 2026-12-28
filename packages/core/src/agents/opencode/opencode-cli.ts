@@ -10,15 +10,17 @@ import { Rejection } from '../../rejection'
 import { checkCliVersion } from '../cli-version-check'
 import type { AgentDetection } from '../agent-adapter'
 import { AcpDriver } from '../acp/acp-driver'
+import { prepareIsolatedHistoryHome } from '../isolated-history'
+import { opencodeHistoryEnv } from './opencode-history'
 import { opencodeDialect } from './opencode-dialect'
 
 const execute = promisify(execFile)
 
 const CATALOG_TIMEOUT_MS = 60_000
 
-async function output(command: string, args: string[], cwd?: string, timeout = 10_000, maxBuffer = 1024 * 1024): Promise<string> {
+export async function opencodeOutput(command: string, args: string[], cwd?: string, timeout = 10_000, maxBuffer = 1024 * 1024, env: Record<string, string> = {}): Promise<string> {
   await refreshActiveAgentProxy()
-  const launch = launchFile(command, args, buildActiveAgentChildEnv('opencode', { OPENCODE_DISABLE_AUTOUPDATE: '1' }))
+  const launch = launchFile(command, args, buildActiveAgentChildEnv('opencode', { OPENCODE_DISABLE_AUTOUPDATE: '1', ...env }))
   const pending = execute(launch.file, launch.args, { cwd, env: launch.env, timeout, maxBuffer, windowsHide: true })
   pending.child.stdin?.end()
   const result = await pending
@@ -31,8 +33,8 @@ export function opencodeCompatible(version: string | null): boolean {
   return major >= 2
 }
 
-async function opencodeVersion(command: string): Promise<string | null> {
-  return parseVersion(await output(command, ['--version']).catch(() => ''))
+export async function opencodeVersion(command: string): Promise<string | null> {
+  return parseVersion(await opencodeOutput(command, ['--version']).catch(() => ''))
 }
 
 // It signs in to no account of its own: any provider it has a key for will do, so whether it
@@ -76,19 +78,29 @@ export function parseOpenCodeModels(printed: string): ChatCatalog | null {
   }
 }
 
-export async function opencodeCatalog(cwd: string): Promise<ChatCatalog | null> {
+export async function opencodeCatalog(cwd: string, _account?: unknown, isolatedHistory = false): Promise<ChatCatalog | null> {
   const command = await requireOpenCode()
+  const env = opencodeHistoryEnv(isolatedHistory ? await prepareIsolatedHistoryHome(cwd, 'opencode') : undefined)
   // Use a private server so discovery does not start a shared service.
-  const printed = await output(command, ['api', '--standalone', 'GET', '/api/model', '--param', `location[directory]=${cwd}`], cwd, 30_000).catch(() => '')
+  const printed = await opencodeOutput(command, ['api', '--standalone', 'GET', '/api/model', '--param', `location[directory]=${cwd}`], cwd, 30_000, undefined, env).catch(() => '')
   const catalog = parseOpenCodeModels(printed)
-  if (catalog) return catalog
-  // The standalone snapshot can arrive before providers finish loading. ACP waits for them,
-  // and the in-memory database keeps its probe session out of the user's history.
-  return probeChatCatalog(
-    new AcpDriver(opencodeDialect, 'catalog', { cwd, extraDirs: [], resume: null }, true),
-    { command, args: ['acp'], env: { OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DB: ':memory:' } },
-    cwd, CATALOG_TIMEOUT_MS, 'opencode'
-  )
+  // The standalone snapshot can arrive before every provider finishes loading, so mark it live
+  // without claiming completeness.
+  if (catalog) return { ...catalog, source: 'probe', complete: false, observedAt: Date.now() }
+  // The standalone snapshot can arrive before providers finish loading. ACP waits for them and
+  // reads the user's own database, so saved account credentials enable their providers. Its
+  // empty session is deleted afterwards so the probe leaves no session in the user's history.
+  const driver = new AcpDriver(opencodeDialect, 'catalog', { cwd, extraDirs: [], resume: null }, true)
+  try {
+    return await probeChatCatalog(
+      driver,
+      { command, args: ['acp'], env: { OPENCODE_DISABLE_AUTOUPDATE: '1', ...env } },
+      cwd, CATALOG_TIMEOUT_MS, 'opencode'
+    )
+  } finally {
+    const session = driver.providerSessionId()
+    if (session) await opencodeApi('DELETE', `/api/session/${encodeURIComponent(session)}`, cwd, undefined, isolatedHistory ? env : undefined).catch(() => {})
+  }
 }
 
 const ApiError = z.looseObject({ message: z.string() })
@@ -97,9 +109,9 @@ const ApiError = z.looseObject({ message: z.string() })
 // it finds the session where the agent keeps it, as the environment the agent starts with says. Its
 // query goes in the path, as --param fills only an operation's own parameters. The answer's JSON, or
 // null where it printed none; a refusal throws with its message.
-export async function opencodeApi(method: 'GET' | 'POST' | 'DELETE', path: string, cwd: string, body?: unknown): Promise<unknown> {
+export async function opencodeApi(method: 'GET' | 'POST' | 'DELETE', path: string, cwd: string, body?: unknown, env?: Record<string, string>): Promise<unknown> {
   const args = ['api', '--standalone', method, path, ...(body === undefined ? [] : ['--data', JSON.stringify(body)])]
-  const printed = await output(await requireOpenCode(), args, cwd, 60_000, 64 * 1024 * 1024).catch((error: unknown) => {
+  const printed = await opencodeOutput(await requireOpenCode(), args, cwd, 60_000, 64 * 1024 * 1024, env).catch((error: unknown) => {
     const stdout = error instanceof Error && 'stdout' in error && typeof error.stdout === 'string' ? error.stdout : ''
     let refused: string | undefined
     try { refused = ApiError.safeParse(JSON.parse(stdout)).data?.message } catch { refused = undefined }

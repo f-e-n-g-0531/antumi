@@ -1,5 +1,5 @@
 import type { UiLocale } from '../localization'
-import type { AgentKind } from '../agent'
+import { AGENT_KINDS, type AgentKind } from '../agent'
 import { ChatPermissionMode } from '../chat'
 import type { AgentDescriptor, AgentModeText } from './agent-descriptor'
 import { claude } from './claude'
@@ -21,17 +21,37 @@ import { mcode } from './mcode'
 import { workbuddy } from './workbuddy'
 import { qoder, qodercn } from './qoder'
 import { kiro } from './kiro'
+import { doubao } from './doubao'
+import { raccoon } from './raccoon'
+import { openclaw } from './openclaw'
+import { penguin } from './penguin'
 
 export type { AgentDescriptor, AgentModeText } from './agent-descriptor'
-export { modelPrice } from './model-prices'
+export { datedModel, modelPrice } from './model-prices'
 export { CODEX_CHAT_COMMANDS } from './codex'
 
 // One entry per agent kind: one left out fails to compile.
-export const AGENT_DESCRIPTORS = { claude, codex, cursor, opencode, pi, dsh, antigravity, zcode, kimi, gemini, codebuddy, codearts, trae, omp, hermes, workbuddy, mcode, qoder, qodercn, kiro } satisfies Record<AgentKind, AgentDescriptor>
+export const AGENT_DESCRIPTORS = { claude, codex, cursor, opencode, pi, dsh, antigravity, zcode, kimi, gemini, codebuddy, codearts, trae, omp, hermes, workbuddy, mcode, qoder, qodercn, kiro, doubao, raccoon, openclaw, penguin } satisfies Record<AgentKind, AgentDescriptor>
+
+export const AGENT_READS = Object.values(AGENT_DESCRIPTORS).flatMap((agent) => agent.clientRead ? [agent.clientRead] : [])
 
 export function agentDescriptor(kind: AgentKind, locale: UiLocale = 'zh-CN'): AgentDescriptor {
   const descriptor = AGENT_DESCRIPTORS[kind]
   return locale === 'en' ? { ...descriptor, ...descriptor.translations?.en } : descriptor
+}
+
+export function agentCliOwner(kind: AgentKind): AgentKind {
+  return agentDescriptor(kind).cliOwner ?? kind
+}
+
+const cliUsers = new Map<AgentKind, readonly AgentKind[]>()
+for (const kind of AGENT_KINDS) {
+  const owner = agentCliOwner(kind)
+  cliUsers.set(owner, [...(cliUsers.get(owner) ?? []), kind])
+}
+
+export function agentsUsingCli(kind: AgentKind): readonly AgentKind[] {
+  return cliUsers.get(agentCliOwner(kind)) ?? [kind]
 }
 
 // A mode a stage reports, as the agent names it; undefined for one Antumi has no name for.

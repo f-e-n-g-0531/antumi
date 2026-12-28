@@ -1,4 +1,4 @@
-import { getLocale, t } from '../i18n'
+import { getLanguage, t } from '../i18n'
 import { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { languages } from '@codemirror/language-data'
@@ -8,7 +8,8 @@ import { Compartment, EditorState, Prec, type Text } from '@codemirror/state'
 import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view'
 import { indentationMarkers } from '@replit/codemirror-indentation-markers'
 import { tags } from '@lezer/highlight'
-import { perform } from '../core-store'
+import { usePerform, useHostKey } from '../core-store'
+import { markdownStart, MAX_HIGHLIGHT_BYTES, readFileText } from '../file-text'
 import { dropFileDraft, fileDraft, fileScopeKey, fileScopeParams, keepFileDraft, markedDirty, registerFileDraft, saveFileScroll, updateFileTabs, useFileTabs, type FileScope, type FileTab } from '../file-tabs'
 import { copyFileText } from '../file-actions'
 import { fileQuoteText, quoteFileInChat, selectedFilePassage, useFileQuoteTarget } from '../file-quotes'
@@ -20,6 +21,7 @@ import { createFileSearchPanel, runFileSearchShortcut } from '../file-search-pan
 import { FileImage } from './FileImage'
 import { askConfirm } from '../confirm-dialog'
 import { usePreferences } from '../preferences'
+import { useMarkdownThemePacks } from '../markdown-theme-choices'
 import { resolveMarkdownTheme } from '../markdown-theme-packs'
 
 const FileMarkdown = lazy(() => import('./FileMarkdown').then((module) => ({ default: module.FileMarkdown })))
@@ -88,18 +90,23 @@ export type FileSourceHandle = { search(): void; save(): void }
 // `disk`: the file changed on disk under unsaved edits; `conflict`: a save found it changed.
 type Notice = 'disk' | 'conflict' | null
 
-export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
-  scope: FileScope; tab: FileTab; disk: FileDisk; wrap: boolean; writable: boolean; preview: boolean; ref?: Ref<FileSourceHandle>
+// `startOnly`: long Markdown, of which just the start is previewed.
+export function FileSource({ scope, tab, disk, wrap, writable, startOnly, preview, ref }: {
+  scope: FileScope; tab: FileTab; disk: FileDisk; wrap: boolean; writable: boolean; startOnly: boolean; preview: boolean; ref?: Ref<FileSourceHandle>
 }) {
+  const hostKey = useHostKey()
+  const perform = usePerform()
   const key = fileScopeKey(scope)
   const markdownTheme = usePreferences((state) => state.markdownTheme)
-  const markdownThemePacks = usePreferences((state) => state.markdownThemePacks)
+  const markdownThemePacks = useMarkdownThemePacks()
   const markdownBase = resolveMarkdownTheme(markdownTheme, markdownThemePacks).base
   const host = useRef<HTMLDivElement>(null)
   const rendered = useRef<HTMLDivElement>(null)
   const conversationId = useFileQuoteTarget(scope)
   const saveKey = useShortcutLabel('save-file')
   const editor = useRef<EditorView | null>(null)
+  // Moves on with every newer read or save, so a reload's read that lost the race is dropped.
+  const revision = useRef(0)
   const base = useRef<{ text: string; doc: Text | null; mtimeMs: number | null }>({ text: disk.text, doc: null, mtimeMs: disk.mtimeMs })
   const [menu, setMenu] = useState<{ at: MenuPoint; selected: string; text: string; quote: string | null } | null>(null)
   const [notice, setNotice] = useState<Notice>(null)
@@ -117,7 +124,7 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
   const setBase = (text: string, mtimeMs: number | null) => { base.current = { text, doc: null, mtimeMs } }
   const syncDirty = (view: EditorView) => {
     const dirty = !view.state.doc.eq(baseDoc(view))
-    updateFileTabs(key, (state) => markedDirty(state, path, dirty))
+    updateFileTabs(hostKey, key, (state) => markedDirty(state, path, dirty))
     return dirty
   }
   const replace = (view: EditorView, text: string) => {
@@ -135,9 +142,10 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
     setSaving(false)
     if (!result || editor.current !== view) return
     if (result.kind === 'conflict') { setNotice('conflict'); return }
+    revision.current += 1
     setBase(text, result.mtimeMs)
     setNotice(null)
-    if (!syncDirty(view)) dropFileDraft(key, path)
+    if (!syncDirty(view)) dropFileDraft(hostKey, key, path)
   }
   const saveRef = useRef(save)
   saveRef.current = save
@@ -146,13 +154,15 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
   const reload = async () => {
     const view = editor.current
     if (!view) return
-    const read = await perform((rpc) => rpc.call('files.read', { ...fileScopeParams(scope), path }))
-    if (read?.kind !== 'text' || editor.current !== view) return
-    setBase(read.text, read.mtimeMs ?? null)
+    const asked = ++revision.current
+    const read = await perform((rpc) => readFileText(rpc, scope, path))
+    if (read?.kind !== 'text' || editor.current !== view || revision.current !== asked) return
+    setBase(read.text, read.mtimeMs)
     replace(view, read.text)
+    setPreviewText(read.text)
     setNotice(null)
     syncDirty(view)
-    dropFileDraft(key, path)
+    dropFileDraft(hostKey, key, path)
   }
 
   useImperativeHandle(ref, () => ({
@@ -164,7 +174,7 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
     if (!host.current) return
     let current = true
     const language = new Compartment()
-    const draft = fileDraft(key, path)
+    const draft = fileDraft(hostKey, key, path)
     if (draft) setBase(draft.base, draft.mtimeMs)
     const view = new EditorView({
       parent: host.current,
@@ -190,36 +200,40 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
       })
     })
     editor.current = view
-    const releaseDraft = registerFileDraft(key, path, () => view.state.doc.eq(baseDoc(view))
+    // Splitting a large file into lines a second time is felt.
+    if (!draft) base.current.doc = view.state.doc
+    const releaseDraft = registerFileDraft(hostKey, key, path, () => view.state.doc.eq(baseDoc(view))
       ? null : { text: view.state.sliceDoc(), base: base.current.text, mtimeMs: base.current.mtimeMs })
     syncDirty(view)
-    const saved = useFileTabs.getState()[key]?.tabs.find((tab) => tab.file.path === path)
+    const saved = useFileTabs.of(hostKey).getState()[key]?.tabs.find((tab) => tab.file.path === path)
     const restore = requestAnimationFrame(() => {
       view.scrollDOM.scrollTop = saved?.scrollTop ?? 0
       view.scrollDOM.scrollLeft = saved?.scrollLeft ?? 0
     })
-    const scroll = () => saveFileScroll(key, path, view.scrollDOM.scrollTop, view.scrollDOM.scrollLeft)
+    const scroll = () => saveFileScroll(hostKey, key, path, view.scrollDOM.scrollTop, view.scrollDOM.scrollLeft)
     view.scrollDOM.addEventListener('scroll', scroll)
-    const description = LanguageDescription.matchFilename(languages, path.split(/[\\/]/).at(-1) ?? path)
+    const description = disk.text.length > MAX_HIGHLIGHT_BYTES ? null : LanguageDescription.matchFilename(languages, path.split(/[\\/]/).at(-1) ?? path)
     if (description) void description.load().then((support) => {
       if (current) view.dispatch({ effects: language.reconfigure(support) })
     }).catch(() => {})
     return () => {
+      revision.current += 1
       releaseDraft()
       current = false
       cancelAnimationFrame(restore)
       view.scrollDOM.removeEventListener('scroll', scroll)
       // Kept while the tab stays open, so switching tabs or panels loses nothing; a closed tab was confirmed.
-      const open = useFileTabs.getState()[key]?.tabs.some((tab) => tab.file.path === path)
-      if (open && !view.state.doc.eq(baseDoc(view))) keepFileDraft(key, path, { text: view.state.sliceDoc(), base: base.current.text, mtimeMs: base.current.mtimeMs })
-      else dropFileDraft(key, path)
+      const open = useFileTabs.of(hostKey).getState()[key]?.tabs.some((tab) => tab.file.path === path)
+      if (open && !view.state.doc.eq(baseDoc(view))) keepFileDraft(hostKey, key, path, { text: view.state.sliceDoc(), base: base.current.text, mtimeMs: base.current.mtimeMs })
+      else dropFileDraft(hostKey, key, path)
       view.destroy()
       editor.current = null
     }
-  }, [key, path])
+  }, [key, path, hostKey])
 
   // A fresh read: taken as is under no edits, else only noted, so typing is never thrown away.
   useEffect(() => {
+    revision.current += 1
     const view = editor.current
     if (!view) return
     if (view.state.sliceDoc() === disk.text) {
@@ -233,7 +247,7 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
       setNotice((notice) => notice ?? 'disk')
     }
   }, [disk])
-  useEffect(() => { editor.current?.dispatch({ effects: wording.reconfigure(editorPhrases()) }) }, [getLocale()])
+  useEffect(() => { editor.current?.dispatch({ effects: wording.reconfigure(editorPhrases()) }) }, [getLanguage()])
   useEffect(() => { editor.current?.dispatch({ effects: wrapping.reconfigure(wrap ? EditorView.lineWrapping : []) }) }, [wrap])
   useEffect(() => { editor.current?.dispatch({ effects: editing.reconfigure(editable(writable, path)) }) }, [writable, path])
   useEffect(() => {
@@ -247,10 +261,10 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
     const frame = requestAnimationFrame(() => {
       view.dispatch({ selection: { anchor: line }, effects: EditorView.scrollIntoView(line, { y: 'center' }) })
       view.focus()
-      updateFileTabs(key, (state) => ({ ...state, tabs: state.tabs.map((each) => each.file.path === path && each.reveal === tab.reveal ? { ...each, line: null } : each) }))
+      updateFileTabs(hostKey, key, (state) => ({ ...state, tabs: state.tabs.map((each) => each.file.path === path && each.reveal === tab.reveal ? { ...each, line: null } : each) }))
     })
     return () => cancelAnimationFrame(frame)
-  }, [key, path, tab.line, tab.reveal])
+  }, [key, path, tab.line, tab.reveal, hostKey])
 
   return <>
     {notice && <div className="file-notice" role="alert">
@@ -262,7 +276,7 @@ export function FileSource({ scope, tab, disk, wrap, writable, preview, ref }: {
     </div>}
     {preview && (/\.svg$/i.test(path)
       ? <FileImage path={path} text={previewText} />
-      : <div ref={rendered} className="file-markdown-scroll markdown-sheet" data-md-theme={markdownBase} tabIndex={0} role="region" aria-label={t('FileSource.markdownPreview')}><Suspense fallback={<p className="inspector-empty muted" role="status">{t('FileSource.renderingMarkdown')}</p>}><FileMarkdown text={previewText} file={tab.file} scope={scope} theme={markdownTheme} packs={markdownThemePacks} /></Suspense></div>)}
+      : <div ref={rendered} className="file-markdown-scroll markdown-sheet" data-md-theme={markdownBase} tabIndex={0} role="region" aria-label={t('FileSource.markdownPreview')}><Suspense fallback={<p className="inspector-empty muted" role="status">{t('FileSource.renderingMarkdown')}</p>}><FileMarkdown text={startOnly ? markdownStart(previewText) : previewText} file={tab.file} scope={scope} theme={markdownTheme} packs={markdownThemePacks} /></Suspense></div>)}
     <div className="file-source" hidden={preview} ref={host} onContextMenu={(event) => {
       event.preventDefault()
       const view = editor.current

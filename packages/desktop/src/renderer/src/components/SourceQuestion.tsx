@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { SOURCE_RUN_AWAITING_REPLY, type AutoInvestigationRun, type SourceRunQuestion, type SourceUpdateTarget } from '@antumi/protocol'
-import { selectConversation, selectTask, showSourceUpdates } from '../core-store'
+import { selectConversation, selectTask } from '../core-store'
+import { showSourceUpdates } from '../window-store'
 import { t } from '../i18n'
 
 // Where a reply nobody can be told the author of is sent on: the issue's comment updates.
@@ -13,7 +14,7 @@ function openUpdates(target: SourceUpdateTarget) {
 // What a run asked on its issue while it waits for the answer: whom, and where the question is,
 // first among the run's other links. updates: where a reply it cannot attribute is sent on from.
 export function SourceQuestionNotice({ question, updates, children }: { question: SourceRunQuestion; updates?: SourceUpdateTarget; children?: ReactNode }) {
-  const names = question.mentions.map((user) => user.name || user.id).join('、')
+  const names = question.mentions.map((user) => user.name || user.id).join(t('labels.listSeparator'))
   const unattributed = question.unattributed && updates
   return <div className="source-question">
     {question.unattributed ? <p className="source-fix-reason" data-attention>{t('SourceQuestion.unattributed')}</p>

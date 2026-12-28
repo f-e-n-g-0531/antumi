@@ -1,15 +1,41 @@
 import type { PluginPageFrameMessage, PluginPageHostMessage } from '../../protocol/src/plugin-page.js'
+import type { PluginEventName, PluginEventOf } from '../../protocol/src/plugin-events.js'
+export { pickText } from '../../protocol/src/translation-chain.js'
 
 export type PageTheme = { scheme: 'light' | 'dark'; variables: Record<string, string> }
+// What live events do for this page: idle while it listens to none, pending until the app answers, active with what it will
+// send and what it refused (the manifest does not list the event, or the access list lacks its
+// scope), unsupported when the app does not answer (an older Antumi) or cannot send them.
+export type PageEventStatus = { state: 'idle' | 'pending' | 'active' | 'unsupported'; granted: string[]; refused: string[] }
+// The file a file viewer (contributes.fileViewers) was opened for. extension is lowercase, without
+// the dot; modifiedAt is in milliseconds. Every listener gets the same bytes: transferring them to a
+// worker empties them for the page and for the rest.
+export type PageFile = { name: string; extension: string; size: number; modifiedAt: number; bytes: ArrayBuffer }
+// Past this a page that asked is taken to run in an Antumi that does not know events.
+const EVENT_ANSWER_MS = 3000
+const MAX_EVENT_NAMES = 14
+
 export type PageHost = {
   call<T = unknown>(method: string, params?: unknown): Promise<T>
   readonly theme: PageTheme
-  readonly locale: 'zh-CN' | 'en'
+  // The interface language, a BCP 47 tag (zh-CN, en, pt-BR): choose text for it with pickText. An
+  // Antumi before it sends only zh-CN or en.
+  readonly locale: string
   readonly state: unknown
   setState(value: unknown): void
   onTheme(listener: (theme: PageTheme) => void): () => void
   open(url: string): void
   leave(): void
+  // Live events of the plugin (the ones its manifest lists under contributes.events), delivered
+  // while the page is on screen; a page that was hidden catches up by asking its backend again on
+  // visibilitychange. At most 14 different names. Returns the way to stop listening.
+  on<N extends PluginEventName>(name: N, callback: (event: PluginEventOf<N>) => void): () => void
+  readonly eventStatus: PageEventStatus
+  onEventStatus(listener: (status: PageEventStatus) => void): () => void
+  // For a file viewer: its file, at once when it is here already, then again whenever it changed on
+  // disk; null once it is deleted. Reading a large file takes a moment, so show that it is loading
+  // until the first call. Never called in a page or a view. Returns the way to stop listening.
+  onFile(listener: (file: PageFile | null) => void): () => void
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -21,16 +47,33 @@ function theme(value: unknown): value is PageTheme {
     && Object.entries(value.variables).every(([key, value]) => key.length <= 64 && typeof value === 'string' && value.length <= 500)
 }
 
+function pageFile(value: unknown): value is PageFile {
+  return record(value) && typeof value.name === 'string' && typeof value.extension === 'string' && typeof value.size === 'number'
+    && typeof value.modifiedAt === 'number' && value.bytes instanceof ArrayBuffer
+}
+
 function hostMessage(value: unknown): value is PluginPageHostMessage {
   if (!record(value) || typeof value.antumiPluginPage !== 'string') return false
   switch (value.kind) {
-    case 'init': return theme(value.theme) && (value.locale === 'zh-CN' || value.locale === 'en') && Object.hasOwn(value, 'state')
+    case 'init': return theme(value.theme) && (value.locale === 'zh-CN' || value.locale === 'en') && (value.language === undefined || typeof value.language === 'string' && value.language.length > 0 && value.language.length <= 64) && Object.hasOwn(value, 'state')
     case 'theme': return theme(value.theme)
     case 'visibility': return typeof value.visible === 'boolean'
+    case 'subscribed': return names(value.granted) && names(value.refused) && (value.unsupported === undefined || typeof value.unsupported === 'boolean')
+    case 'event': return record(value.event) && typeof value.event.name === 'string' && typeof value.event.at === 'number' && record(value.event.data)
+    case 'file': return pageFile(value.file)
+    case 'fileGone': return true
     case 'response': return typeof value.id === 'number' && Number.isInteger(value.id)
       && (value.error === undefined || typeof value.error === 'string' && value.error.length <= 2000)
     default: return false
   }
+}
+
+function eventNamed<N extends PluginEventName>(event: unknown, name: N): event is PluginEventOf<N> {
+  return record(event) && event.name === name
+}
+
+function names(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_EVENT_NAMES && value.every((name) => typeof name === 'string')
 }
 
 function json(value: unknown, limit: number): unknown {
@@ -66,12 +109,31 @@ function reportVisibility(visible: boolean): void {
   if (document.visibilityState !== before) document.dispatchEvent(new Event('visibilitychange'))
 }
 
+// The DOM's Worker, so named that these declarations also check in a project without the DOM's types.
+export type PageWorker = typeof globalThis extends { Worker: { prototype: infer W } } ? W : unknown
+
+// A worker from a script of the page's own directory: path is relative to the page's HTML. The frame
+// has no origin, so `new Worker(url)` is refused there; this starts one that loads the script. The
+// script is a classic one (bundle it as an IIFE), and like the page it reaches no network.
+export function pageWorker(path: string): PageWorker {
+  const script = new URL(path, document.baseURI).href
+  // Not revoked: a browser may read it only after this returns, and one line goes with the frame.
+  return new Worker(URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(script)})`], { type: 'text/javascript' })))
+}
+
 export function connect(): Promise<PageHost> {
   const token = location.hash.slice(1)
   const send = (message: PluginPageFrameMessage) => parent.postMessage(message, '*')
   return new Promise((resolve, reject) => {
-    let current: { theme: PageTheme; locale: 'zh-CN' | 'en'; state: unknown } | undefined
+    let current: { theme: PageTheme; locale: string; state: unknown } | undefined
     const listeners = new Set<(theme: PageTheme) => void>()
+    // undefined until the app says something of a file.
+    let file: PageFile | null | undefined
+    const fileListeners = new Set<(file: PageFile | null) => void>()
+    const setFile = (next: PageFile | null) => {
+      file = next
+      for (const listener of fileListeners) { try { listener(next) } catch (error) { reportError(error) } }
+    }
     const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
     const timer = setTimeout(() => {
       window.removeEventListener('message', receive)
@@ -89,8 +151,62 @@ export function connect(): Promise<PageHost> {
         send({ antumiPluginPage: token, kind: 'call', id, method, params: value })
       })
     }
+    // One subscription set for the page, sent whole whenever it changes (changes in one tick go as one).
+    const handlers = new Map<string, Set<(event: unknown) => void>>()
+    const statusListeners = new Set<(status: PageEventStatus) => void>()
+    let status: PageEventStatus = { state: 'idle', granted: [], refused: [] }
+    let syncing = false
+    let subscribed = false
+    let answerTimer: ReturnType<typeof setTimeout> | undefined
+    const setStatus = (next: PageEventStatus) => {
+      status = next
+      for (const listener of statusListeners) { try { listener(next) } catch { /* the page's own failure */ } }
+    }
+    const waitForAnswer = () => {
+      if (answerTimer || status.state !== 'pending' || !shownByHost) return
+      answerTimer = setTimeout(() => { answerTimer = undefined; if (status.state === 'pending') setStatus({ state: 'unsupported', granted: [], refused: [] }) }, EVENT_ANSWER_MS)
+    }
+    const sync = () => {
+      syncing = false
+      if (handlers.size === 0) {
+        if (subscribed) send({ antumiPluginPage: token, kind: 'unsubscribe' })
+        subscribed = false
+        clearTimeout(answerTimer); answerTimer = undefined
+        if (status.state !== 'idle') setStatus({ state: 'idle', granted: [], refused: [] })
+        return
+      }
+      subscribed = true
+      if (status.state !== 'active') status = { state: 'pending', granted: [], refused: [] }
+      send({ antumiPluginPage: token, kind: 'subscribe', events: [...handlers.keys()].sort() })
+      waitForAnswer()
+    }
     const host: PageHost = {
       call,
+      on(name, callback) {
+        if (typeof name !== 'string' || name.length === 0 || name.length > 64 || typeof callback !== 'function') throw new Error('Invalid page event subscription')
+        let own = handlers.get(name)
+        if (!own) {
+          if (handlers.size >= MAX_EVENT_NAMES) throw new Error(`A page listens to at most ${MAX_EVENT_NAMES} different events`)
+          own = new Set()
+          handlers.set(name, own)
+          if (!syncing) { syncing = true; queueMicrotask(sync) }
+        }
+        const listener = (event: unknown) => { if (eventNamed(event, name)) callback(event) }
+        own.add(listener)
+        return () => {
+          const current = handlers.get(name)
+          if (!current?.delete(listener) || current.size > 0) return
+          handlers.delete(name)
+          if (!syncing) { syncing = true; queueMicrotask(sync) }
+        }
+      },
+      get eventStatus() { return status },
+      onEventStatus(listener) { statusListeners.add(listener); return () => { statusListeners.delete(listener) } },
+      onFile(listener) {
+        fileListeners.add(listener)
+        if (file !== undefined) listener(file)
+        return () => { fileListeners.delete(listener) }
+      },
       get theme() { return current?.theme ?? { scheme: 'light', variables: {} } },
       get locale() { return current?.locale ?? 'en' },
       get state() { return current?.state ?? null },
@@ -116,7 +232,7 @@ export function connect(): Promise<PageHost> {
       const message = event.data
       if (message.kind === 'init' && !current) {
         applyTheme(message.theme)
-        current = { theme: message.theme, locale: message.locale, state: message.state }
+        current = { theme: message.theme, locale: message.language ?? message.locale, state: message.state }
         clearTimeout(timer)
         window.addEventListener('keydown', keydown, true)
         resolve(host)
@@ -126,6 +242,19 @@ export function connect(): Promise<PageHost> {
         for (const listener of listeners) listener(message.theme)
       } else if (message.kind === 'visibility' && current) {
         reportVisibility(message.visible)
+        if (message.visible) waitForAnswer()
+        else { clearTimeout(answerTimer); answerTimer = undefined }
+      } else if (message.kind === 'subscribed' && current) {
+        clearTimeout(answerTimer); answerTimer = undefined
+        if (subscribed) setStatus(message.unsupported ? { state: 'unsupported', granted: [], refused: message.refused } : { state: 'active', granted: message.granted, refused: message.refused })
+      } else if (message.kind === 'event' && current) {
+        for (const callback of handlers.get(message.event.name) ?? []) {
+          try { callback(message.event) } catch { /* one listener's failure does not cost another its event */ }
+        }
+      } else if (message.kind === 'file' && current) {
+        setFile(message.file)
+      } else if (message.kind === 'fileGone' && current) {
+        setFile(null)
       } else if (message.kind === 'response' && current) {
         const call = pending.get(message.id)
         if (!call) return

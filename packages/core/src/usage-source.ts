@@ -3,8 +3,8 @@ import type { AgentKind, ResetCreditOutcome, ResetCredits, UsageSubscription, Us
 
 // What a source is told of the account whose reading it makes: the site it signed in at, and whether
 // it is signed in at all (what the account store already knows, without reading its credentials).
-// null says the store cannot tell.
-export type UsageAccountContext = { id: string; site: string | null; signedIn: boolean | null }
+// null says the store cannot tell. manual: the user asked to refresh, so skip a signed-out cooldown.
+export type UsageAccountContext = { id: string; site: string | null; signedIn: boolean | null; manual?: boolean }
 
 // What the account store says of an account before its usage is read: whether it is still kept, and
 // who and whether it is signed in as. `identity` is the name its sign-in holds, null when not known.
@@ -51,12 +51,15 @@ export function mergeUsageReports(earlier: UsageReport | null, later: UsageRepor
   }
 }
 
-export type UsageFailure = 'auth-expired' | 'request-failed'
+// 'no-subscription': the key is refused for the plan it holds, not for being wrong (a plan the
+// account never subscribed to), which a reader names for its own service's 403.
+export type UsageFailure = 'auth-expired' | 'no-subscription' | 'request-failed'
 
 export class UsageFetchError extends Error {
   constructor(
     readonly code: UsageFailure,
-    message: string
+    message: string,
+    readonly details?: { httpStatus?: number; serviceCode?: number }
   ) {
     super(message)
   }
@@ -74,10 +77,10 @@ export async function fetchUsageJson(url: string, headers: Record<string, string
   }
   // Access tokens expire between agent runs; the agent's own CLI refreshes them, Antumi never writes credentials.
   if (response.status === 401 || response.status === 403) {
-    throw new UsageFetchError('auth-expired', `${url} answered ${response.status}`)
+    throw new UsageFetchError('auth-expired', `${url} answered ${response.status}`, { httpStatus: response.status })
   }
   if (!response.ok) {
-    throw new UsageFetchError('request-failed', `${url} answered ${response.status}`)
+    throw new UsageFetchError('request-failed', `${url} answered ${response.status}`, { httpStatus: response.status })
   }
   return response.json()
 }

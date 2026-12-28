@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { VisualizationReference } from '@antumi/protocol'
 import { useCore } from '../core-store'
-import { getLocale, t } from '../i18n'
+import { getLanguage, t } from '../i18n'
 import { askConfirm } from '../confirm-dialog'
 import { previewOutside } from '../agent-preview'
 import { PreviewPermission } from './ChatPreviewSet'
 import { VisualizationMessage, visualizationState, type VisualizationPanel } from '../visualization-bridge'
 import { RefreshIcon } from './icons'
 import './chat-visualization.css'
+import { ChatPicker } from './ChatPicker'
 
 export type VisualizationScope = { conversationId: string; stageId: string }
 
@@ -46,7 +47,7 @@ export function ChatVisualization({ scope, reference }: { scope: VisualizationSc
       if (canceled || !container.current) return
       const document = visualizationDocument(file.contents, bridge, visualizationTheme(container.current), restored(key))
       const url = await window.antumi?.visualizationCreate?.(document)
-      if (typeof url !== 'string' || !/^antumi-visualization:\/\/document\/[a-f0-9-]+$/.test(url)) throw new Error('Visualization host unavailable')
+      if (typeof url !== 'string' || !(window.antumi?.web?.isFrameUrl(url) ?? /^antumi-visualization:\/\/document\/[a-f0-9-]+$/.test(url))) throw new Error('Visualization host unavailable')
       if (canceled) { void window.antumi?.visualizationRemove?.(url); return }
       pageUrl = url
       setSrc(url)
@@ -95,7 +96,7 @@ export function ChatVisualization({ scope, reference }: { scope: VisualizationSc
     const appearance = window.matchMedia('(prefers-color-scheme: dark)')
     appearance.addEventListener('change', updateTheme)
     return () => { canceled = true; clearTimeout(timer); window.removeEventListener('message', onMessage); observer.disconnect(); appearance.removeEventListener('change', updateTheme); if (pageUrl) void window.antumi?.visualizationRemove?.(pageUrl) }
-  }, [rpc, supported, canAuthorize, scope.conversationId, scope.stageId, reference.path, generation, bridge, key, getLocale()])
+  }, [rpc, supported, canAuthorize, scope.conversationId, scope.stageId, reference.path, generation, bridge, key, getLanguage()])
   const change = (panel: string, control: string, value: string | number | boolean) => frame.current?.contentWindow?.postMessage({ antumiVisualization: bridge, kind: 'control', panel, control, value }, '*')
   return <div ref={container} className="chat-visualization" data-wide={reference.mode === 'wide' || undefined} data-expanded={expanded || undefined} onPointerEnter={() => setAwake(true)}>
     <div className="chat-preview-head">
@@ -112,12 +113,16 @@ export function ChatVisualization({ scope, reference }: { scope: VisualizationSc
         : !src && !error && <p className="chat-preview-note muted">{t('ChatPreviewCard.preparingPreview')}</p>}
       {src && <iframe ref={frame} key={generation} title={title} className="chat-visualization-frame" src={src} sandbox="allow-scripts" referrerPolicy="no-referrer" style={{ height: Math.min(expanded ? 10_000 : 800, height) }} inert={!awake} />}
       {controls && panels.length > 0 && <div className="chat-visualization-controls">
-        {panels.map((panel) => <fieldset key={panel.id}><legend>{panel.label || title}</legend>{panel.controls.map((control) => <label key={control.id}>
+        {panels.map((panel) => <fieldset key={panel.id}><legend>{panel.label || title}</legend>{panel.controls.map((control) => {
+            // A label around a picker would press its button from anywhere on the row.
+            const Row = control.type === 'select' ? 'div' : 'label'
+            return <Row key={control.id} className="chat-visualization-control">
           <span>{control.label}{control.type === 'range' && <span className="chat-visualization-control-value" aria-hidden="true">{String(control.value)}{control.unit}</span>}</span>
-          {control.type === 'select' ? <select className="input" value={String(control.value)} onChange={(event) => change(panel.id, control.id, event.target.value)}>{control.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+          {control.type === 'select' ? <ChatPicker label={control.label} value={String(control.value)} placeholder="" size="field" placement="below" options={control.options} onChange={(value) => change(panel.id, control.id, value)} />
             : control.type === 'toggle' ? <input type="checkbox" checked={control.value === true} onChange={(event) => change(panel.id, control.id, event.target.checked)} />
               : <input className={control.type === 'color' ? 'input' : undefined} type={control.type} value={String(control.value)} min={control.type === 'range' ? control.min : undefined} max={control.type === 'range' ? control.max : undefined} step={control.type === 'range' ? control.step ?? 1 : undefined} onChange={(event) => change(panel.id, control.id, control.type === 'range' ? Number(event.target.value) : event.target.value)} />}
-        </label>)}</fieldset>)}
+        </Row>
+          })}</fieldset>)}
       </div>}
     </>}
   </div>

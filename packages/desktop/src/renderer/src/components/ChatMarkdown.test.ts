@@ -1,14 +1,17 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRpcClient, Task, type RpcConnection } from '@antumi/protocol'
-import { ChatMarkdown } from './ChatMarkdown'
+import { ChatMarkdown, ChatRoots } from './ChatMarkdown'
+import { ChatRunScope } from './ChatCodeRun'
+import { parseSvgDimensions } from './ChatDiagram'
 import { TaskPlanCard } from './TaskPlanCard'
 import { FileMarkdown } from './FileMarkdown'
 import { usePreferences } from '../preferences'
-import { useCore } from '../core-store'
 import { MARKDOWN_THEMES } from '../markdown-themes'
 import { MarkdownThemePack } from '../markdown-theme-packs'
+import { testCore, renderToStaticMarkup } from '../test-host'
+import { HostScope } from '../host-scope'
+import { previewOrigin } from '../../../shared/file-preview'
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
@@ -23,8 +26,8 @@ vi.mock('../preferences', async (load) => {
 })
 vi.mock('../core-store', async (load) => {
   const actual = await load<typeof import('../core-store')>()
-  const useLiveCore = <T>(select: (state: ReturnType<typeof actual.useCore.getState>) => T) => select(actual.useCore.getState())
-  return { ...actual, useCore: Object.assign(useLiveCore, actual.useCore) }
+  const { coreOf } = await import('../hosts')
+  return { ...actual, useCore: <T>(select: (state: import('../core-store').CoreState) => T) => select(coreOf('local').getState()) }
 })
 
 const originalPreferences = usePreferences.getState()
@@ -32,6 +35,17 @@ afterEach(() => usePreferences.setState(originalPreferences))
 
 const render = (text: string) => renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight: false }))
 const url = 'https://example.com/design'
+
+it('shows a picture on a server, which no file manager here can', () => {
+  const { antumi } = window
+  Object.assign(window, { antumi: {} })
+  try {
+    const html = renderToStaticMarkup(createElement(HostScope, { host: 'ssh:box' }, createElement(ChatRoots.Provider, { value: ['/code/app'] }, createElement(ChatMarkdown, { text: '![](shots/a.png)', highlight: false }))))
+    expect(html).toContain(`src="${previewOrigin('ssh:box')}/code/app/shots/a.png"`)
+  } finally {
+    Object.assign(window, { antumi })
+  }
+})
 
 describe('HTML and math in replies', () => {
   it('renders line breaks in table cells and basic HTML in prose', () => {
@@ -97,6 +111,21 @@ describe('inline visualization replies', () => {
   })
 })
 
+describe('code wrapping', () => {
+  it('gives every code block its own toggle beside Copy, off to begin with', () => {
+    const html = render('Inline `sample`.\n\n```js\nconst a = 1\n```\n\n```\nplain\n```\n\n>   ~~~\n>   quoted\n>   ~~~')
+    expect(html.match(/<button type="button" class="chat-code-wrap" aria-pressed="false">[^<]+<\/button><button type="button" class="copy-button"/g)).toHaveLength(3)
+    expect(html.match(/data-wrap="false"/g)).toHaveLength(3)
+    expect(html).toContain('<code>sample</code>')
+  })
+
+  it('keeps Run and its menu before Wrap and Copy for a runnable shell block', () => {
+    const html = renderToStaticMarkup(createElement(ChatRunScope.Provider, { value: { key: 'chat', cwd: '/work' } },
+      createElement(ChatMarkdown, { text: '```bash\nprintf sample\n```', runnable: true })))
+    expect(html).toMatch(/class="chat-code-run-button".*class="chat-code-run-more".*class="chat-code-wrap".*class="copy-button"/)
+  })
+})
+
 describe('Markdown themes in conversations and plans', () => {
   it.each(MARKDOWN_THEMES)('applies %s to chat replies while keeping GFM, code actions and safe links', (theme) => {
     usePreferences.setState({ markdownTheme: theme })
@@ -139,23 +168,77 @@ describe('Markdown themes in conversations and plans', () => {
 })
 
 describe('chat link presentation', () => {
+  it.each([false, true])('renders Codex file citations as named file links (highlight: %s)', (highlight) => {
+    const desktop = window.antumi
+    Object.assign(window, { antumi: { platform: 'darwin', revealFile: vi.fn() } })
+    try {
+      const path = '/Users/me/Library/Application Support/Kingsoft/WPS Cloud Files/季度报表 (1).xlsx'
+      const text = `文件　:codex-file-citation{path="${path}" artifact_kind="workbook" purpose="source"}，另见**:codex-file-citation{purpose="source" path="D:\\Docs\\A%20B.pdf"}**。`
+      const html = renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight }))
+      expect(html).toContain('文件　<button')
+      expect(html).toContain(`data-file-path="${path}">季度报表 (1).xlsx</button>，另见`)
+      expect(html).toContain('data-file-path="D:\\Docs\\A%20B.pdf">A%20B.pdf</button></strong>。')
+      expect(html).not.toContain('codex-file-citation')
+      expect(html).not.toContain('artifact_kind')
+    } finally {
+      Object.assign(window, { antumi: desktop })
+    }
+  })
+
+  it('keeps a Windows path whose backslashes Markdown would read as escapes', () => {
+    const desktop = window.antumi
+    Object.assign(window, { antumi: { platform: 'win32', revealFile: vi.fn() } })
+    try {
+      const path = 'C:\\Users\\me\\.codex\\[draft] (1).xlsx'
+      const html = render(`> 见 :codex-file-citation{path="${path}"} 和 :codex-file-citation{path="D:\\a\\_x_.md"}`)
+      expect(html).toContain(`data-file-path="${path}">[draft] (1).xlsx</button>`)
+      expect(html).toContain('data-file-path="D:\\a\\_x_.md">_x_.md</button>')
+    } finally {
+      Object.assign(window, { antumi: desktop })
+    }
+  })
+
+  it('shows multiple file names in place when file actions are unavailable', () => {
+    const html = render('See :codex-file-citation{path="/a/first.pdf"} and :codex-file-citation{path="/b/second.xlsx"}.')
+    expect(html).toContain('<p>See first.pdf and second.xlsx.</p>')
+  })
+
+  it('keeps citation examples, incomplete markers and invalid targets literal', () => {
+    const marker = ':codex-file-citation{path="/work/source.xlsx"}'
+    const examples = [
+      `\`${marker}\``,
+      `\`\`\`\n${marker}\n\`\`\``,
+      `[${marker}](/work/doc.md)`,
+      ':codex-file-citation{path="javascript:alert(1)"}',
+      ':codex-file-citation{path="//server/share/file.xlsx"}',
+      ':codex-file-citation{path="/a" path="/b"}',
+      ':codex-file-citation{path="/work/a'
+    ]
+    expect(render(examples.join('\n\n')).match(/:codex-file-citation/g)).toHaveLength(examples.length)
+  })
+
   it.each([true, false])('resolves drive links using the connected backend platform (Windows: %s)', (windows) => {
     const rpc: RpcConnection = {
       ...createRpcClient(() => {}), home: { path: windows ? 'D:/Users/me' : '/home/me', windows },
       features: ['file-preview'], closed: Promise.resolve(), close: () => {}
     }
-    useCore.setState({ rpc })
+    testCore.setState({ rpc })
     const desktop = window.antumi
     Object.assign(window, { antumi: { platform: windows ? 'darwin' : 'win32', revealFile: vi.fn() } })
     try {
       const path = 'D:/MyCode/github/antumi/dist/android/Antumi-0.1.6-arm64-v8a.apk'
-      const html = render(`[APK](/${path}) · [源文件](/D:/My%20Code/文件.ts#L12)`)
+      const html = renderToStaticMarkup(createElement(ChatRoots.Provider, { value: ['/project'] }, createElement(ChatMarkdown, {
+        text: `[APK](/${path}) · [源文件](/D:/My%20Code/文件.ts#L12) · [Win](C:\\project\\README.md) · [Docker](Dockerfile:12)`,
+        highlight: false
+      })))
       const prefix = windows ? '' : '/'
       expect(html).toContain(`data-file-path="${prefix}${path}"`)
       expect(html).toContain(`data-file-path="${prefix}D:/My Code/文件.ts" data-file-line="12"`)
+      expect(html).toContain('data-file-path="C:\\project\\README.md"')
+      expect(html).toContain('data-file-path="Dockerfile" data-file-line="12"')
     } finally {
       Object.assign(window, { antumi: desktop })
-      useCore.setState({ rpc: null })
+      testCore.setState({ rpc: null })
     }
   })
 
@@ -189,6 +272,79 @@ describe('chat link presentation', () => {
     for (const text of ['[章节](#section)', '[源文件](src/app.ts)', '`[代码](https://example.com)`', '[危险](javascript:alert(1))']) {
       expect(render(text)).not.toContain('chat-web-link')
       expect(render(text)).not.toContain('chat-link-standalone')
+    }
+  })
+
+  it('renders settled box-drawing diagrams and case-insensitive mermaid fences while keeping streaming replies plain', () => {
+    const box = '┌──────────┐\n│ 中文框图 │\n└──────────┘'
+    const settled = renderToStaticMarkup(createElement(ChatMarkdown, {
+      text: `\`\`\`text\n${box}\n\`\`\`\n\n\`\`\`Mermaid\nflowchart LR\n  A --> B\n\`\`\``,
+      highlight: true
+    }))
+    expect(settled).toContain('class="chat-code chat-diagram chat-box-diagram"')
+    expect(settled).toContain('class="box-diagram-svg"')
+    expect(settled).toContain('class="chat-code chat-diagram"')
+    expect(settled).toContain('<span class="chat-code-language">mermaid</span>')
+    expect(settled).not.toContain('class="chat-code-wrap"')
+
+    // While streaming (highlight: false), box diagrams stay plain code blocks so partial frames do not flicker.
+    const streaming = render(`\`\`\`text\n${box}\n\`\`\`\n\n\`\`\`mermaid\nflowchart LR\n  A --> B\n\`\`\``)
+    expect(streaming).not.toContain('box-diagram-svg')
+    expect(streaming).not.toContain('class="chat-code-wrap"')
+    expect(streaming).toContain('中文框图')
+
+    expect(parseSvgDimensions('<svg viewBox="0 0 1240.4 680.2" width="100%"></svg>')).toEqual({ width: 1241, height: 681 })
+    expect(parseSvgDimensions('<svg width="640" height="320"></svg>')).toEqual({ width: 640, height: 320 })
+    expect(parseSvgDimensions('<svg></svg>')).toEqual({ width: 800, height: 480 })
+  })
+})
+
+describe('skill code blocks', () => {
+  const text = '```skill\n---\nname: notes\ndescription: Takes notes.\n---\nUse it.\n```'
+  const connect = (features: string[]) => {
+    const rpc: RpcConnection = {
+      ...createRpcClient(() => {}),
+      features,
+      close: () => {},
+      closed: new Promise(() => {})
+    }
+    testCore.setState({ rpc })
+  }
+
+  it('gives the card the whole SKILL.md when its own code block uses fewer backticks than the fence around it', () => {
+    // An outer fence longer than any run in the body, as the ask requires, so the ``` a skill writes is part of
+    // the body rather than the end of it.
+    const wrapped = ['````skill', '---', 'name: notes', 'description: Takes notes.', '---', '```bash', 'pnpm test', '```', '````'].join('\n')
+    try {
+      connect(['skills-learned'])
+      const html = renderToStaticMarkup(createElement(ChatMarkdown, { text: wrapped, highlight: true, conversationId: '11111111-1111-4111-8111-111111111111' }))
+      expect(html).toContain('class="chat-skill-card"')
+      expect(html).toContain('>notes</span>')
+      expect(html).toContain('<p class="chat-skill-card-description">Takes notes.</p>')
+      // The body reaches the card whole, its own fence and all; only the outer fence is gone.
+      expect(html).toContain('```bash')
+      expect(html).toContain('pnpm test')
+      expect(html).not.toContain('````')
+    } finally {
+      testCore.setState({ rpc: null })
+    }
+  })
+
+  it('turns a settled skill block into a card in a conversation, and leaves it code elsewhere', () => {
+    try {
+      connect(['skills-learned'])
+      const card = renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight: true, conversationId: '11111111-1111-4111-8111-111111111111' }))
+      expect(card).toContain('class="chat-skill-card"')
+      expect(card).toContain('>notes</span>')
+      expect(card).toContain('Use it.')
+      expect(card).not.toContain('class="chat-code"')
+
+      expect(renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight: false, conversationId: '11111111-1111-4111-8111-111111111111' }))).not.toContain('chat-skill-card')
+      expect(renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight: true }))).not.toContain('chat-skill-card')
+      connect([])
+      expect(renderToStaticMarkup(createElement(ChatMarkdown, { text, highlight: true, conversationId: '11111111-1111-4111-8111-111111111111' }))).not.toContain('chat-skill-card')
+    } finally {
+      testCore.setState({ rpc: null })
     }
   })
 })

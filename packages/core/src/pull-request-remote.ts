@@ -1,6 +1,6 @@
-import type { PullRequestRepo } from '@antumi/protocol'
+import { pullRequestPage as pullRequestPageOf, type PullRequestRepo } from '@antumi/protocol'
 import { gitOrNull } from './git-changes'
-import { parseRemote, sshHostname } from './github-remote'
+import { parseGitHubRemote, parseRemote, sshHostname } from './github-remote'
 
 // Where a remote URL points, in any form git takes for a hosted repository: ssh with a colon or a
 // scheme, http(s) with or without a login, a port, and a path of any depth (GitLab nests groups:
@@ -16,7 +16,7 @@ const FORMS: { pattern: RegExp; scheme?: 'ssh' }[] = [
 const SEGMENT = /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,254}$/
 const MAX_DEPTH = 20
 // Hosts known for what they are, which ssh is never asked about.
-const KNOWN_HOSTS = new Set(['github.com', 'gitlab.com'])
+const KNOWN_HOSTS = new Set(['github.com', 'gitlab.com', 'cnb.cool'])
 
 export function parseRemoteLocation(url: string): RemoteLocation | null {
   const text = url.trim()
@@ -32,14 +32,13 @@ export function parseRemoteLocation(url: string): RemoteLocation | null {
   return null
 }
 
-// Which GitLab, if any, a location is on: gitlab.com, or an instance this machine has a
-// credential for. An unknown host is none; it is never asked.
-export type GitLabRemotes = { repoFor(location: RemoteLocation): Promise<PullRequestRepo | null> }
+// Recognizes hosts and configured instances locally; an unknown host is never asked.
+export type PullRequestRemotes = { repoFor(location: RemoteLocation): Promise<PullRequestRepo | null> }
 
 // The repository `remote` of the repo at `dir` names on a host pull requests can be opened on:
 // the URL as configured, before any `url.<base>.insteadOf` rewrites it for fetching. An ssh host
 // alias counts as the host ssh resolves it to, as people signed in to two accounts set up.
-export async function pullRequestRemote(dir: string, gitlab: GitLabRemotes | null, remote = 'origin', resolveSsh: (alias: string) => Promise<string | null> = sshHostname): Promise<PullRequestRepo | null> {
+export async function pullRequestRemote(dir: string, hosts: PullRequestRemotes | null, remote = 'origin', resolveSsh: (alias: string) => Promise<string | null> = sshHostname): Promise<PullRequestRepo | null> {
   const url = await gitOrNull(dir, ['config', '--get', `remote.${remote}.url`])
   const location = url ? parseRemoteLocation(url) : null
   if (!url || !location) return null
@@ -50,5 +49,16 @@ export async function pullRequestRemote(dir: string, gitlab: GitLabRemotes | nul
     const parsed = parseRemote(url)
     return parsed ? { host: 'github', owner: parsed.owner, name: parsed.name } : null
   }
-  return gitlab ? gitlab.repoFor({ ...location, host }) : null
+  return hosts ? hosts.repoFor({ ...location, host }) : null
+}
+
+// The pull request a page's address names, on github.com or a site its host's client recognizes;
+// null for any other address. Nothing is asked of the network.
+export async function pullRequestPage(address: string, hosts: { gitlab: PullRequestRemotes | null; cnb: PullRequestRemotes | null }): Promise<{ repo: PullRequestRepo; number: number } | null> {
+  const page = pullRequestPageOf(address)
+  if (!page) return null
+  const location = parseRemoteLocation(page.repository)
+  if (!location) return null
+  const repo = page.host === 'github' ? parseGitHubRemote(page.repository) : await hosts[page.host]?.repoFor(location) ?? null
+  return repo ? { repo, number: page.number } : null
 }

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webFrame, webUtils, type IpcRendererEvent } from 'electron'
 
 declare const location: { readonly hash: string } | undefined
 
@@ -55,7 +55,25 @@ contextBridge.exposeInMainWorld('antumi', {
     ipcRenderer.on('antumi:full-screen', handler)
     return () => ipcRenderer.removeListener('antumi:full-screen', handler)
   },
-  getCoreEndpoint: (): Promise<unknown> => ipcRenderer.invoke('antumi:core-endpoint'),
+  // The hosts, on or off, and changing them. Every call about a backend names its host, by its key, and
+  // main refuses one it is not connected to.
+  hosts: (): Promise<unknown> => ipcRenderer.invoke('antumi:hosts'),
+  onHostsChanged: (listener: (hosts: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, hosts: unknown) => listener(hosts)
+    ipcRenderer.on('antumi:hosts-changed', handler)
+    return () => ipcRenderer.removeListener('antumi:hosts-changed', handler)
+  },
+  hostPlaces: (): Promise<unknown> => ipcRenderer.invoke('antumi:host-places'),
+  setHostOn: (host: string, on: boolean): Promise<unknown> => ipcRenderer.invoke('antumi:host-on', { host, on }),
+  addServer: (server: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:server-add', server),
+  editServer: (edit: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:server-edit', edit),
+  removeServer: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:server-remove', host),
+  getCoreEndpoint: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:core-endpoint', host),
+  onCoreReady: (listener: (host: unknown, endpoint: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, host: unknown, endpoint: unknown) => listener(host, endpoint)
+    ipcRenderer.on('antumi:core-ready', handler)
+    return () => ipcRenderer.removeListener('antumi:core-ready', handler)
+  },
   appVersion: (): Promise<unknown> => ipcRenderer.invoke('antumi:app-version'),
   wallpaperGet: (): Promise<unknown> => ipcRenderer.invoke('antumi:wallpaper-get'),
   wallpaperPick: (): Promise<unknown> => ipcRenderer.invoke('antumi:wallpaper-pick'),
@@ -63,14 +81,14 @@ contextBridge.exposeInMainWorld('antumi', {
   wallpaperSetBytes: (bytes: Uint8Array): Promise<unknown> => ipcRenderer.invoke('antumi:wallpaper-set-bytes', bytes),
   wallpaperClear: (): Promise<unknown> => ipcRenderer.invoke('antumi:wallpaper-clear'),
   visualizationCreate: (document: string): Promise<unknown> => ipcRenderer.invoke('antumi:visualization-create', document),
-  agentPreviewCreate: (reference: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:agent-preview-create', reference),
-  agentPreviewRemove: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:agent-preview-remove', host),
+  agentPreviewCreate: (host: string, reference: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:agent-preview-create', host, reference),
+  agentPreviewRemove: (page: string): Promise<unknown> => ipcRenderer.invoke('antumi:agent-preview-remove', page),
   visualizationRemove: (url: string): Promise<unknown> => ipcRenderer.invoke('antumi:visualization-remove', url),
   pluginPageCreate: (files: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:plugin-page-create', files),
   pluginPageRemove: (url: string): Promise<unknown> => ipcRenderer.invoke('antumi:plugin-page-remove', url),
-  pickPlugin: (kind: 'directory' | 'zip'): Promise<unknown> => ipcRenderer.invoke('antumi:pick-plugin', kind),
-  pickPet: (kind: 'directory' | 'zip'): Promise<unknown> => ipcRenderer.invoke('antumi:pick-pet', kind),
-  pickFolder: (defaultPath?: string, title?: string): Promise<unknown> => ipcRenderer.invoke('antumi:pick-folder', defaultPath, title),
+  pickPlugin: (host: string, kind: 'directory' | 'zip'): Promise<unknown> => ipcRenderer.invoke('antumi:pick-plugin', host, kind),
+  pickPet: (host: string, kind: 'directory' | 'zip'): Promise<unknown> => ipcRenderer.invoke('antumi:pick-pet', host, kind),
+  pickFolder: (host: string, defaultPath?: string, title?: string): Promise<unknown> => ipcRenderer.invoke('antumi:pick-folder', host, defaultPath, title),
   getCloseBehavior: (): Promise<unknown> => ipcRenderer.invoke('antumi:close-behavior-get'),
   setCloseBehavior: (behavior: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:close-behavior-set', behavior),
   getLoginItem: (): Promise<unknown> => ipcRenderer.invoke('antumi:login-item-get'),
@@ -90,38 +108,43 @@ contextBridge.exposeInMainWorld('antumi', {
     setLanguage: (locale: string): Promise<unknown> => ipcRenderer.invoke('antumi:set-language', locale)
   } : {}),
   setTheme: (theme: string): Promise<unknown> => ipcRenderer.invoke('antumi:set-theme', theme),
-  revealFile: (candidates: string[]): Promise<unknown> => ipcRenderer.invoke('antumi:reveal-file', candidates),
-  openFile: (path: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-file', path),
+  revealFile: (host: string, candidates: string[]): Promise<unknown> => ipcRenderer.invoke('antumi:reveal-file', host, candidates),
+  openFile: (host: string, path: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-file', host, path),
+  trashNativeRuleFile: (host: string, request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:trash-native-rule-file', host, request),
   // Where a file dropped on the window is on disk; empty for one that is not a file there.
-  // As core names it: a backend in a WSL distro reads this machine's files under /mnt, and main
-  // knows which backend this is.
-  pathForFile: (file: File): string => {
+  // As that host's core names it: a backend in a WSL distro reads this machine's files under /mnt.
+  pathForFile: (host: string, file: File): string => {
     const path = webUtils.getPathForFile(file)
-    const named: unknown = path ? ipcRenderer.sendSync('antumi:backend-path', path) : path
+    const named: unknown = path ? ipcRenderer.sendSync('antumi:backend-path', host, path) : path
     return typeof named === 'string' ? named : ''
   },
   // Where a dropped file is on this machine, for main to put on the server when core runs there.
   localPathForFile: (file: File): string => webUtils.getPathForFile(file),
-  putDropped: (path: string): Promise<unknown> => ipcRenderer.invoke('antumi:put-dropped', path),
-  backendLocation: (): Promise<unknown> => ipcRenderer.invoke('antumi:backend-location'),
+  putWebFiles: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:web-files-put', host),
+  putDropped: (host: string, path: string): Promise<unknown> => ipcRenderer.invoke('antumi:put-dropped', host, path),
   sshStartup: (): Promise<unknown> => ipcRenderer.invoke('antumi:ssh-startup'),
-  onSshStartup: (listener: (progress: unknown) => void): (() => void) => {
-    const handler = (_event: IpcRendererEvent, progress: unknown) => listener(progress)
+  onSshStartup: (listener: (startup: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, startup: unknown) => listener(startup)
     ipcRenderer.on('antumi:ssh-startup', handler)
     return () => ipcRenderer.removeListener('antumi:ssh-startup', handler)
   },
-  backendAccess: (): Promise<unknown> => ipcRenderer.invoke('antumi:backend-access'),
-  setBackendLocation: (location: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:backend-location-set', location),
-  setBackendServerSaved: (request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:backend-server-saved', request),
-  openWithApps: (): Promise<unknown> => ipcRenderer.invoke('antumi:open-with-apps'),
-  openWith: (path: string, app: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-with', path, app),
-  notify: (notice: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:notify', notice),
+  backendAccess: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:backend-access', host),
+  openWithApps: (host: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-with-apps', host),
+  openWith: (host: string, path: string, app: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-with', host, path, app),
+  notify: (host: string, notice: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:notify', host, notice),
   setBadge: (count: number): Promise<unknown> => ipcRenderer.invoke('antumi:set-badge', count),
-  onNotificationClick: (listener: (target: unknown) => void): (() => void) => {
-    const handler = (_event: IpcRendererEvent, target: unknown) => listener(target)
+  onNotificationClick: (listener: (click: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, click: unknown) => listener(click)
     ipcRenderer.on('antumi:notification-click', handler)
     return () => ipcRenderer.removeListener('antumi:notification-click', handler)
   },
+  // A conversation linked to from another app: told that there is one, the window takes it.
+  onConversationLinked: (listener: () => void): (() => void) => {
+    const handler = () => listener()
+    ipcRenderer.on('antumi:conversation-linked', handler)
+    return () => ipcRenderer.removeListener('antumi:conversation-linked', handler)
+  },
+  takeLinkedConversation: (): Promise<unknown> => ipcRenderer.invoke('antumi:take-linked-conversation'),
   // The card of waiting requests: the main window asks for it, the card lays itself out.
   requestPopup: (wanted: boolean): Promise<unknown> => ipcRenderer.invoke('antumi:request-popup', wanted),
   requestPopupDefaultMode: (): Promise<unknown> => ipcRenderer.invoke('antumi:request-popup-default-mode'),
@@ -145,13 +168,15 @@ contextBridge.exposeInMainWorld('antumi', {
   requestPopupLayout: (layout: { visible: boolean; height: number }): void => ipcRenderer.send('antumi:request-popup-layout', layout),
   requestPopupInteractive: (interactive: boolean): void => ipcRenderer.send('antumi:request-popup-interactive', interactive),
   requestPopupComposing: (composing: boolean): void => ipcRenderer.send('antumi:request-popup-composing', composing),
-  openFromRequestPopup: (target: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:request-popup-open', target),
+  openFromRequestPopup: (host: string, target: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:request-popup-open', host, target),
   // The built-in browser's tab on show, placed over the panel by main.
   browserShow: (tabId: string | null): Promise<unknown> => ipcRenderer.invoke('antumi:browser-show', tabId),
   browserHomepage: (): Promise<unknown> => ipcRenderer.invoke('antumi:browser-homepage'),
   browserBounds: (bounds: { x: number; y: number; width: number; height: number }): void => ipcRenderer.send('antumi:browser-bounds', bounds),
   browserOccluded: (occluded: boolean): Promise<unknown> => ipcRenderer.invoke('antumi:browser-occluded', occluded),
+  browserSnapshot: (): Promise<unknown> => ipcRenderer.invoke('antumi:browser-snapshot'),
   syncPanelShortcuts: (settings: unknown): void => ipcRenderer.send('antumi:panel-shortcuts', settings),
+  zoomFactor: (): number => webFrame.getZoomFactor(),
   compactTitleBar: (compact: boolean): void => ipcRenderer.send('antumi:compact-title-bar', compact),
   bookmarkSources: (): Promise<unknown> => ipcRenderer.invoke('antumi:bookmark-sources'),
   readBookmarks: (id: string): Promise<unknown> => ipcRenderer.invoke('antumi:bookmark-read', id),
@@ -171,6 +196,13 @@ contextBridge.exposeInMainWorld('antumi', {
     const handler = (_event: IpcRendererEvent, state: unknown) => listener(state)
     ipcRenderer.on('antumi:update', handler)
     return () => ipcRenderer.removeListener('antumi:update', handler)
+  },
+  daemonBuilds: (): Promise<unknown> => ipcRenderer.invoke('antumi:daemon-builds'),
+  replaceStaleDaemon: (host: string, confirmed?: string[]): Promise<unknown> => ipcRenderer.invoke('antumi:replace-stale-daemon', host, confirmed),
+  onDaemonBuilds: (listener: (builds: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, builds: unknown) => listener(builds)
+    ipcRenderer.on('antumi:daemon-builds', handler)
+    return () => ipcRenderer.removeListener('antumi:daemon-builds', handler)
   },
   onBrowserShortcut: (listener: (event: unknown) => void): (() => void) => {
     const handler = (_event: IpcRendererEvent, payload: unknown) => listener(payload)
@@ -201,6 +233,7 @@ contextBridge.exposeInMainWorld('antumi', {
   panelHostReady: (): void => ipcRenderer.send('antumi:panel-host-ready'),
   panelReceipt: (receipt: unknown): void => ipcRenderer.send('antumi:panel-receipt', receipt),
   sendPanelQuote: (quote: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:panel-quote', quote),
+  sendPanelPage: (page: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:panel-open-page', page),
   sendPanelBrowserContext: (payload: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:panel-browser-context', payload),
   forwardPanelShortcut: (shortcut: unknown): void => ipcRenderer.send('antumi:panel-shortcut', shortcut),
   onPanelShortcut: (listener: (shortcut: unknown) => void): (() => void) => {
@@ -220,6 +253,20 @@ contextBridge.exposeInMainWorld('antumi', {
   voiceEnsurePermission: (): Promise<unknown> => ipcRenderer.invoke('antumi:voice-permission'),
   voiceTranscribe: (request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:voice-transcribe', request),
   voiceOpenExternal: (url: string): Promise<unknown> => ipcRenderer.invoke('antumi:voice-open-external', url),
+  readAloudInstallState: (model: string): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-install-state', model),
+  readAloudInstallStart: (request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-install-start', request),
+  readAloudInstallCancel: (model: string): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-install-cancel', model),
+  readAloudUninstall: (model: string): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-uninstall', model),
+  readAloudSecretState: (preset: string): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-secret-state', preset),
+  readAloudSaveKey: (request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-save-key', request),
+  readAloudSpeak: (request: unknown): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-speak', request),
+  readAloudStop: (): Promise<unknown> => ipcRenderer.invoke('antumi:read-aloud-stop'),
+  onReadAloudInstallState: (listener: (state: unknown) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, state: unknown) => listener(state)
+    ipcRenderer.on('antumi:read-aloud-install-state', handler)
+    return () => ipcRenderer.removeListener('antumi:read-aloud-install-state', handler)
+  },
+  openCheckinApp: (agent: string): Promise<unknown> => ipcRenderer.invoke('antumi:open-checkin-app', agent),
   onVoiceInstallState: (listener: (state: unknown) => void): (() => void) => {
     const handler = (_event: IpcRendererEvent, state: unknown) => listener(state)
     ipcRenderer.on('antumi:voice-install-state', handler)

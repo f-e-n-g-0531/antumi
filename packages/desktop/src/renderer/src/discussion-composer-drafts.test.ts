@@ -1,5 +1,4 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
 import { createRpcClient, Discussion, type RpcConnection } from '@antumi/protocol'
@@ -23,9 +22,10 @@ vi.mock('zustand', async (importOriginal) => {
 })
 
 import { DiscussionView } from './components/DiscussionView'
-import { useCore } from './core-store'
+import { useWindow } from './window-store'
 import { discussionComposerDraft, EMPTY_DISCUSSION_DRAFT, saveDiscussionComposerDraft, sendDiscussionDraft, uploadDiscussionDraft, useDiscussionComposer } from './discussion-composer-drafts'
 import { setLocale } from './i18n'
+import { testCore, renderToStaticMarkup } from './test-host'
 
 const IMAGE = { id: `${'a'.repeat(64)}.png`, width: 640, height: 480 }
 const TEXT_FILE = { id: `${'b'.repeat(64)}.discussion-text`, name: 'spec.md' }
@@ -165,11 +165,12 @@ describe('discussion composer drafts', () => {
       createdAt: 1,
       updatedAt: 2
     })
-    useCore.setState({
-      ...useCore.getInitialState(),
+    testCore.setState({
+      ...testCore.getInitialState(),
       rpc: connection(['discussion-topics', 'discussion-attachments']),
       discussions: { [discussion.id]: discussion }
     }, true)
+    useWindow.setState(useWindow.getInitialState(), true)
     saveDiscussionComposerDraft(discussion.id, {
       text: '补充第二轮待讨论问题',
       asTopic: true,
@@ -183,5 +184,107 @@ describe('discussion composer drafts', () => {
     expect(html).toMatch(/aria-checked="true"[^>]*>新议题/)
 
     saveDiscussionComposerDraft(discussion.id, EMPTY_DISCUSSION_DRAFT)
+  })
+
+  it('debounces localStorage writes for rapid text edits, flushes on unload/hide, and writes immediately on mode/attachment/clear changes', async () => {
+    vi.useFakeTimers()
+    const stored = new Map<string, string>()
+    const setItem = vi.fn((key: string, value: string) => { stored.set(key, value) })
+    const winListeners = new Map<string, Set<() => void>>()
+    const docListeners = new Map<string, Set<() => void>>()
+    let visibilityState = 'visible'
+    const previousWindow = globalThis.window
+    const previousDocument = globalThis.document
+    const previousStorage = globalThis.localStorage
+
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem
+    })
+    vi.stubGlobal('window', {
+      ...previousWindow,
+      addEventListener: (type: string, listener: () => void) => {
+        let bucket = winListeners.get(type)
+        if (!bucket) { bucket = new Set(); winListeners.set(type, bucket) }
+        bucket.add(listener)
+      },
+      removeEventListener: (type: string, listener: () => void) => {
+        winListeners.get(type)?.delete(listener)
+      }
+    })
+    vi.stubGlobal('document', {
+      get visibilityState() { return visibilityState },
+      addEventListener: (type: string, listener: () => void) => {
+        let bucket = docListeners.get(type)
+        if (!bucket) { bucket = new Set(); docListeners.set(type, bucket) }
+        bucket.add(listener)
+      },
+      removeEventListener: (type: string, listener: () => void) => {
+        docListeners.get(type)?.delete(listener)
+      }
+    })
+
+    try {
+      vi.resetModules()
+      const drafts = await import('./discussion-composer-drafts')
+
+      // Rapid text-only edits update memory synchronously but coalesce localStorage writes.
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '你' })
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '你好' })
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '你好世界' })
+      expect(drafts.discussionComposerDraft('disc-fast').text).toBe('你好世界')
+      expect(setItem).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(250)
+      expect(setItem).toHaveBeenCalledTimes(1)
+      expect(stored.get('antumi.discussion-composer-drafts')).toContain('你好世界')
+
+      // Flushing or hiding the page with no pending timer is a no-op.
+      drafts.flushDiscussionComposerDrafts()
+      visibilityState = 'hidden'
+      for (const listener of docListeners.get('visibilitychange') ?? []) listener()
+      expect(setItem).toHaveBeenCalledTimes(1)
+
+      // pagehide flushes a pending debounced edit immediately and cancels its timer.
+      visibilityState = 'visible'
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '刷新前内容' })
+      expect(setItem).toHaveBeenCalledTimes(1)
+      for (const listener of winListeners.get('pagehide') ?? []) listener()
+      expect(setItem).toHaveBeenCalledTimes(2)
+      expect(stored.get('antumi.discussion-composer-drafts')).toContain('刷新前内容')
+      vi.advanceTimersByTime(500)
+      expect(setItem).toHaveBeenCalledTimes(2)
+
+      // visibilitychange(hidden) also flushes a pending debounced edit.
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '切后台内容' })
+      visibilityState = 'hidden'
+      for (const listener of docListeners.get('visibilitychange') ?? []) listener()
+      expect(setItem).toHaveBeenCalledTimes(3)
+      expect(stored.get('antumi.discussion-composer-drafts')).toContain('切后台内容')
+
+      // Switching topic mode, attaching files, or clearing writes immediately and cancels any pending timer.
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '挂起文本' })
+      expect(setItem).toHaveBeenCalledTimes(3)
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '挂起文本', asTopic: true })
+      expect(setItem).toHaveBeenCalledTimes(4)
+      vi.advanceTimersByTime(500)
+      expect(setItem).toHaveBeenCalledTimes(4)
+
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.EMPTY_DISCUSSION_DRAFT, text: '挂起文本', asTopic: true, files: [TEXT_FILE] })
+      expect(setItem).toHaveBeenCalledTimes(5)
+
+      drafts.saveDiscussionComposerDraft('disc-fast', { ...drafts.discussionComposerDraft('disc-fast'), text: '待清空' })
+      expect(setItem).toHaveBeenCalledTimes(5)
+      drafts.saveDiscussionComposerDraft('disc-fast', drafts.EMPTY_DISCUSSION_DRAFT)
+      expect(setItem).toHaveBeenCalledTimes(6)
+      expect(stored.get('antumi.discussion-composer-drafts')).toBe('{}')
+      vi.advanceTimersByTime(500)
+      expect(setItem).toHaveBeenCalledTimes(6)
+    } finally {
+      vi.useRealTimers()
+      vi.stubGlobal('window', previousWindow)
+      vi.stubGlobal('document', previousDocument)
+      vi.stubGlobal('localStorage', previousStorage)
+    }
   })
 })

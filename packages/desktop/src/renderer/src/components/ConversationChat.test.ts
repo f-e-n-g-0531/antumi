@@ -1,16 +1,19 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
-import { createRpcClient, handoffMessage, type ChatItem, type Conversation, type RpcConnection } from '@antumi/protocol'
-import { useCore } from '../core-store'
+import { createRpcClient, handoffMessage, scheduledRunMessage, UNATTENDED_NOTE, type ChatItem, type Conversation, type RpcConnection } from '@antumi/protocol'
+import { useWindow } from '../window-store'
 import { useChat } from '../chat-state'
+import { getLanguage, setLanguage } from '../i18n'
 import { useInitialMessages } from '../initial-messages'
 import { keepChatDelivery, useChatDeliveries } from '../chat-deliveries'
 import { EMPTY_DRAFT, saveComposerDraft } from '../composer-drafts'
 import { ConversationChat } from './ConversationChat'
-import { readOnlySurface } from './chat-surface'
+import { dismissConversationFailure, resetDismissedPetFailures } from '../pet-dismissed-failures'
+import { conversationSurface, readOnlySurface } from './chat-surface'
 import { ManagedComposer } from './ManagedComposer'
+import { openedFile, updateFileTabs } from '../file-tabs'
+import { TEST_HOST, testCore, renderToStaticMarkup } from '../test-host'
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
@@ -35,10 +38,79 @@ const next = message('next', '继续排查')
 const render = (value = conversation) => renderToStaticMarkup(createElement(ConversationChat, { conversation: value }))
 
 beforeEach(() => {
-  useCore.setState(useCore.getInitialState(), true)
+  testCore.setState(testCore.getInitialState(), true)
+  useWindow.setState(useWindow.getInitialState(), true)
   useChat.setState({ [conversation.id]: { items: [first, next], before: null } }, true)
   useInitialMessages.setState({}, true)
   useChatDeliveries.setState({}, true)
+  resetDismissedPetFailures()
+})
+
+it('localizes the MCP connection warning as the chat language changes and leaves other output alone', async () => {
+  const server = 'demo:{tools}'
+  const text = `MCP 服务器 ${server} 没连上，这个会话用不了它的工具。可以在 设置 → MCP 里测试连接看原因。`
+  const warning: ChatItem = { kind: 'notice', id: `mcp:${server}`, stageId: 'first', at: 2, revision: 1, level: 'warning', text }
+  useChat.setState({ [conversation.id]: { items: [warning], before: null } }, true)
+  const previous = getLanguage()
+  try {
+    for (const [language, settings] of [['en', 'Settings'], ['zh-CN', '设置'], ['pt-BR', 'Configurações']] as const) {
+      await setLanguage(language)
+      const html = render()
+      expect(html).toContain(server)
+      expect(html).toContain(`${settings} → MCP`)
+    }
+    useChat.setState({ [conversation.id]: { items: [{ ...warning, id: 'n:1' }], before: null } }, true)
+    expect(render()).toContain(text)
+  } finally {
+    await setLanguage(previous)
+  }
+})
+
+it('offers copy without a turn time or fork on a background reply', () => {
+  const reply: ChatItem = { kind: 'assistant', id: 'background:assistant:1', stageId: 'first', at: 2, revision: 1, text: '后台结果', streaming: false }
+  useChat.setState({ [conversation.id]: { items: [reply], before: null } }, true)
+  const surface = conversationSurface(conversation, null, () => {})
+  const html = renderToStaticMarkup(createElement(ConversationChat, { conversation, surface }))
+  expect(html).toContain('后台结果')
+  expect(html).toContain('class="copy-button"')
+  expect(html).not.toContain('fork-button')
+  expect(html).not.toContain('chat-message-time')
+})
+
+it('shows a reply with nothing to say as a line, not the agent\'s word for it', () => {
+  const reply: ChatItem = { kind: 'assistant', id: 'a', stageId: 'first', at: 2, revision: 2, text: 'NO_REPLY', streaming: false, quiet: true }
+  const turn: ChatItem = { kind: 'turn', id: 'turn:next', stageId: 'first', revision: 1, at: 3, state: 'completed', error: null, durationMs: 1000, usage: null }
+  useChat.setState({ [conversation.id]: { items: [next, reply, turn], before: null } }, true)
+  const html = render()
+  expect(html).toContain('没有要告诉你的')
+  expect(html).not.toContain('NO_REPLY')
+})
+
+it('holds back a run\'s reply while it may yet be only that word, and shows it once it says more', () => {
+  const run = message('run', scheduledRunMessage(UNATTENDED_NOTE, '看一圈', '晨报', true))
+  const saying = (text: string): ChatItem => ({ kind: 'assistant', id: 'a', stageId: 'first', at: 2, revision: 1, text, streaming: true })
+  const shown = (text: string) => { useChat.setState({ [conversation.id]: { items: [run, saying(text)], before: null } }, true); return render() }
+  expect(shown('NO_REP')).not.toContain('class="chat-assistant"')
+  expect(shown('NO_REPLY')).not.toContain('class="chat-assistant"')
+  expect(shown('No changes to CI')).toContain('No changes to CI')
+})
+
+describe('a routine\'s run noted in its agent\'s home', () => {
+  const run = { ...conversation, id: '33333333-3333-4333-8333-333333333333' }
+  const noted: ChatItem = {
+    kind: 'notice', id: 'routine-run:r', stageId: 'first', at: 2, revision: 1, level: 'info', text: '旧客户端看到的文字',
+    routineRun: { runId: 'r', title: '夜间巡检', at: 0, outcome: 'completed', result: '两个检查没过', error: null, conversationId: run.id }
+  }
+
+  it('shows which it was, how its result begins and the way to it, while its conversation is there', () => {
+    useChat.setState({ [conversation.id]: { items: [next, noted], before: null } }, true)
+    testCore.setState({ conversations: { [run.id]: run } })
+    const html = render()
+    for (const text of ['夜间巡检', '完成', '两个检查没过', '打开运行']) expect(html).toContain(text)
+    expect(html).not.toContain('旧客户端看到的文字')
+    testCore.setState({ conversations: {} })
+    expect(render()).not.toContain('打开运行')
+  })
 })
 
 describe('a conversation locked down for a chat platform', () => {
@@ -67,8 +139,18 @@ describe('images in a member’s input', () => {
 
   beforeEach(() => {
     const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['chat-images', 'managed-steer-images'], close() {}, closed: Promise.resolve() }
-    useCore.setState({ rpc })
+    testCore.setState({ rpc })
     saveComposerDraft(draftKey, EMPTY_DRAFT)
+  })
+
+  it('takes only words for one that is done, to go on with', () => {
+    saveComposerDraft(draftKey, { ...EMPTY_DRAFT, text: '再补一条测试' })
+    const html = renderToStaticMarkup(createElement(ManagedComposer, { conversation: member, way: 'followUp' }))
+    expect(html).toContain('它做完了')
+    expect(html).toContain('结果照常交回主会话')
+    expect(html).not.toContain('type="file"')
+    expect(html).not.toContain('data-working')
+    expect(html).toContain('class="button ghost chat-steer-button">交给它</button>')
   })
 
   it('shows the image picker and makes an image-only draft sendable as a steer', () => {
@@ -88,7 +170,7 @@ describe('images in a member’s input', () => {
   })
   it('keeps text steer available on a core without managed image confirmation', () => {
     const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['chat-images', 'managed-steer'], close() {}, closed: Promise.resolve() }
-    useCore.setState({ rpc })
+    testCore.setState({ rpc })
     saveComposerDraft(draftKey, { ...EMPTY_DRAFT, text: '继续' })
     const html = renderToStaticMarkup(createElement(ManagedComposer, { conversation: member, way: 'steer' }))
     expect(html).not.toContain('type="file"')
@@ -104,14 +186,120 @@ it('offers edit-to-input among a message\'s icons in both free and task chat', (
   }
 })
 
+describe('quoting a whole reply', () => {
+  const reply = (id: string, text: string, streaming = false): ChatItem => ({ kind: 'assistant', id, stageId: 'first', revision: 1, at: 2, text, streaming })
+  const turn = (id: string): ChatItem => ({ kind: 'turn', id, stageId: 'first', revision: 1, at: 3, state: 'completed', error: null, durationMs: 1000, usage: null })
+  const edit = (id: string, path: string): ChatItem => ({ kind: 'tool', id, stageId: 'first', revision: 1, at: 2, name: 'Edit', title: path, input: null, output: null, status: 'done', diffs: [{ path, change: 'update', patch: '@@ -1 +1 @@\n-a\n+b' }] })
+  const quoteButton = 'aria-label="引用这条回复"'
+  const actionsRow = (html: string, kind: string) => {
+    const at = html.indexOf(`<div class="chat-message-actions${kind}"`)
+    expect(at).toBeGreaterThan(-1)
+    return html.slice(at, html.indexOf('</div>', at))
+  }
+
+  it('offers the reply from its own actions, next to the entry a quote points back to', () => {
+    useChat.setState({ [conversation.id]: { items: [first, reply('r1', 'the answer'), turn('t1')], before: null } }, true)
+    const html = render()
+    expect(html.match(new RegExp(quoteButton, 'g'))).toHaveLength(1)
+    expect(html).toContain('data-entry-key="item:first/r1"')
+  })
+
+  it('shows it once, in the turn actions, when file changes carry the reply\'s actions', () => {
+    useChat.setState({ [conversation.id]: { items: [first, edit('e1', 'src/a.ts'), reply('r1', 'the answer'), turn('t1')], before: null } }, true)
+    const html = render()
+    expect(html.match(new RegExp(quoteButton, 'g'))).toHaveLength(1)
+    expect(html.match(/class="chat-message-actions/g)).toHaveLength(1)
+    expect(html).toContain('chat-message-actions chat-turn-actions')
+    expect(html).toContain('aria-label="复制回复"')
+    expect(html).toContain('data-entry-key="item:first/r1"')
+  })
+
+  it('stands beside copy, at the start of the row, where neither moves with the time and the turn', () => {
+    const order = (row: string) => ['aria-label="复制回复"', quoteButton, 'class="chat-message-time"'].map((part) => row.indexOf(part))
+    const inOrder = (at: number[]) => {
+      expect(Math.min(...at)).toBeGreaterThan(-1)
+      expect(at).toEqual([...at].sort((a, b) => a - b))
+    }
+    useChat.setState({ [conversation.id]: { items: [first, reply('r1', 'the answer'), turn('t1')], before: null } }, true)
+    inOrder(order(actionsRow(render(), '')))
+    useChat.setState({ [conversation.id]: { items: [first, edit('e1', 'src/a.ts'), reply('r1', 'the answer'), turn('t1')], before: null } }, true)
+    inOrder(order(actionsRow(render(), ' chat-turn-actions')))
+  })
+
+  it('is not offered where there is no input for the quote to wait in', () => {
+    const channel = { channelId: '22222222-2222-4222-8222-222222222222', platform: 'feishu' as const, asker: 'ou_1', place: 'oc_1' }
+    for (const items of [[first, reply('r1', 'the answer'), turn('t1')], [first, edit('e1', 'src/a.ts'), reply('r1', 'the answer'), turn('t1')]]) {
+      useChat.setState({ [conversation.id]: { items, before: null } }, true)
+      expect(render()).toContain(quoteButton)
+      for (const value of [
+        { ...conversation, source: undefined, channel },
+        { ...conversation, parentConversationId: '33333333-3333-4333-8333-333333333333' },
+        { ...conversation, archivedAt: 5 }
+      ]) {
+        const html = render(value)
+        expect(html).toContain('aria-label="复制回复"')
+        expect(html).not.toContain(quoteButton)
+      }
+    }
+  })
+
+  it('offers no quote for a streaming reply or one with only whitespace', () => {
+    useChat.setState({ [conversation.id]: { items: [first, reply('r1', 'partial', true)], before: null } }, true)
+    expect(render()).not.toContain('引用这条回复')
+    useChat.setState({ [conversation.id]: { items: [first, reply('r1', '  '), turn('t1')], before: null } }, true)
+    const blank = render()
+    expect(blank).toContain('class="chat-message-actions"')
+    expect(blank).not.toContain('引用这条回复')
+  })
+
+  it('quotes a reply in a compact helper chat, and not while it streams', () => {
+    const helper: Conversation = { ...conversation, id: '44444444-4444-4444-8444-444444444444', helperOf: conversation.id, source: null }
+    testCore.setState({ conversations: { [helper.id]: helper } })
+    const renderHelper = () => renderToStaticMarkup(createElement(ConversationChat, { conversation: helper, variant: 'compact' }))
+    useChat.setState({ [helper.id]: { items: [first, reply('r1', 'helper answer'), turn('t1')], before: null } }, true)
+    const html = renderHelper()
+    expect(html.match(new RegExp(quoteButton, 'g'))).toHaveLength(1)
+    expect(html).toContain('引用到主会话')
+    useChat.setState({ [helper.id]: { items: [first, reply('r1', 'partial', true)], before: null } }, true)
+    expect(renderHelper()).not.toContain('引用这条回复')
+  })
+})
+
+describe('the list of sent messages', () => {
+  it('is a tick each along the edge once there are two', () => {
+    useChat.setState({ [conversation.id]: { items: [first], before: null } }, true)
+    expect(render()).not.toContain('chat-message-tick')
+    useChat.setState({ [conversation.id]: { items: [first, next], before: null } }, true)
+    const html = render()
+    expect(html.match(/class="chat-message-tick"/g)).toHaveLength(2)
+    expect(html).toContain('aria-label="继续排查"')
+  })
+})
+
 describe('outgoing messages', () => {
   const ref = '22222222-2222-4222-8222-222222222222'
   const outgoing = { ref, text: '立即发送的内容', images: [], stageId: 'pending', at: 2 }
 
+  it('shows the skeleton instead of an old failure until the first page arrives', () => {
+    const rpc: RpcConnection = { ...createRpcClient(() => {}), features: [], close() {}, closed: Promise.resolve() }
+    testCore.setState({ rpc })
+    useChat.setState({}, true)
+    useChatDeliveries.setState({ [conversation.id]: [{ ...outgoing, phase: 'failed', error: '网络断开' }] })
+    const loading = render()
+    expect(loading).toContain('chat-skeleton')
+    expect(loading).not.toContain(outgoing.text)
+    expect(loading).not.toContain('发送失败')
+    useChat.setState({ [conversation.id]: { items: [], before: null } })
+    const loaded = render()
+    expect(loaded).not.toContain('chat-skeleton')
+    expect(loaded).toContain(outgoing.text)
+    expect(loaded).toContain('重试')
+  })
+
   it('shows the local bubble with sending status before any server message', () => {
     keepChatDelivery(conversation.id, outgoing)
     const html = render()
-    expect(html.match(/立即发送的内容/g)).toHaveLength(1)
+    expect(html.match(/>[^<]*立即发送的内容/g)).toHaveLength(1)
     expect(html).toContain('发送中…')
   })
 
@@ -120,7 +308,7 @@ describe('outgoing messages', () => {
     useChatDeliveries.setState({ [conversation.id]: [{ ...outgoing, phase: 'failed', error: '网络断开' }] })
     useChat.setState({ [conversation.id]: { items: [first, message(`u:${ref}`, outgoing.text)], before: null } }, true)
     const html = render()
-    expect(html.match(/立即发送的内容/g)).toHaveLength(1)
+    expect(html.match(/>[^<]*立即发送的内容/g)).toHaveLength(1)
     expect(html).toContain('发送失败')
     expect(html).toContain('查看详情')
     expect(html).toContain('aria-expanded="false"')
@@ -155,7 +343,7 @@ it.each([true, false])('negotiates both task turn retry entries (supported=%s)',
     kind: 'notice', id, stageId: 'first', revision: 0, at: 2, level: 'error', text: id, action: { kind: 'retryTurn', userItemId }
   })
   useChat.setState({ [conversation.id]: { items: [first, notice('inline', first.id), notice('history', 'off-page')], before: null } })
-  useCore.setState({ rpc, conversations: { [conversation.id]: taskConversation } })
+  testCore.setState({ rpc, conversations: { [conversation.id]: taskConversation } })
   const html = render(taskConversation)
   expect(html.match(/重新连接并重试/g) ?? []).toHaveLength(supported ? 2 : 0)
   expect(html.match(/请在任务页的输入框发送新消息/g) ?? []).toHaveLength(supported ? 0 : 2)
@@ -225,6 +413,34 @@ describe('investigation prompt reference', () => {
   })
 })
 
+describe('long turn errors', () => {
+  const reply: ChatItem = { kind: 'assistant', id: 'a:error', stageId: 'first', revision: 0, at: 3, text: '已尝试修改。', streaming: false }
+  const edit: ChatItem = {
+    kind: 'tool', id: 't:error', stageId: 'first', revision: 0, at: 2, name: 'Edit', title: 'src/a.ts',
+    input: null, status: 'done', output: 'ok', diffs: [{ path: '/repo/src/a.ts', change: 'update', patch: '@@ -1 +1 @@\n-old\n+new' }]
+  }
+  const summary = 'ZCode Built-in skipped (not-due)'
+  const finalLine = 'ZCode Built-in unchanged (release-url-unchanged)'
+
+  it.each([
+    { name: 'a standalone outcome', preceding: [], marker: 'class="chat-turn"', variant: 'full' as const, separator: ' ' },
+    { name: 'a file changes card', preceding: [edit, reply], marker: 'chat-turn-summary-static', variant: 'full' as const, separator: '\n' },
+    { name: 'a compact reply', preceding: [reply], marker: 'class="chat-turn"', variant: 'compact' as const, separator: '\n' }
+  ])('offers error details beside $name without adding the log to the conversation', ({ preceding, marker, variant, separator }) => {
+    const turn: ChatItem = {
+      kind: 'turn', id: 'turn:error', stageId: 'first', revision: 0, at: 4, state: 'failed', durationMs: 20_000,
+      error: `${`${summary}${separator}`.repeat(40)}${finalLine}`
+    }
+    useChat.setState({ [conversation.id]: { items: [message('u:error', '修改文件'), ...preceding, turn], before: null } }, true)
+    const html = renderToStaticMarkup(createElement(ConversationChat, { conversation, variant }))
+    expect(html).toContain(marker)
+    expect(html).toContain('失败 · 20 秒</span><button type="button" class="link-button problem-detail-link" aria-haspopup="dialog">详细错误</button>')
+    expect(html).not.toContain(summary)
+    expect(html).not.toContain(finalLine)
+    expect(html).not.toContain('problem-detail-dialog')
+  })
+})
+
 describe('turn performance metrics (TTFB & TPS)', () => {
   it('renders TTFB and TPS inline for a single-request reply, its request list only for a narrow chat', () => {
     const items: ChatItem[] = [
@@ -243,7 +459,30 @@ describe('turn performance metrics (TTFB & TPS)', () => {
     // The action bar's trigger shows only once styles.css folds the metrics for a narrow chat.
     expect(html).toContain('1 次请求')
     expect(html).toContain('data-collapsible="true"')
-    expect(html).not.toContain('data-multiple')
+    expect(html).not.toContain('data-details')
+  })
+
+  it('leaves "完成" out of a reply’s action bar and keeps every metric in the request list, wording only a turn that went wrong', () => {
+    const turn = (state: 'completed' | 'failed'): ChatItem => ({
+      kind: 'turn', id: 'turn:t', stageId: 'first', revision: 0, at: 3, state, error: state === 'failed' ? '出错了' : null, durationMs: 92_000,
+      usage: { input: 751_000, output: 6600 },
+      requests: [
+        { startedAt: 1000, firstTextAt: 1650, streamEndedAt: 2650, outputTokens: 84 },
+        { startedAt: 3500, firstTextAt: 3920, streamEndedAt: 4920, outputTokens: 50 }
+      ]
+    })
+    const done: ChatItem[] = [message('u:t', '你好'), { kind: 'assistant', id: 'a:t', stageId: 'first', revision: 0, at: 2, text: '你好！', streaming: false }, turn('completed')]
+    useChat.setState({ [conversation.id]: { items: done, before: null } }, true)
+    const html = render()
+    expect(html).not.toContain('完成')
+    expect(html).toContain('1 分 32 秒')
+    expect(html).toContain('data-collapsible="true"')
+
+    useChat.setState({ [conversation.id]: { items: [...done.slice(0, 2), turn('failed')], before: null } }, true)
+    const failed = render()
+    expect(failed).toContain('失败')
+    expect(failed).toContain('出错了')
+    expect(failed).not.toContain('problem-detail-link')
   })
 
   it('renders multi-request trigger in turn changes rollup and omits metrics in compact helper variant', () => {
@@ -266,7 +505,7 @@ describe('turn performance metrics (TTFB & TPS)', () => {
     useChat.setState({ [conversation.id]: { items, before: null } }, true)
     const html = render()
     expect(html).toContain('首字耗时 420 ms')
-    expect(html).toContain('输出速度 50.0 tokens/s')
+    expect(html).toContain('正文输出速度 50.0 tokens/s · 1/2 次可测速')
     expect(html).toContain('2 次请求')
 
     const compactHtml = renderToStaticMarkup(createElement(ConversationChat, { conversation, variant: 'compact' }))
@@ -296,8 +535,84 @@ describe('turn performance metrics (TTFB & TPS)', () => {
     useChat.setState({ [conversation.id]: { items: partialItems, before: null } }, true)
     const partialHtml = render()
     expect(partialHtml).toContain('首字耗时 1.3 秒')
-    expect(partialHtml).toContain('输出速度 暂无数据')
+    expect(partialHtml).toContain('正文输出速度 暂无测速数据')
     expect(partialHtml).not.toContain('0.0 tokens/s')
+  })
+
+  it('says nothing about a turn’s average speed where no request recorded a writing time, however long it was open', () => {
+    const items: ChatItem[] = [
+      message('u:slow', '写个长回复'),
+      {
+        kind: 'turn', id: 'turn:slow', stageId: 'first', revision: 0, at: 3, state: 'completed', error: null,
+        durationMs: 759_000,
+        usage: { input: 10_400_000, output: 46_000 },
+        requests: Array.from({ length: 77 }, (_unused, index) => ({
+          startedAt: index * 10_000, firstTextAt: null, streamEndedAt: null, outputTokens: null,
+          tpsUnavailable: 'mixed-with-tools' as const
+        }))
+      }
+    ]
+    useChat.setState({ [conversation.id]: { items, before: null } }, true)
+    const html = render()
+    // Not 46 000 over the 759s the turn was open: waiting on a first token, running a tool and waiting on an
+    // approval are all of that, and none of it is a request that recorded when it wrote.
+    expect(html).not.toContain('平均输出速度')
+    expect(html).toContain('正文输出速度 暂无测速数据')
+    expect(html).toContain('0/77 次可测速')
+
+    const compactHtml = renderToStaticMarkup(createElement(ConversationChat, { conversation, variant: 'compact' }))
+    expect(compactHtml).not.toContain('平均输出速度')
+  })
+
+  it('averages a turn over the time its requests spent writing, thinking included, not over the time it was open', () => {
+    const items: ChatItem[] = [
+      message('u:writing', '写个长回复'),
+      { kind: 'assistant', id: 'a:writing', stageId: 'first', revision: 0, at: 2, text: '回复', streaming: false },
+      {
+        kind: 'turn', id: 'turn:writing', stageId: 'first', revision: 0, at: 3, state: 'completed', error: null,
+        durationMs: 759_000,
+        usage: { input: 900_000, output: 92 },
+        requests: [{ startedAt: 1000, firstTextAt: 1650, streamEndedAt: 2650, outputTokens: 21, reportedOutputTokens: 92, generationMs: 1350 }]
+      }
+    ]
+    useChat.setState({ [conversation.id]: { items, before: null } }, true)
+    const html = render()
+    // 92 tokens over the 1350ms the request spent writing, thought at 1300 and last word at 2650: the
+    // 757s before that and after it were waiting on a first token, running a tool or waiting on an approval.
+    expect(html).toContain('平均输出速度 68.1 tokens/s')
+    // The text on its own was written faster than the thought before it, so the average is not that.
+    expect(html).toContain('正文输出速度 21.0 tokens/s')
+
+    const compactHtml = renderToStaticMarkup(createElement(ConversationChat, { conversation, variant: 'compact' }))
+    expect(compactHtml).not.toContain('平均输出速度')
+  })
+
+  it('has no average speed from a usage total alone, without a request that recorded a writing time', () => {
+    const unseparable: ChatItem[] = [
+      message('u:total', '总量用量'),
+      { kind: 'assistant', id: 'a:total', stageId: 'first', revision: 0, at: 2, text: '回复', streaming: false },
+      {
+        kind: 'turn', id: 'turn:total', stageId: 'first', revision: 0, at: 3, state: 'completed', error: null, durationMs: 2000,
+        usage: { total: 120 },
+        requests: [{ startedAt: 1000, firstTextAt: 1650, streamEndedAt: 2650, outputTokens: 84 }]
+      }
+    ]
+    useChat.setState({ [conversation.id]: { items: unseparable, before: null } }, true)
+    // A total over the time a turn was open counts waiting on a first token, running a tool and waiting on an
+    // approval as writing, so an average divides what a request said it wrote by the time it spent writing.
+    expect(render()).not.toContain('平均输出速度')
+
+    const undated: ChatItem[] = [
+      message('u:undated', '无时长'),
+      { kind: 'assistant', id: 'a:undated', stageId: 'first', revision: 0, at: 2, text: '回复', streaming: false },
+      {
+        kind: 'turn', id: 'turn:undated', stageId: 'first', revision: 0, at: 3, state: 'completed', error: null, durationMs: null,
+        usage: { input: 100, output: 50 },
+        requests: [{ startedAt: 1000, firstTextAt: 1650, streamEndedAt: 2650, outputTokens: 84 }]
+      }
+    ]
+    useChat.setState({ [conversation.id]: { items: undated, before: null } }, true)
+    expect(render()).not.toContain('平均输出速度')
   })
 
   it('omits TTFB on TPS-only agents (Codex) and hides the entire row on agents without usage metrics (Cursor)', () => {
@@ -340,5 +655,89 @@ describe('turn performance metrics (TTFB & TPS)', () => {
     const html = render()
     expect(html).not.toContain('首字耗时')
     expect(html).not.toContain('输出速度')
+  })
+})
+
+describe('unexpected exit recovery notice', () => {
+  const crashed: Conversation = {
+    ...conversation,
+    source: undefined,
+    agent: 'workbuddy',
+    projectPaths: [],
+    managedWorkspace: true,
+    sessionId: null,
+    lastExit: { code: 1, at: 500 }
+  }
+
+  it('offers restart, archive and dismiss actions on a crashed conversation and hides once dismissed', () => {
+    const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['conversation-archive'], close() {}, closed: Promise.resolve() }
+    testCore.setState({ rpc })
+
+    const html = render(crashed)
+    expect(html).toContain('chat-exit-notice')
+    expect(html).toContain('Agent 异常退出（code 1）')
+    expect(html).toContain('>重新启动</button>')
+    expect(html).toContain('>归档</button>')
+    expect(html).toContain('>忽略</button>')
+
+    dismissConversationFailure(crashed)
+    expect(render(crashed)).not.toContain('chat-exit-notice')
+
+    // A later crash with a newer exit timestamp shows the notice again.
+    expect(render({ ...crashed, lastExit: { code: 2, at: 900 } })).toContain('Agent 异常退出（code 2）')
+  })
+
+  it('stays hidden for normal exits, archived chats, compact helper views and locked channel chats', () => {
+    const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['conversation-archive'], close() {}, closed: Promise.resolve() }
+    testCore.setState({ rpc })
+
+    expect(render({ ...crashed, lastExit: { code: 0, at: 500 } })).not.toContain('chat-exit-notice')
+    expect(render({ ...crashed, archivedAt: 600 })).not.toContain('chat-exit-notice')
+    expect(render({ ...crashed, discussionId: '33333333-3333-4333-8333-333333333333' })).not.toContain('chat-exit-notice')
+    expect(renderToStaticMarkup(createElement(ConversationChat, { conversation: crashed, variant: 'compact' }))).not.toContain('chat-exit-notice')
+    const locked = { ...crashed, channel: { channelId: '22222222-2222-4222-8222-222222222222', platform: 'feishu' as const, asker: 'ou_1', place: 'oc_1' } }
+    expect(renderToStaticMarkup(createElement(ConversationChat, { conversation: locked, surface: readOnlySurface(locked) }))).not.toContain('chat-exit-notice')
+  })
+})
+
+describe('the files a turn changed', () => {
+  const edit = (path: string, change: 'add' | 'delete'): ChatItem => ({
+    kind: 'tool', id: `edit:${path}`, stageId: 'first', at: 2, revision: 1, name: 'Write', title: path, input: '', output: '',
+    status: 'done', diffs: [{ path, change, patch: '+a' }]
+  })
+  const reveals = (html: string) => html.match(/<button[^>]*chat-changes-reveal/g)?.length ?? 0
+
+  beforeEach(() => {
+    const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['file-preview'], close() {}, closed: Promise.resolve() }
+    testCore.setState({ rpc })
+    useChat.setState({ [conversation.id]: { items: [
+      first, edit('/repo/notes.md', 'add'), edit('/repo/old.md', 'delete'),
+      { kind: 'assistant', id: 'reply', stageId: 'first', at: 3, revision: 1, text: '写好了', streaming: false },
+      { kind: 'turn', id: 'end', stageId: 'first', revision: 1, at: 4, state: 'completed', error: null, durationMs: 1000, usage: null }
+    ], before: null } }, true)
+  })
+
+  it('offers the folder of a file still there, only where this app reaches the files', () => {
+    expect(reveals(render())).toBe(0)
+    vi.stubGlobal('window', { ...window, antumi: { revealFile: async () => null } })
+    try {
+      expect(reveals(render())).toBe(1)
+    } finally {
+      vi.stubGlobal('window', { ...window, antumi: undefined })
+    }
+  })
+
+  it('marks the file the files panel shows, while the panel is open', () => {
+    const file = { path: '/repo/notes.md', root: '/repo', relative: 'notes.md', kind: 'file' as const }
+    updateFileTabs(TEST_HOST, '/repo', (state) => openedFile(state, file, null))
+    expect(render()).not.toContain('data-active')
+    useWindow.setState({ filesPanelOpen: true })
+    expect(render()).toContain('data-file-path="/repo/notes.md" data-active="true"')
+  })
+
+  it('says a file outside the projects opens as a preview, and a deleted one at its edit', () => {
+    const html = render({ ...conversation, projectPaths: ['/elsewhere'] })
+    expect(html).toContain('/repo/notes.md\n项目外的文件，点开预览')
+    expect(html).toContain('/repo/old.md\n项目外的文件，点开看这一轮的编辑')
   })
 })

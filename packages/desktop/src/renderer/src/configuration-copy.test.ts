@@ -1,10 +1,10 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { AgentProfile, AgentProfileFields, DiscussionPreset, DiscussionPresetFields, Squad, SquadFields } from '@antumi/protocol'
+import { AgentProfile, AgentProfileFields, DiscussionPreset, DiscussionPresetFields, Routine, RoutineFields, Squad, SquadFields } from '@antumi/protocol'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { profileCopyDraftKey, readProfileDraft, saveProfileDraft, useAgentProfileDraft } from './agent-profile-drafts'
-import { agentProfileCopySeed, discussionPresetCopySeed, squadCopySeed } from './configuration-copy'
+import { agentProfileCopySeed, discussionPresetCopySeed, routineCopySeed, squadCopySeed } from './configuration-copy'
 import { setLocale } from './i18n'
+import { renderToStaticMarkup, TEST_HOST } from './test-host'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const metadata = { id: id(1), archivedAt: 3, createdAt: 1, updatedAt: 2 }
@@ -68,11 +68,12 @@ it('counts active and archived names case-insensitively and keeps the full local
 
 it('copies the team roster in order with fresh IDs and the same leader relationship', () => {
   let next = 10
-  const fields = squadCopySeed(team, [team], () => id(next++))
+  const badge = { icon: 'Leaf', color: 'green' } as const
+  const fields = squadCopySeed({ ...team, badge }, [team], () => id(next++))
   const [developer, leader] = fields.members
   expect(SquadFields.safeParse(fields).success).toBe(true)
   expect(fields).toEqual({
-    name: 'Delivery（副本）', description: team.description, instructions: team.instructions,
+    name: 'Delivery（副本）', badge, description: team.description, instructions: team.instructions,
     members: [{ ...team.members[0], id: id(10) }, { ...team.members[1], id: id(11), profile: undefined }],
     leaderId: id(11)
   })
@@ -86,7 +87,7 @@ const draftKeys = [copyKey, source.id, 'new:blank', 'new:reviewer']
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
-  draftKeys.forEach((key) => saveProfileDraft(key, null))
+  draftKeys.forEach((key) => saveProfileDraft(TEST_HOST, key, null))
 })
 afterEach(() => vi.unstubAllGlobals())
 
@@ -100,14 +101,14 @@ it('recovers only the selected draft and starts a fresh copy after cancellation'
     return renderToStaticMarkup(createElement(Draft))
   }
   expect(renderDraft({})).toBe('<span></span>')
-  for (const [index, key] of draftKeys.entries()) saveProfileDraft(key, { ...seed, name: `Draft ${index}` })
+  for (const [index, key] of draftKeys.entries()) saveProfileDraft(TEST_HOST, key, { ...seed, name: `Draft ${index}` })
   expect(renderDraft({ seed, copyFrom: source.id })).toContain('Draft 0')
   expect(renderDraft({ profile: source })).toContain('Draft 1')
   expect(renderDraft({})).toContain('Draft 2')
   expect(renderDraft({ seed, template: 'reviewer' })).toContain('Draft 3')
-  saveProfileDraft(copyKey, null)
+  saveProfileDraft(TEST_HOST, copyKey, null)
   expect(renderDraft({ seed, copyFrom: source.id })).toContain(seed.name)
-  expect(readProfileDraft(source.id)?.name).toBe('Draft 1')
+  expect(readProfileDraft(TEST_HOST, source.id)?.name).toBe('Draft 1')
 })
 
 it('copies saved group chat configs with unique localized names, preserves member order and settings, and leaves the source untouched', () => {
@@ -153,4 +154,63 @@ it('copies saved group chat configs with unique localized names, preserves membe
   expect(first.name).toBe('a'.repeat(191) + '😀 (copy)')
   expect(second.name).toBe('a'.repeat(191) + ' (copy) 2')
   expect(DiscussionPresetFields.safeParse(second).success).toBe(true)
+})
+
+it('copies a routine with its Cron schedule and settings, leaving the source untouched', () => {
+  const image = `${'a'.repeat(64)}.png`
+  const sourceRoutine = Routine.parse({
+    id: id(30),
+    title: '夜间巡检',
+    enabled: false,
+    schedule: { kind: 'cron', expression: '0 2 * * *' },
+    target: { kind: 'new', agent: 'codex', projectPaths: ['/work/a'], text: '检查构建', images: [image], model: 'gpt-5', effort: 'high' },
+    conversationMode: 'reuse',
+    conversationId: id(31),
+    nextRunAt: null,
+    lastFiredAt: null,
+    unread: 2,
+    lastRun: null,
+    createdAt: 1,
+    updatedAt: 2
+  })
+
+  const seed = routineCopySeed(sourceRoutine, [sourceRoutine])
+  expect(RoutineFields.safeParse(seed).success).toBe(true)
+  expect(seed).toEqual({
+    title: '夜间巡检（副本）',
+    schedule: { kind: 'cron', expression: '0 2 * * *' },
+    target: { kind: 'new', agent: 'codex', projectPaths: ['/work/a'], text: '检查构建', images: [image], model: 'gpt-5', effort: 'high' },
+    conversationMode: 'reuse'
+  })
+  expect(seed).not.toHaveProperty('id')
+  expect(seed).not.toHaveProperty('enabled')
+  expect(seed).not.toHaveProperty('conversationId')
+  seed.target.projectPaths.push('/work/b')
+  expect(sourceRoutine.target.projectPaths).toEqual(['/work/a'])
+
+  const second = routineCopySeed(sourceRoutine, [sourceRoutine, { ...sourceRoutine, title: seed.title }])
+  expect(second.title).toBe('夜间巡检（副本）2')
+})
+
+it('copies a routine that runs a saved agent, keeping where its runs go', () => {
+  const sourceRoutine = Routine.parse({
+    id: id(32),
+    title: '代码审查',
+    enabled: true,
+    schedule: { kind: 'weekly', days: [1, 3], time: '10:00' },
+    target: { kind: 'profile', profileId: id(33), into: 'home', readOnly: true, projectPaths: [], text: '审查改动' },
+    nextRunAt: 10,
+    lastFiredAt: null,
+    unread: 0,
+    lastRun: null,
+    createdAt: 1,
+    updatedAt: 2
+  })
+
+  const seed = routineCopySeed(sourceRoutine, [])
+  expect(seed.target).toEqual({ kind: 'profile', profileId: id(33), into: 'home', readOnly: true, projectPaths: [], text: '审查改动' })
+  expect(seed.schedule).toEqual({ kind: 'weekly', days: [1, 3], time: '10:00' })
+  const days = seed.schedule.kind === 'weekly' ? seed.schedule.days : []
+  days.push(5)
+  expect(sourceRoutine.schedule.kind === 'weekly' && sourceRoutine.schedule.days).toEqual([1, 3])
 })

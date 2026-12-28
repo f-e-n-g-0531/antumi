@@ -1,11 +1,12 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
-import { Task, type TodoGroup } from '@antumi/protocol'
+import { createRpcClient, Task, type RpcConnection, type TodoGroup } from '@antumi/protocol'
 import { receiveTodos } from '../conversation-todos'
-import { clearChatTodoReveal, revealChatTodo, selectConversation, useCore } from '../core-store'
+import { revealChatTodo, selectConversation } from '../core-store'
+import { clearChatTodoReveal, useWindow } from '../window-store'
 import { TodoPanel } from './TodoPanel'
+import { testCore, renderToStaticMarkup } from '../test-host'
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} })
@@ -35,7 +36,8 @@ const groups: TodoGroup[] = [
 ]
 
 beforeEach(() => {
-  useCore.setState({ ...useCore.getInitialState() }, true)
+  testCore.setState({ ...testCore.getInitialState() }, true)
+  useWindow.setState(useWindow.getInitialState(), true)
   receiveTodos('conv-1', groups)
 })
 
@@ -49,6 +51,20 @@ describe('TodoPanel', () => {
     expect(html).toContain('回归登录流程')
   })
 
+  it('offers to hand over an open item with an ask, and says which its agent ticked', () => {
+    const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['conversation-todos', 'todo-asks'], close: () => {}, closed: new Promise(() => {}) }
+    testCore.setState({ rpc })
+    receiveTodos('conv-1', [{ ...groups[0]!, items: [
+      { id: 'a', text: '看检查', owner: 'user', done: false, createdAt: 1, doneAt: null, ask: '看看检查为什么挂了' },
+      { id: 'b', text: 'PR 等评审', owner: 'user', done: true, createdAt: 1, doneAt: 2, ask: '帮我评审', link: 'https://example.com/pr/1', doneBy: 'agent' }
+    ] }])
+    const html = renderToStaticMarkup(createElement(TodoPanel, { conversationId: 'conv-1' }))
+    expect(html.match(/aria-label="交给它"/g)).toHaveLength(1)
+    expect(html).not.toContain('交给 Agent')
+    expect(html).toContain('智能体勾掉的，已不成立')
+    expect(html).toContain('href="https://example.com/pr/1"')
+  })
+
   it('tracks and clears chatTodoReveal requests by sequence number', () => {
     const target = {
       conversationId: 'conv-1',
@@ -59,20 +75,20 @@ describe('TodoPanel', () => {
       createdAt: 100_000
     }
     revealChatTodo(target)
-    const first = useCore.getState().chatTodoReveal
+    const first = useWindow.getState().chatTodoReveal
     expect(first).toEqual({ ...target, seq: 1 })
 
     // Repeating the same todo increments seq so repeated clicks still scroll.
     revealChatTodo(target)
-    const second = useCore.getState().chatTodoReveal
+    const second = useWindow.getState().chatTodoReveal
     expect(second).toEqual({ ...target, seq: 2 })
 
     // Clearing a stale seq leaves the newer request intact.
     clearChatTodoReveal(1)
-    expect(useCore.getState().chatTodoReveal).toEqual(second)
+    expect(useWindow.getState().chatTodoReveal).toEqual(second)
 
     clearChatTodoReveal(2)
-    expect(useCore.getState().chatTodoReveal).toBeNull()
+    expect(useWindow.getState().chatTodoReveal).toBeNull()
 
     // Returning from a squad member view to the leader conversation that owns the inspector's to-dos.
     const leaderTask = Task.parse({
@@ -87,12 +103,13 @@ describe('TodoPanel', () => {
       createdAt: 1,
       updatedAt: 1
     })
-    useCore.setState({ section: 'tasks', selectedId: 'task-1', tasks: { 'task-1': leaderTask }, taskMemberConversationId: 'member-1' })
+    testCore.setState({ tasks: { 'task-1': leaderTask } })
+    useWindow.setState({ section: 'tasks', selectedId: 'task-1', taskMemberConversationId: 'member-1' })
     revealChatTodo(target)
-    expect(useCore.getState().taskMemberConversationId).toBeNull()
+    expect(useWindow.getState().taskMemberConversationId).toBeNull()
 
     // Switching to another conversation drops any pending locate request.
     selectConversation('conv-2')
-    expect(useCore.getState().chatTodoReveal).toBeNull()
+    expect(useWindow.getState().chatTodoReveal).toBeNull()
   })
 })

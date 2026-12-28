@@ -1,22 +1,28 @@
 import { useEffect, useMemo, type JSX } from 'react'
-import type { ChatItem, Conversation } from '@antumi/protocol'
+import type { ChatItem, Conversation, Task } from '@antumi/protocol'
 import type { ActionableTarget } from '../attention'
 import { pathShortener } from '../chat-state'
 import { useWatchedChat } from '../chat-watch'
-import { dismissError, perform, useCore } from '../core-store'
+import { perform, useCore, useHostKey } from '../core-store'
+import { dismissError, useWindow } from '../window-store'
 import { t, useLocale } from '../i18n'
 import { agentLabel } from '../labels'
 import { usePreferences } from '../preferences'
 import { projectName } from '../project-names'
 import { popupKind, popupLabel, type PopupEntry, type PopupKind } from '../request-popup'
 import { ChatSurfaceContext, type ChatSurface } from './chat-surface'
+import { hasUnfinishedDependencies } from './task-plan-actions'
+import { RowHostMark } from './HostMark'
+import { ItemScope } from './HostScopes'
 import { PendingRequests } from './ChatDock'
 import { ChatRoots } from './ChatMarkdown'
 import type { RequestItem } from './ChatRequestCards'
 import { ChatPaths } from './ChatToolCard'
 import { scheduleErrorToastDismiss } from './ErrorToast'
+import { ProfileAvatar } from './AgentAvatar'
 import { AgentIcon, ChevronRightIcon, CloseIcon, DocumentIcon, HelpIcon, LockIcon, PopInIcon } from './icons'
 import './pet-companion.css'
+import type { HostKey } from '../../../shared/backend-location'
 
 type StateItem = Extract<ChatItem, { kind: 'state' }>
 const KIND_ICON: Record<PopupKind, JSX.Element> = {
@@ -25,9 +31,10 @@ const KIND_ICON: Record<PopupKind, JSX.Element> = {
   permission: <LockIcon />
 }
 
-function buildSurface(entry: PopupEntry, conversation: Conversation | undefined, onOpenTarget: (target: ActionableTarget) => void): ChatSurface {
+function buildSurface(host: HostKey, entry: PopupEntry, conversation: Conversation | undefined, tasks: Record<string, Task>, onOpenTarget: (target: ActionableTarget) => void): ChatSurface {
   const open = () => onOpenTarget(entry.target)
   const { target } = entry
+  const task = target.kind === 'task' ? tasks[target.id] : undefined
   return {
     inspector: target.kind === 'task' ? 'task' : 'conversation',
     showPlan: open,
@@ -39,9 +46,10 @@ function buildSurface(entry: PopupEntry, conversation: Conversation | undefined,
     changesHint: '',
     prepareSend: async () => false,
     sendBlocker: null,
+    planSaveReason: task && conversation?.planOnly && hasUnfinishedDependencies(task, tasks) ? 'dependencies' : undefined,
     savePlan: target.kind === 'task' && conversation?.planOnly
       ? async (item) => {
-          await perform((rpc) => rpc.call('tasks.savePlan', { id: target.id, stageId: item.stageId, requestId: item.requestId }))
+          await perform(host, (rpc) => rpc.call('tasks.savePlan', { id: target.id, stageId: item.stageId, requestId: item.requestId }))
         }
       : null,
     planNote: () => null,
@@ -50,51 +58,62 @@ function buildSurface(entry: PopupEntry, conversation: Conversation | undefined,
   }
 }
 
-export function PetPermissionBubble({
-  queue,
-  pickedId,
-  onPick,
-  onOpenTarget,
-  onDismiss
-}: {
+type BubbleProps = {
   queue: readonly PopupEntry[]
   pickedId: string | null
   onPick(conversationId: string): void
   onOpenTarget(target: ActionableTarget): void
   onDismiss(entry: PopupEntry): void
-}) {
-  const locale = useLocale((s) => s.locale)
+}
+
+const entryAt = (queue: readonly PopupEntry[], pickedId: string | null) => Math.max(0, queue.findIndex((each) => each.conversationId === pickedId))
+
+// The queue is of every host; the request on show is answered on its own.
+export function PetPermissionBubble(props: BubbleProps) {
+  const entry = props.queue[entryAt(props.queue, props.pickedId)]
+  return entry ? <ItemScope id={entry.conversationId}><PermissionCard {...props} /></ItemScope> : null
+}
+
+function PermissionCard({
+  queue,
+  pickedId,
+  onPick,
+  onOpenTarget,
+  onDismiss
+}: BubbleProps) {
+  const host = useHostKey()
+  const language = useLocale((s) => s.language)
   const conversations = useCore((s) => s.conversations)
   const agentProfiles = useCore((s) => s.agentProfiles)
   const tasks = useCore((s) => s.tasks)
-  const error = useCore((s) => s.error)
+  const error = useWindow((s) => s.error)
   const fontSize = usePreferences((s) => s.chatFontSize)
 
-  const at = Math.max(0, queue.findIndex((each) => each.conversationId === pickedId))
+  const at = entryAt(queue, pickedId)
   const entry = queue[at]
   const conversation = entry ? conversations[entry.conversationId] : undefined
   const items = useWatchedChat(entry?.conversationId ?? null)
 
   const pending = useMemo(
     () => items.filter((item): item is RequestItem => (item.kind === 'approval' || item.kind === 'question') && item.resolution === null),
-    [items, locale]
+    [items, language]
   )
   const tools = useMemo(
     () => new Map(items.flatMap((item) => (item.kind === 'tool' ? [[item.id, item] as const] : []))),
-    [items, locale]
+    [items, language]
   )
   const state = useMemo(
     () => items.findLast((item): item is StateItem => item.kind === 'state') ?? null,
-    [items, locale]
+    [items, language]
   )
   const roots = useMemo(
     () => (conversation ? (conversation.projectPaths.length ? conversation.projectPaths : [conversation.workspacePath]) : []),
-    [conversation, locale]
+    [conversation, language]
   )
-  const shorten = useMemo(() => pathShortener(roots), [roots, locale])
+  const shorten = useMemo(() => pathShortener(roots), [roots, language])
   const surface = useMemo(
-    () => (entry ? buildSurface(entry, conversation, onOpenTarget) : null),
-    [entry, conversation, onOpenTarget, locale]
+    () => (entry ? buildSurface(host, entry, conversation, tasks, onOpenTarget) : null),
+    [entry, conversation, tasks, onOpenTarget, language, host]
   )
 
   useEffect(() => (error ? scheduleErrorToastDismiss(dismissError).cancel : undefined), [error])
@@ -127,15 +146,16 @@ export function PetPermissionBubble({
           </div>
           <div className="pet-permission-sub">
             <span className="pet-permission-agent">
-              <AgentIcon agent={conversation.agent} />
+              {conversation.profile ? <ProfileAvatar profile={conversation.profile} /> : <AgentIcon agent={conversation.agent} />}
               <span>{agentName}</span>
             </span>
             {projectPath && (
               <>
                 <span aria-hidden="true">/</span>
-                <span className="pet-permission-project" title={projectPath}>{projectName(projectPath)}</span>
+                <span className="pet-permission-project" title={projectPath}>{projectName(host, projectPath)}</span>
               </>
             )}
+            <RowHostMark />
           </div>
         </div>
         {queue.length > 1 && (

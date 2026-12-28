@@ -144,6 +144,8 @@ export const Task = z.object({
   // The mode, model and effort a start by hand uses when it names none; a scheduled run takes the
   // model and effort, and the unattended mode. Older cores leave it out.
   launch: TaskLaunchOptions.default({}),
+  // The plugin that created it (a plugin's id); absent when the user or Antumi did, and from older cores.
+  plugin: z.string().max(120).optional(),
   createdAt: z.number(),
   updatedAt: z.number()
 })
@@ -348,6 +350,11 @@ export function checkReopen(task: Pick<Task, 'status'>, redoneAs: Pick<Task, 'id
 // Where a reopened task comes back: to review with what its worktrees hold, else to pending.
 export function reopenStatus(task: Pick<Task, 'repos'>): TaskStatus {
   return task.repos.some((repo) => repo.worktreePath !== null) ? 'review' : 'pending'
+}
+
+// Nothing more is to come of it: accepted, or given up.
+export function isTaskOver(status: TaskStatus): boolean {
+  return status === 'done' || status === 'abandoned'
 }
 
 // The agent's work was handed in, accepted or not.

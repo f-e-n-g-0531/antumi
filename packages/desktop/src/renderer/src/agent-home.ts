@@ -2,6 +2,8 @@ import { isHome, type AgentProfile, type Conversation } from '@antumi/protocol'
 import { askConfirm } from './confirm-dialog'
 import { perform, selectConversation, useCore } from './core-store'
 import { t } from './i18n'
+import { coreOf } from './hosts'
+import type { HostKey } from '../../shared/backend-location'
 
 export function useAgentHomeSupported(): boolean {
   return useCore((s) => s.rpc?.features.includes('agent-home') ?? false)
@@ -14,33 +16,35 @@ export function agentHome(profile: AgentProfile, conversations: Readonly<Record<
   return conversation && isHome(conversation, profile) ? conversation : null
 }
 
-// Brings it to the front: the one known here, else the one core has, or opens now.
-export async function openAgentHome(id: string): Promise<void> {
-  const state = useCore.getState()
+// Brings it to the front: the one known here, else the one core has, or opens now. Its id, or null
+// where there is none.
+export async function openAgentHome(host: HostKey, id: string): Promise<string | null> {
+  const state = coreOf(host).getState()
   const profile = state.agentProfiles[id]
-  if (!profile || profile.archivedAt !== null) return
+  if (!profile || profile.archivedAt !== null) return null
   const known = agentHome(profile, state.conversations)
   if (known) {
     selectConversation(known.id)
-    return
+    return known.id
   }
-  const home = await perform((rpc) => rpc.call('agentProfiles.openHome', { id }))
-  if (home) show(id, home)
+  const home = await perform(host, (rpc) => rpc.call('agentProfiles.openHome', { id }))
+  if (home) show(host, id, home)
+  return home?.id ?? null
 }
 
 // Puts the one it has away and opens another, once the user says so: what was said there is no
 // longer before the agent, though its memory is.
-export async function resetAgentHome(id: string): Promise<void> {
-  const profile = useCore.getState().agentProfiles[id]
+export async function resetAgentHome(host: HostKey, id: string): Promise<void> {
+  const profile = coreOf(host).getState().agentProfiles[id]
   if (!profile || profile.archivedAt !== null) return
   if (!await askConfirm({ message: t('AgentHome.resetConfirm', { name: profile.name }), confirm: t('AgentHome.reset') })) return
-  const home = await perform((rpc) => rpc.call('agentProfiles.resetHome', { id }))
-  if (home) show(id, home)
+  const home = await perform(host, (rpc) => rpc.call('agentProfiles.resetHome', { id }))
+  if (home) show(host, id, home)
 }
 
 // Core tells of both in its own time; the window goes there now.
-function show(id: string, home: Conversation): void {
-  useCore.setState((state) => {
+function show(host: HostKey, id: string, home: Conversation): void {
+  coreOf(host).setState((state) => {
     const profile = state.agentProfiles[id]
     return {
       conversations: { ...state.conversations, [home.id]: home },

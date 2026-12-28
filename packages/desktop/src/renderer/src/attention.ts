@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { conversationAlert, conversationAsking, conversationCrashed, conversationWaiting, conversationWorking, isHelper, plainTeamMentions } from '@antumi/protocol'
+import { conversationAlert, conversationAsking, conversationCrashed, conversationWaiting, conversationWorking, isHelper, openRequestOf, plainTeamMentions } from '@antumi/protocol'
 import { isScheduleOpen, limitOf, PLAN_TOOLS, type AgentKind, type Conversation, type ConversationRequest, type Routine, type ScheduledRun, type SquadRun, type Task } from '@antumi/protocol'
 
 // What waits on the user: a task or a conversation.
@@ -12,7 +12,8 @@ export type AttentionTarget = ActionableTarget | { kind: 'routines' } | { kind: 
 export const targetKey = (target: AttentionTarget): string =>
   target.kind === 'routines' || target.kind === 'providers' ? target.kind : target.kind === 'usage' ? `usage:${target.agent}` : target.kind === 'inbox' ? `inbox:${target.key}` : target.kind === 'pullRequest' ? `pullRequest:${target.taskId}` : `${target.kind}:${target.id}`
 
-export type Notice = { title: string; body: string; target: AttentionTarget; turnKey?: string }
+// A notification a plugin asked for may lead nowhere ('none'): the click only brings the window up.
+export type Notice = { title: string; body: string; target: AttentionTarget | { kind: 'none' }; turnKey?: string }
 
 export type Snapshot = {
   tasks: Readonly<Record<string, Task>>
@@ -52,7 +53,7 @@ export function quickApproval(request: ConversationRequest | null): request is C
 }
 
 const requestOf = (conversation: Conversation | undefined, reasons: readonly ActionableReason[]) =>
-  reasons[0] === 'awaiting' || reasons[0] === 'reply' ? conversation?.chat?.request ?? null : null
+  reasons[0] === 'awaiting' || reasons[0] === 'reply' ? conversation ? openRequestOf(conversation) : null : null
 
 const REASON_PRIORITY: Record<ActionableReason, number> = { awaiting: 0, crashed: 1, review: 2, reply: 3 }
 
@@ -62,6 +63,31 @@ export function squadMemberName(run: SquadRun, conversation: Conversation): stri
   const work = run.works.find((each) => each.conversationId === conversation.id)
   const member = work ? run.squad.members.find((each) => each.id === work.memberId) : undefined
   return member?.name || conversation.profile?.name || conversation.title
+}
+
+// A question asked in passing can still hold up delivery once the member's turn ends.
+export function holdsSquadResult(run: SquadRun, member: Conversation | undefined): boolean {
+  return run.state === 'running' && !!member && asking(member) && member.chat?.request?.kind === 'question'
+    && run.works.some(work => work.conversationId === member.id && work.state === 'awaiting' && !work.delivered)
+}
+
+// The run and the chat arrive independently. Only alert when the second change completes the pair.
+export function newSquadQuestions(prev: Snapshot, next: Snapshot): Notice[] {
+  const notices: Notice[] = []
+  for (const member of Object.values(next.conversations)) {
+    const runId = member.squadRunId
+    if (!runId || !asking(member) || archived(member)) continue
+    const run = next.squadRuns?.[runId]
+    const previous = prev.squadRuns?.[runId]
+    const before = prev.conversations[member.id]
+    if (!run || !previous || !before || (run === previous && member === before)) continue
+    if (next.tasks[run.taskId]?.status !== 'running' || !holdsSquadResult(run, member)) continue
+    const request = member.chat?.request
+    const was = before.chat?.request
+    if (holdsSquadResult(previous, before) && request?.requestId === was?.requestId && (request?.open ?? 0) <= (was?.open ?? 0)) continue
+    notices.push({ title: run.squad.name, body: t('SquadWorkPanel.resultHeld'), target: { kind: 'conversation', id: member.id } })
+  }
+  return notices
 }
 
 function squadLeaderName(runs: Snapshot['squadRuns'], taskId: string, conversationId: string | null): string | null {
@@ -77,6 +103,11 @@ function chatReasons(conversation: Conversation | undefined): ActionableReason[]
   if (asking(conversation)) return ['reply']
   return []
 }
+
+// What holds work up most first, then what waits longest.
+export const byUrgency = (a: ActionableItem, b: ActionableItem): number =>
+  REASON_PRIORITY[a.primaryReason] - REASON_PRIORITY[b.primaryReason] || a.updatedAt - b.updatedAt ||
+  targetKey(a.target).localeCompare(targetKey(b.target)) || (a.conversationId ?? '').localeCompare(b.conversationId ?? '')
 
 // Limited cores must not depend on which task chats this window happened to open.
 export function actionableItems(s: Pick<Snapshot, 'tasks' | 'conversations' | 'squadRuns'> & { schedules?: readonly ScheduledRun[] }, includeTaskSummaries = true): ActionableItem[] {
@@ -121,7 +152,7 @@ export function actionableItems(s: Pick<Snapshot, 'tasks' | 'conversations' | 's
       const run = s.squadRuns?.[conversation.squadRunId]
       const task = run ? s.tasks[run.taskId] : undefined
       if (!run || !task || task.status === 'done' || task.status === 'abandoned' || !waitingOrAsking(conversation)) continue
-      const reasons = conversation.delegation?.open && !waitingOrAsking(conversation) ? [] : chatReasons(conversation)
+      const reasons: ActionableReason[] = task.status === 'running' && holdsSquadResult(run, conversation) ? ['awaiting'] : chatReasons(conversation)
       const primaryReason = reasons[0]
       if (primaryReason) items.push({ target: { kind: 'task', id: task.id }, title: `${task.title} · ${squadMemberName(run, conversation)}`, agent: conversation.agent,
         projectPaths: task.repos.map((repo) => repo.path), conversationId: conversation.id, primaryReason, reasons, request: requestOf(conversation, reasons), updatedAt: conversation.updatedAt })
@@ -136,10 +167,7 @@ export function actionableItems(s: Pick<Snapshot, 'tasks' | 'conversations' | 's
       primaryReason, reasons, request: requestOf(conversation, reasons), updatedAt: conversation.updatedAt
     })
   }
-  return items.sort((a, b) =>
-    REASON_PRIORITY[a.primaryReason] - REASON_PRIORITY[b.primaryReason] || a.updatedAt - b.updatedAt ||
-    targetKey(a.target).localeCompare(targetKey(b.target)) || (a.conversationId ?? '').localeCompare(b.conversationId ?? '')
-  )
+  return items.sort(byUrgency)
 }
 
 // The tasks the user must act on for work to go on: an agent asking or waiting for a reply, or one
@@ -197,7 +225,7 @@ export function named(conversation: Conversation, tasks: Snapshot['tasks'], runs
 // Team delivery follows the task entering review. The request card can replace waiting notices,
 // and the island can replace notices for ordinary turn completions.
 export function noticesBetween(prev: Snapshot, next: Snapshot, tellWaiting = true, tellFinished = true): Notice[] {
-  const notices: Notice[] = []
+  const notices = tellWaiting ? newSquadQuestions(prev, next) : []
   const runs = Object.values(next.squadRuns ?? {})
   if (prev.conversations !== next.conversations) {
     for (const conversation of Object.values(next.conversations)) {
@@ -215,12 +243,21 @@ export function noticesBetween(prev: Snapshot, next: Snapshot, tellWaiting = tru
         notices.push(run
           ? { title: run.squad.name, body: t('attention.teamMemberNeedsYourApprovalOrAnswer'), target: memberRun ? { kind: 'conversation', id: conversation.id } : target }
           : { title, body: t('attention.agentNeedsYourApprovalOrAnswer'), target })
+      } else if (alert === 'stuck') {
+        notices.push({ title, body: t('attention.agentStoppedResponding'), target })
       } else if (tellFinished) {
         const turn = conversation.lastTurn
         notices.push({
           title, body: alert === 'finishedAsking' ? t('attention.agentFinishedThisTurnAndHasAQuestion') : t('attention.agentFinishedThisTurn'), target,
           ...(turn ? { turnKey: `${conversation.id}:${turn.stageId}:${turn.id}` } : {})
         })
+      }
+    }
+  }
+  if (prev.squadRuns !== next.squadRuns) {
+    for (const run of runs) {
+      if (run.state === 'paused' && run.delivery?.wakeRetry?.retryAt === null && prev.squadRuns?.[run.id]?.state === 'running') {
+        notices.push({ title: run.squad.name, body: t('SquadWorkPanel.wakeTimeout'), target: { kind: 'task', id: run.taskId } })
       }
     }
   }

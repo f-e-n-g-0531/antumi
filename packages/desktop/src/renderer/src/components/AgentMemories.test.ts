@@ -1,11 +1,12 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
-import { AgentMemory, AgentProfile, Conversation, createRpcClient, type RpcConnection } from '@antumi/protocol'
-import { useCore } from '../core-store'
-import { AgentMemories } from './AgentMemories'
+import { AgentMemory, AgentProfile, Conversation, MAX_REVIEW_PENDING, MemoryHistoryRecord, createRpcClient, memorySnapshot, type RpcConnection } from '@antumi/protocol'
+import { useWindow } from '../window-store'
+import { AgentMemories, MemorySwitch } from './AgentMemories'
+import { MemoryHistoryList } from './AgentMemoryHistory'
 import { AgentsView, openAgentProfile } from './AgentProfiles'
+import { TEST_HOST, testCore, renderToStaticMarkup } from '../test-host'
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
@@ -28,11 +29,12 @@ const memory = (id: string, fields: Partial<AgentMemory> = {}): AgentMemory =>
   AgentMemory.parse({ id, profileId: profile.id, project: null, text: `条目 ${id}`, origin: 'agent', status: 'active', source: null, createdAt: 1, updatedAt: 1, ...fields })
 const rpc: RpcConnection = { ...createRpcClient(() => {}), features: ['agent-memory'], close() {}, closed: new Promise(() => {}) }
 const render = () => renderToStaticMarkup(createElement(AgentMemories, { profile }))
-const show = (memories: AgentMemory[], enabled = true) => useCore.setState({ agentMemories: { [profile.id]: { memories, enabled } } })
+const show = (memories: AgentMemory[], enabled = true) => testCore.setState({ agentMemories: { [profile.id]: { memories, enabled } } })
 
 beforeEach(() => {
-  useCore.setState(useCore.getInitialState(), true)
-  useCore.setState({ rpc, conversations: { [source.id]: source } })
+  testCore.setState(testCore.getInitialState(), true)
+  useWindow.setState(useWindow.getInitialState(), true)
+  testCore.setState({ rpc, conversations: { [source.id]: source } })
 })
 
 it('waits for core before offering anything, then says how entries get here', () => {
@@ -49,7 +51,7 @@ it('waits for core before offering anything, then says how entries get here', ()
 })
 
 it('says why core could not list it and offers to ask again, rather than wait for good', () => {
-  useCore.setState({ agentMemoryProblems: { [profile.id]: '数据库被锁住了' } })
+  testCore.setState({ agentMemoryProblems: { [profile.id]: '数据库被锁住了' } })
   const failed = render()
   expect(failed).toContain('没能读取记忆：数据库被锁住了')
   expect(failed).toMatch(/<button[^>]*>重试<\/button>/)
@@ -148,37 +150,109 @@ it('keeps the entries of a memory that is off, and says they are not in use', ()
 })
 
 it('shows nothing of it on a core that keeps no memory', () => {
-  useCore.setState({ rpc: { ...rpc, features: [] } })
+  testCore.setState({ rpc: { ...rpc, features: [] } })
   show([memory('a')])
   expect(render()).not.toContain('条目 a')
 })
 
-it('opens an agent\'s page on its memory for whatever leads there about it, and on its configuration otherwise', () => {
-  useCore.setState({ rpc: { ...rpc, features: ['agent-profiles', 'agent-memory'] }, agentProfiles: { [profile.id]: profile } })
+it('opens an agent\'s page on its memory for whatever leads there about it, and falls back to configuration without work', () => {
+  testCore.setState({ rpc: { ...rpc, features: ['agent-profiles', 'agent-memory'] }, agentProfiles: { [profile.id]: profile } })
   show([memory('a')])
-  const current = () => /<button type="button" aria-current="page">.*?<strong>([^<]+)<\/strong>/.exec(renderToStaticMarkup(createElement(AgentsView)))?.[1]
-  openAgentProfile(profile.id, 'memory')
+  const current = () => /<button type="button" aria-current="page"[^>]*>.*?<strong>([^<]+)<\/strong>/.exec(renderToStaticMarkup(createElement(AgentsView)))?.[1]
+  openAgentProfile(TEST_HOST, profile.id, 'memory')
   expect(current()).toBe('记忆')
-  openAgentProfile(profile.id)
+  openAgentProfile(TEST_HOST, profile.id)
   expect(current()).toBe('配置')
   // An agent that only answers on chat platforms has no memory to open on.
-  useCore.setState({ agentProfiles: { [profile.id]: { ...profile, audience: 'channels' } } })
-  openAgentProfile(profile.id, 'memory')
+  testCore.setState({ agentProfiles: { [profile.id]: { ...profile, audience: 'channels' } } })
+  openAgentProfile(TEST_HOST, profile.id, 'memory')
   expect(current()).toBe('配置')
 })
 
 it('offers the review\'s switch only where core runs one and the memory is on, and says what a proposal stood on', () => {
   show([memory('a')])
   expect(render()).not.toContain('自动整理')
-  useCore.setState({ agentMemories: { [profile.id]: { memories: [memory('a')], enabled: false, review: true } } })
+  testCore.setState({ agentMemories: { [profile.id]: { memories: [memory('a')], enabled: false, review: true } } })
   expect(render()).not.toContain('自动整理')
   const proposal = memory('b', { origin: 'review', status: 'pending', quote: '以后都要连真库跑', text: '测试连真实数据库' })
-  useCore.setState({ agentMemories: { [profile.id]: { memories: [proposal], enabled: true, review: false } } })
+  testCore.setState({ agentMemories: { [profile.id]: { memories: [proposal], enabled: true, review: false } } })
   const shown = render()
-  expect(shown).toContain('<h4 id="')
-  expect(shown).toMatch(/自动整理<span class="agent-profile-info"[^>]*><svg[\s\S]*?<\/span><\/h4>/)
-  expect(shown.match(/role="switch"/g)).toHaveLength(2)
+  // One switch in view, the memory's own; the button to the others says how they stand.
+  expect(shown).toMatch(/title="记忆设置"[^>]*><svg[\s\S]*?<\/svg>不自动整理<svg/)
+  expect(shown.match(/role="switch"/g)).toHaveLength(1)
+  const direct = (on: boolean) => renderToStaticMarkup(createElement(AgentMemories, { profile, direct: { on, onChange() {} } }))
+  expect(direct(false)).toContain('不自动整理 · 先等你确认')
+  expect(direct(true)).toContain('不自动整理 · 直接生效')
+  const reviewed = renderToStaticMarkup(createElement(MemorySwitch, { label: '自动整理', tip: '你接受后才生效', checked: true, onChange() {} }))
+  expect(reviewed).toContain('aria-label="你接受后才生效"')
+  expect(reviewed).toContain('role="switch"')
   expect(shown).toContain('依据：「以后都要连真库跑」')
   // Who wrote it reads as the review.
   expect(shown).toMatch(/<span>自动整理<\/span>/)
+})
+
+it('says the review stands still once as many of its proposals wait as may', () => {
+  const proposals = (count: number) => Array.from({ length: count }, (_, index) => memory(`p${index}`, { origin: 'review', status: 'pending' }))
+  const shown = (count: number, review = true, enabled = true) => {
+    testCore.setState({ agentMemories: { [profile.id]: { memories: [...proposals(count), memory('own', { status: 'pending' })], enabled, review } } })
+    return render()
+  }
+  expect(shown(MAX_REVIEW_PENDING)).toContain('自动整理的提议已满 5 条，处理后才会继续整理。')
+  expect(shown(MAX_REVIEW_PENDING - 1)).not.toContain('已满')
+  expect(shown(MAX_REVIEW_PENDING, false)).not.toContain('已满')
+  expect(shown(MAX_REVIEW_PENDING, true, false)).not.toContain('已满')
+})
+
+it('offers the history beside the entries only where core keeps one', () => {
+  show([memory('a')])
+  expect(render()).not.toContain('>历史<')
+  testCore.setState({ rpc: { ...rpc, features: ['agent-memory', 'agent-memory-history'] } })
+  const html = render()
+  expect(html).toContain('>历史<')
+  expect(html).toContain('条目 a')
+})
+
+describe('the history', () => {
+  const now = new Date(2026, 11, 25, 12).getTime()
+  const snapshot = (id: string, text: string, fields: Partial<AgentMemory> = {}) => memorySnapshot(memory(id, { text, ...fields }))
+  const record = (id: number, fields: Partial<MemoryHistoryRecord>): MemoryHistoryRecord => ({ id, profileId: profile.id, at: now, kind: 'change', origin: 'user', source: null, changes: [{ before: null, after: snapshot('a', '用 pnpm') }], undoes: null, undoneAt: null, ...fields })
+  const list = (records: MemoryHistoryRecord[], told: { id: number; text: string } | null = null) =>
+    renderToStaticMarkup(createElement(MemoryHistoryList, { records, now, projectName: (project: string) => project, busy: false, told, onUndo() {} }))
+  const rows = (html: string) => html.split('<li ').slice(1)
+
+  it('shows each action by its day, with whose it was, the words before and after, and its conversation to open', () => {
+    const day = 86_400_000
+    const html = list([
+      record(4, { origin: 'agent', source: { conversationId: source.id }, changes: [{ before: snapshot('a', '用 npm'), after: snapshot('a', '用 pnpm') }] }),
+      record(3, { kind: 'accept', origin: 'review', source: { conversationId: GONE } }),
+      record(2, { at: now - day, changes: [{ before: snapshot('b', '过时的'), after: null }] }),
+      record(1, { at: now - 5 * day, origin: 'caller' })
+    ])
+    expect([...html.matchAll(/<h4>([^<]*)<\/h4>/g)].map((match) => match[1])).toEqual(['今天', '昨天', '12月20日 周日'])
+    const [rewritten, accepted, dropped, noted] = rows(html)
+    expect(rewritten).toContain('改了</span><del>用 npm</del> → 用 pnpm')
+    expect(rewritten).toContain('<span>智能体</span>')
+    expect(rewritten).toMatch(/<button[^>]*title="审查订单改动"[^>]*>审查订单改动<\/button>/)
+    expect(accepted).toContain('<span>自动整理</span><span>来源会话已删除</span><span>你接受的</span>')
+    expect(dropped).toContain('删了</span>过时的')
+    expect(dropped).toContain('<span>你</span>')
+    expect(noted).toContain('加了</span>用 pnpm')
+    expect(noted).toContain('<span>主会话</span>')
+    expect(html.match(/>撤回<\/button>/g)).toHaveLength(4)
+  })
+
+  it('marks what was undone, folds an action on many entries, and says on its row why an undo fell short', () => {
+    const cleared = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ before: snapshot(id, `条目 ${id}`), after: null }))
+    expect(list([record(3, { kind: 'undo', changes: [{ before: snapshot('a', '用 pnpm'), after: null, waited: true }] })])).toContain('退回待确认</span>用 pnpm')
+    const [undo, clear] = rows(list([record(2, { kind: 'undo', undoes: 1 }), record(1, { kind: 'clear', changes: cleared, undoneAt: now })], { id: 2, text: '没有撤回：这条之后又改过' }))
+    expect(undo).toContain('<span>撤回</span>')
+    expect(undo).toMatch(/role="status">没有撤回：这条之后又改过</)
+    expect(clear).toContain('<span>清空</span>')
+    expect(clear).toContain('条目 c')
+    expect(clear).not.toContain('条目 d')
+    expect(clear).toContain('展开其余 2 条')
+    expect(clear).toContain('已撤回')
+    expect(clear).not.toContain('>撤回</button>')
+    expect(list([])).toContain('还没有改动')
+  })
 })

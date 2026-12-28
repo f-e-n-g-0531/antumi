@@ -1,5 +1,5 @@
-import { cursorProviderError, formatTokens, formatTps, formatTtfb, turnPerformance, turnPerformanceVisibility, type ChatItem, type TurnMetricsCapability } from '@antumi/protocol'
-import { locale, t } from './i18n'
+import { antigravityProviderError, cursorProviderError, formatTokens, formatTps, formatTtfb, hasRequestPerformanceDetails, proposalName, proposalOf, scheduledRunIn, turnPerformance, turnPerformanceVisibility, type ChatItem, type RoutineRunNote, type TurnMetricsCapability } from '@antumi/protocol'
+import { fill, locale, strings, t } from './i18n'
 
 // How the chat's own lines read (desktop ConversationChat, chat-notices and ChatUsageLimit), in this
 // app's words.
@@ -44,17 +44,13 @@ export function formatTurnTtfb(ttfbMs: number | null): string {
 }
 
 export function formatTurnTps(tps: number | null): string {
-  return formatTps(tps, t('noMetricData'))
+  return formatTps(tps, t('noTpsData'))
 }
 
 export function turnPerformanceText(item: Pick<Turn, 'state' | 'requests'>, capability?: TurnMetricsCapability): string {
-  const perf = turnPerformance(item)
-  const { visible, showTtfb, showTps } = turnPerformanceVisibility(item, capability, perf)
-  if (!visible) return ''
-  const parts: string[] = []
-  if (showTtfb) parts.push(t('turnTtfb', { value: formatTurnTtfb(perf.ttfbMs) }))
-  if (showTps) parts.push(t('turnTps', { value: formatTurnTps(perf.tps) }))
-  return parts.join(' · ')
+  return turnMetricValues(item, capability)
+    .map(({ metric, value }) => t(metric === 'ttfb' ? 'turnTtfb' : 'turnTps', { value }))
+    .join(' · ')
 }
 
 // The summary's values without their names, which TurnEnd shows as icons; turnPerformanceText
@@ -63,20 +59,24 @@ export function turnMetricValues(item: Pick<Turn, 'state' | 'requests'>, capabil
   const perf = turnPerformance(item)
   const { visible, showTtfb, showTps } = turnPerformanceVisibility(item, capability, perf)
   if (!visible) return []
-  return [
-    ...(showTtfb ? [{ metric: 'ttfb' as const, value: formatTurnTtfb(perf.ttfbMs) }] : []),
-    ...(showTps ? [{ metric: 'tps' as const, value: formatTurnTps(perf.tps) }] : [])
-  ]
+  const metrics: Array<{ metric: 'ttfb' | 'tps'; value: string }> = []
+  if (showTtfb) metrics.push({ metric: 'ttfb', value: formatTurnTtfb(perf.ttfbMs) })
+  if (showTps) {
+    const speed = formatTurnTps(perf.tps)
+    metrics.push({ metric: 'tps', value: perf.tpsCoverage ? `${speed} · ${t('turnTpsCoverage', perf.tpsCoverage)}` : speed })
+  }
+  return metrics
 }
 
 export function turnRequestLines(item: Pick<Turn, 'state' | 'requests'>, capability?: TurnMetricsCapability): string[] {
   const perf = turnPerformance(item)
   const { visible, showTtfb, showTps } = turnPerformanceVisibility(item, capability, perf)
-  if (!visible) return []
+  if (!visible || !hasRequestPerformanceDetails(perf.requests)) return []
   return perf.requests.map((request) => {
     const parts = [t('turnRequestItem', { index: request.index })]
-    if (showTtfb) parts.push(t('turnTtfb', { value: formatTurnTtfb(request.ttfbMs) }))
-    if (showTps) parts.push(t('turnTps', { value: formatTurnTps(request.tps) }))
+    if (showTtfb && request.ttfbMs !== null) parts.push(t('turnTtfb', { value: formatTurnTtfb(request.ttfbMs) }))
+    if (showTps && request.tps !== null) parts.push(t('turnTps', { value: formatTurnTps(request.tps) }))
+    if (request.reportedOutputTokens !== undefined) parts.push(t('requestOutputTokens', { count: request.reportedOutputTokens }))
     return parts.join(' · ')
   })
 }
@@ -84,7 +84,9 @@ export function turnRequestLines(item: Pick<Turn, 'state' | 'requests'>, capabil
 // Claude Code once said when a usage limit lifts only as epoch seconds after a bar; a Cursor
 // provider error reads as its summary.
 export function readableNotice(text: string): string {
-  const provider = cursorProviderError(text.trim(), locale === 'zh' ? 'zh-CN' : 'en')
+  const uiLocale = locale === 'zh' ? 'zh-CN' : 'en'
+  const trimmed = text.trim()
+  const provider = cursorProviderError(trimmed, uiLocale) ?? antigravityProviderError(trimmed, uiLocale)
   if (provider && !provider.rest) return provider.summary
   return text.replace(/Claude AI usage limit reached\|(\d{10})/g, (_match, seconds: string) => {
     const at = new Date(Number(seconds) * 1000)
@@ -96,9 +98,39 @@ export function readableNotice(text: string): string {
 
 // What became of a turn the usage limit stopped: when it goes on, or went on.
 export function usageLimitText(item: UsageLimit, now = Date.now()): string {
+  if (item.rateLimited) return item.resetsAt === null ? t('workbuddyRateLimited') : t('workbuddyRateLimitedUntil', { time: clock(item.resetsAt, now) })
   if (item.status === 'retrying') return t('usageLimitResuming')
   if (item.status === 'continued') return item.continuedAt === null ? t('usageLimitResumed') : t('usageLimitResumedAt', { time: clock(item.continuedAt, now) })
   if (item.status === 'waiting' && item.autoContinue && item.continueAt !== null) return t('usageLimitAutoAt', { time: clock(item.continueAt, now) })
   if (item.resetsAt !== null && item.resetsAt <= now) return t('usageLimitRestored')
   return item.resetsAt === null ? t('usageLimitExhausted') : t('usageLimitResets', { time: clock(item.resetsAt, now) })
+}
+
+// Who sent a message the user did not: a wake-up the agent booked itself, or a scheduled run.
+export function runLabel(text: string): string | null {
+  const run = scheduledRunIn(text)
+  if (!run) return null
+  return run.wake ? t('agentWake') : run.routine ? t('routineRunOf', { title: run.routine }) : t('scheduledRun')
+}
+
+// What a question or a proposal asks, and how it ended: a proposal's line says it in one.
+export function questionLine(item: Extract<ChatItem, { kind: 'question' }>): { text: string; ended: string | null } {
+  const open = item.resolution === null
+  const proposal = proposalOf(item)
+  if (!proposal) {
+    const ended = open ? null : item.resolution === 'answered' ? t('answered') : item.closed ? strings.questionClosed[item.closed] : item.async ? t('answeredOtherwise') : t('cancelled')
+    return { text: item.questions[0]?.question ?? '', ended }
+  }
+  const name = proposalName(proposal)
+  const { outcome } = proposal
+  if (open) return { text: t('proposalWaiting', { name }), ended: null }
+  if (outcome?.kind === 'created') return { text: t('proposalCreated', { name: outcome.name }), ended: '' }
+  if (outcome?.kind === 'failed') return { text: t('proposalFailed', { name, reason: outcome.reason }), ended: '' }
+  if (outcome?.kind === 'said') return { text: t('proposalSaid', { name, text: outcome.text }), ended: '' }
+  return { text: fill(strings.proposalClosed[item.closed ?? 'closed'], { name }), ended: '' }
+}
+
+// How a routine's run came out and when, as its notice in the agent's home conversation says it.
+export function routineNoteText(run: RoutineRunNote, now = Date.now()): string {
+  return fill(strings.routineNote[run.outcome], { time: clock(run.at, now) })
 }

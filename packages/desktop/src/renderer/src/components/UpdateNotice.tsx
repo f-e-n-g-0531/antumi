@@ -1,11 +1,13 @@
 import { SupportActions } from './ContactAuthor'
 import { useState } from 'react'
-import { askConfirm } from '../confirm-dialog'
+import { create } from 'zustand'
 import type { UpdateState } from '../../../shared/app-update'
-import { t } from '../i18n'
-import { checkForUpdate, installUpdate, setUpdateAutomatic, setUpdatePrerelease, skipUpdate, useUpdate } from '../update-state'
-import { closeTerminal, selectConversation, showTerminal, useCore } from '../core-store'
-import { agentLabel } from '../labels'
+import { getLanguage, t } from '../i18n'
+import { canStopForInstall, checkForUpdate, installUpdate, setUpdateAutomatic, setUpdatePrerelease, skipUpdate, useUpdate } from '../update-state'
+import { closeTerminal, selectConversation, useCore } from '../core-store'
+import { showTerminal } from '../window-store'
+import { HostScope } from '../host-scope'
+import { describeBlocker } from '../blocker-label'
 import { SettingsRow, Toggle } from './SettingsControls'
 import { openReleaseNotes } from '../release-notes-state'
 
@@ -31,46 +33,50 @@ export function updateErrorText(error: string): string {
 
 const isMac = () => window.antumi?.platform === 'darwin'
 
-// What kept the update from installing, each named as the app shows it, with what to do about it.
+type Blocker = UpdateState['blockers'][number]
+// Stops only the sessions shown: one that starts meanwhile blocks the install again, and is listed
+// for the next click. The list itself, with what stopping risks, is what the user agrees to.
+function stopAndInstall(blockers: readonly Blocker[]): void {
+  void installUpdate(blockers.map(({ sessionId }) => sessionId))
+}
+
+// Terminals closed from the list, by session, with the name they had: once closed the app no longer
+// knows them, and the list would call them unrecognised.
+const useClosedBlockers = create<Record<string, string>>()(() => ({}))
+
+function closeBlockingTerminal(sessionId: string, terminalId: string, label: string): void {
+  closeTerminal(terminalId)
+  useClosedBlockers.setState({ [sessionId]: label })
+}
+
+// What kept the update from installing, always this machine's, each named as the app shows it, with what to do about it.
 function InstallBlockers({ blockers }: { blockers: UpdateState['blockers'] }) {
   const terminals = useCore((s) => s.terminals)
   const conversations = useCore((s) => s.conversations)
   const tasks = useCore((s) => s.tasks)
+  const closed = useClosedBlockers()
   if (blockers.length === 0) return null
-  const rows = blockers.map(({ sessionId, agent }) => {
-    const terminal = terminals.find((each) => each.sessionId === sessionId)
-    const conversation = Object.values(conversations).find((each) => each.sessionId === sessionId)
-    const task = conversation?.taskId ? tasks[conversation.taskId] : null
-    const label = terminal ? t('AppUpdate.blockerTerminal', { title: terminal.title })
-      : task ? t('AppUpdate.blockerTask', { title: task.title })
-      : conversation ? t('AppUpdate.blockerConversation', { title: conversation.title })
-      : [agent ? t('AppUpdate.blockerAgent', { agent: agentLabel(agent) }) : t('AppUpdate.blockerUnknown'), sessionId].join(' · ')
-    return { sessionId, label, terminal, conversation }
-  })
-  const stopAndInstall = async () => {
-    const list = rows.map(({ label }) => `• ${label}`).join('\n')
-    if (await askConfirm({ message: t('AppUpdate.confirmStop', { list }), confirm: t('AppUpdate.stopAndInstall'), danger: true })) {
-      await window.antumi?.installUpdate?.(rows.map(({ sessionId }) => sessionId))
-    }
-  }
-  return <>
+  const rows = blockers.map((blocker) => describeBlocker(blocker, { terminals, conversations, tasks }))
+  return (
     <ul className="update-blockers">
-      {rows.map(({ sessionId, label, terminal, conversation }) => <li key={sessionId}>
+      {rows.map(({ sessionId, label, terminal, conversation }) => closed[sessionId] ? <li key={sessionId} className="update-blocker-closed">
+        <span className="update-blocker-label">{t('AppUpdate.blockerClosed', { label: closed[sessionId] })}</span>
+      </li> : <li key={sessionId}>
         <span className="update-blocker-label">{label}</span>
         {terminal ? <>
-          <button type="button" className="button" onClick={() => showTerminal(terminal.id)}>{t('AppUpdate.open')}</button>
-          {!terminal.conversationId && <button type="button" className="button" onClick={() => closeTerminal(terminal.id)}>{t('AppUpdate.closeTerminal')}</button>}
-        </> : conversation && <button type="button" className="button" onClick={() => selectConversation(conversation.id)}>{t('AppUpdate.open')}</button>}
+          <button type="button" className="link-button" onClick={() => showTerminal(terminal.id)}>{t('AppUpdate.open')}</button>
+          {!terminal.conversationId && <button type="button" className="link-button" onClick={() => closeBlockingTerminal(sessionId, terminal.id, label)}>{t('AppUpdate.closeTerminal')}</button>}
+        </> : conversation && <button type="button" className="link-button" onClick={() => selectConversation(conversation.id)}>{t('AppUpdate.open')}</button>}
       </li>)}
     </ul>
-    {window.antumi?.platform === 'win32' && <button type="button" className="button danger" onClick={() => void stopAndInstall()}>{t('AppUpdate.stopAndInstall')}</button>}
-  </>
+  )
 }
 
 // What can be done about the newer version: install it in place where main can, else fetch the
 // installer; the release page and skipping either way.
 export function UpdateActions({ state, onSkip }: { state: UpdateState; onSkip?: () => void }) {
   const latest = state.latest
+  const closed = useClosedBlockers()
   if (!latest) return null
   if (state.status === 'downloading') {
     const percent = Math.round((state.progress ?? 0) * 100)
@@ -83,31 +89,50 @@ export function UpdateActions({ state, onSkip }: { state: UpdateState; onSkip?: 
   }
   if (state.status === 'installing') return <div className="update-progress" role="status">{t('AppUpdate.installing')}</div>
   const failedInstall = state.status === 'error' && state.canInstall
+  const sessionsInTheWay = state.status === 'error' && state.error === 'agents-running'
+  // Once every session listed was closed from the list, install as usual: it lists any still there.
+  const activeBlockers = state.blockers.filter((b) => !closed[b.sessionId])
+  const blocked = sessionsInTheWay && activeBlockers.length > 0
+  const hasDetachedProcesses = activeBlockers.some((b) => Boolean(b.process))
+  const hasSessions = activeBlockers.some((b) => !b.process)
+  const blockedHint = hasDetachedProcesses
+    ? (hasSessions ? t('AppUpdate.sessionsAndBackgroundInTheWay') : t('AppUpdate.backgroundProcessesInTheWay'))
+    : t('AppUpdate.sessionsInTheWay')
   return (
     <>
       {state.status === 'ready' && state.automatic && <p className="update-hint" role="status">{t('AppUpdate.installOnNextLaunch')}</p>}
-      {state.error && state.status === 'error' && <p className="update-error">{t('AppUpdate.failed', { reason: updateErrorText(state.error) })}<SupportActions error={updateErrorText(state.error)} /></p>}
-      {state.status === 'error' && <InstallBlockers blockers={state.blockers} />}
+      {/* Sessions in the way are a question for the user, not a failure to report. */}
+      {blocked ? <p className="update-hint">{blockedHint}</p>
+        : !sessionsInTheWay && state.error && state.status === 'error' && <p className="update-error">{t('AppUpdate.failed', { reason: updateErrorText(state.error) })}<SupportActions error={updateErrorText(state.error)} /></p>}
+      {state.status === 'error' && <HostScope host="local"><InstallBlockers blockers={state.blockers} /></HostScope>}
       {!state.canInstall && <p className="update-hint">{isMac() ? t('AppUpdate.manualMac') : t('AppUpdate.manualWindows')}</p>}
       <div className="update-actions">
-        {state.canInstall ? (
-          <button type="button" className="button primary" onClick={installUpdate}>{failedInstall ? t('AppUpdate.retry') : state.status === 'ready' ? t('AppUpdate.installDownloaded') : t('AppUpdate.installAndRestart')}</button>
+        {state.canInstall && blocked && canStopForInstall() && state.blockers.length > 0 ? (
+          <button type="button" className="button danger" onClick={() => stopAndInstall(state.blockers)}>{t('AppUpdate.stopAndInstall')}</button>
+        ) : state.canInstall ? (
+          <button type="button" className="button primary" onClick={() => void installUpdate()}>{sessionsInTheWay ? t('AppUpdate.installDownloaded') : failedInstall ? t('AppUpdate.retry') : state.status === 'ready' ? t('AppUpdate.installDownloaded') : t('AppUpdate.installAndRestart')}</button>
         ) : (
           latest.download && <a className="button primary" href={latest.download} target="_blank" rel="noreferrer">{t('AppUpdate.downloadInstaller')}</a>
         )}
         <a className="button" href={latest.page} target="_blank" rel="noreferrer">{t('AppUpdate.releasePage')}</a>
         {onSkip && <button type="button" className="button update-skip" onClick={onSkip}>{t('AppUpdate.skipVersion')}</button>}
       </div>
-      {state.canInstall && <p className="update-hint">{isMac() ? t('AppUpdate.restartNote') : t('AppUpdate.restartNoteWindows')}</p>}
+      {/* Once sessions are named above, the note would say the same again. */}
+      {state.canInstall && !blocked && <p className="update-hint">{isMac() ? t('AppUpdate.restartNote') : t('AppUpdate.restartNoteWindows')}</p>}
     </>
   )
+}
+
+export function publishedText(latest: NonNullable<UpdateState['latest']>): string {
+  const at = Date.parse(latest.publishedAt ?? '')
+  return Number.isNaN(at) ? '' : t('AppUpdate.published', { date: new Date(at).toLocaleDateString(getLanguage(), { year: 'numeric', month: 'short', day: 'numeric' }) })
 }
 
 function statusText(state: UpdateState): string {
   if (state.status === 'checking') return t('AppUpdate.checking')
   if (state.status === 'error' && !state.latest && state.error) return t('AppUpdate.checkFailed', { reason: updateErrorText(state.error) })
   if (state.latest && state.latest.version === state.skipped) return t('AppUpdate.skipped', { version: state.latest.version })
-  if (state.latest) return t('AppUpdate.available', { version: state.latest.version })
+  if (state.latest) return [t('AppUpdate.available', { version: state.latest.version }), publishedText(state.latest)].filter(Boolean).join(' · ')
   if (state.status === 'none') return t('AppUpdate.upToDate')
   return ''
 }
@@ -125,9 +150,9 @@ export function UpdateSettings() {
     finally { setSavingAutomatic(false) }
   }
   const state = useUpdate((s) => s.state)
-  if (!state) return <button type="button" className="button" onClick={openReleaseNotes}>{t('Updates.currentRelease')}</button>
+  if (!state) return <div className="update-actions"><button type="button" className="button" onClick={openReleaseNotes}>{t('Updates.currentRelease')}</button></div>
   const skipped = state.latest !== null && state.latest.version === state.skipped
-  const checked = state.checkedAt === null ? null : new Date(state.checkedAt).toLocaleString()
+  const checked = state.checkedAt === null ? null : new Date(state.checkedAt).toLocaleString(getLanguage())
   return (
     <>
       <div className="update-actions"><button type="button" className="button" onClick={openReleaseNotes}>{t('Updates.currentRelease')}</button></div>

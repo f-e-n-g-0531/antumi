@@ -7,9 +7,12 @@ import { clearMcpReadyFile, mcpReadyFile, mcpReadyWithin, mcpServerReporting } f
 import { OPENCODE_MODES, OpenCodeAcp } from './opencode-acp'
 import { detectOpenCode, opencodeCatalog, opencodeCompatible, opencodeInstallation, requireOpenCode } from './opencode-cli'
 import { PROVIDER_KEY_ENV, PROVIDER_MARK_ENV } from '../../provider-launch'
-import { opencodeConfig, opencodeProviderModels } from './opencode-config'
+import { opencodeCatalogConfigFiles, opencodeConfig, opencodeProviderModels } from './opencode-config'
 import { opencodeMcpToolName } from './opencode-dialect'
+import { prepareIsolatedHistoryHome } from '../isolated-history'
+import { opencodeHistoryEnv } from './opencode-history'
 import { opencodeRewind } from './opencode-rewind'
+import { readOpenCodeUsage } from './opencode-usage'
 
 const readyFile = (stage: AgentStage) => mcpReadyFile(stage, 'opencode')
 // It starts the server with its own, after loading its config and providers.
@@ -17,6 +20,7 @@ const MCP_WAIT_MS = 20_000
 const MCP_SETTLE_MS = 1500
 
 export const opencode: AgentAdapter = {
+  skipsProjectConfig: true,
   kind: 'opencode',
   // Its config folder's skill and skills, the Agent Skills folder, and Claude Code's unless it is
   // told to leave Claude Code alone (config/discovery.ts, server-process.ts in OpenCode 2.1).
@@ -59,6 +63,8 @@ export const opencode: AgentAdapter = {
     env: {
       OPENCODE_CONFIG_CONTENT: opencodeConfig(launch),
       OPENCODE_DISABLE_AUTOUPDATE: '1',
+      // The project's opencode.json and .opencode, whose plugins run as the session opens, and its AGENTS.md.
+      ...(launch.skipProjectConfig ? { OPENCODE_DISABLE_PROJECT_CONFIG: '1' } : {}),
       ...(launch.provider ? { [PROVIDER_KEY_ENV]: launch.provider.apiKey, [PROVIDER_MARK_ENV]: launch.provider.providerId } : {})
     }
   }),
@@ -77,6 +83,8 @@ export const opencode: AgentAdapter = {
   mcpApproval: 'antumi',
   mcpToolName: opencodeMcpToolName,
   catalog: opencodeCatalog,
+  catalogConfigFiles: opencodeCatalogConfigFiles,
+  usage: readOpenCodeUsage,
   detect: detectOpenCode,
   installation: opencodeInstallation,
   // Antumi's server rides in its config, where OpenCode loads it beside the session, not before
@@ -84,10 +92,11 @@ export const opencode: AgentAdapter = {
   // tools goes without them. So the stage waits for that.
   launch: {
     mcp: (server, stage) => mcpServerReporting(server, readyFile(stage), stage.planOnly, true),
-    prepare: async (stage) => {
+    prepare: async (stage, _mcp, launch) => {
       const command = await requireOpenCode()
       await clearMcpReadyFile(readyFile(stage))
-      return { command }
+      const home = launch.isolatedHistory ? await prepareIsolatedHistoryHome(stage.sessionsRoot, 'opencode') : undefined
+      return { command, env: opencodeHistoryEnv(home) }
     },
     ready: async (stage) => {
       if (!await mcpReadyWithin(readyFile(stage), MCP_WAIT_MS)) throw new Rejection('opencode-mcp-unavailable', 'OpenCode 未能加载 Antumi MCP，请检查 OpenCode 配置后重试')
@@ -103,7 +112,8 @@ export const opencode: AgentAdapter = {
     retryByRestart: true,
     // It ends the turn on a rejected request, whose answer carries no words: the user's reason
     // reaches it as the next message.
-    denialAsMessage: true
+    denialAsMessage: true,
+    questionDenialInReply: true
   },
   optionsFromState: true,
   discovery: { commands: ['opencode'], applications: { darwin: ['OpenCode.app'] } }

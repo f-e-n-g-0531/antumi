@@ -1,5 +1,5 @@
-import { agentDescriptor, agentModeText, type AgentKind, type ChatPermissionMode, type Conversation, type Task } from '@antumi/protocol'
-import { locale, strings } from './i18n'
+import { agentDescriptor, agentModeText, type AgentKind, type ChatPermissionMode, type Conversation } from '@antumi/protocol'
+import { locale, strings, t } from './i18n'
 
 export function agentName(agent: AgentKind): string {
   return agentDescriptor(agent, locale === 'zh' ? 'zh-CN' : 'en').label
@@ -14,7 +14,7 @@ export function modeDescription(agent: AgentKind, mode: string): string | null {
 }
 
 export function globalPermissionModeName(mode: ChatPermissionMode): string {
-  return strings.permissionModeNames[mode]
+  return Object.entries(strings.permissionModeNames).find(([id]) => id === mode)?.[1] ?? mode
 }
 
 // A path the agent named, shown from the conversation's project rather than from the root;
@@ -35,16 +35,17 @@ export function effortName(effort: string): string {
   return names[effort] ?? effort
 }
 
+// What a level that works differently from a deeper think says under its name; the rest say nothing.
+export function effortDetail(effort: string): string | undefined {
+  return effort === 'persistent' ? t('persistentHint') : undefined
+}
+
 export function isCommandRequest(tool: string | null | undefined): boolean {
   return /bash|command|shell|terminal|exec/i.test(tool ?? '')
 }
 
 export function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
-}
-
-export function taskWhere(task: Task): string {
-  return [task.agent ? agentName(task.agent) : null, ...task.repos.map((repo) => folderName(repo.path))].filter(Boolean).join(' · ')
 }
 
 export function where(conversation: Conversation): string {

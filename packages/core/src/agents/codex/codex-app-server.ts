@@ -1,20 +1,23 @@
+import path from 'node:path'
 import { stripAnsi } from '../../ansi-text'
 import type { ChatModelRequest, ModelTokens, WorkFailureReason } from '@antumi/protocol'
-import { createRequestDraft, finalizeRequestDraft, recordVisibleText, visibleOutputTokens, type RequestDraft } from '../../turn-requests'
+import { createRequestDraft, finalizeRequestDraft, recordOutput, recordVisibleText, visibleOutputTokens, type RequestDraft } from '../../turn-requests'
 import { z } from 'zod'
-import { browserToolKind, ChatPermissionMode, CODEX_IMAGE_GENERATION, CODEX_IMAGE_VIEW, CONTEXT_COMPACTED, hasLeadingChatReference, takeImageMarkers, type ChatDecision, type ChatDiff, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatQuestion, type ChatReference, type ChatTodo, type ChatToolStatus, type ChatTurnActivity, type ChatTurnState } from '@antumi/protocol'
+import { browserToolKind, MAX_WAKE_RELAYS, ChatPermissionMode, ChatServiceTier, offersServiceTier, CODEX_IMAGE_GENERATION, CODEX_IMAGE_VIEW, CONTEXT_COMPACTED, hasLeadingChatReference, imageMarker, takeImageMarkers, type ChatDecision, type ChatDiff, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatQuestion, type ChatReference, type ChatTodo, type ChatToolStatus, type ChatTurnActivity, type ChatTurnState } from '@antumi/protocol'
 import { choiceDecisions, codexAnswerAllows, codexChoiceOf, codexChoices, type CodexChoice } from '../../approval-choices'
 import { wrappedShellScript } from '../../command-rules'
 import { describeBrowserTool, showBrowserInput } from '../../browser-tools'
-import { keepImageBlocks, markKeptImages, stripImageBytes } from '../../image-frames'
+import { keepImageBlocks, stripImageBytes } from '../../image-frames'
 import { AntumiRequests } from '../../antumi-requests'
-import { messageText, steerRefusedText, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatPreferences, type ChatRecord, type ChatStageOptions, type StageMessage } from '../../chat-driver'
-import { ChatItems, clip, type UsageLimitHit } from '../../chat-items'
+import { messageText, QUESTION_REPLY_PREFIX, steerRefusedText, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatPreferences, type ChatRecord, type ChatStageOptions, type StageMessage, type TurnSignal } from '../../chat-driver'
+import { ChatItems, clip, clipInput, type UsageLimitHit } from '../../chat-items'
 import { ChatQueue } from '../../chat-queue'
 import { StageState } from '../../chat-stage-state'
+import { PLAN_RUN, PLAN_SAVED, isPlanRun, planContinue, planLanguage } from '../../plan-replies'
 import { Rejection } from '../../rejection'
 import { codexCommand, codexCommands, codexMessageSkills, commandRequest, requestText, type CodexSkill } from './codex-commands'
 import { offeredCommand } from '../../agent-commands'
+import { commandTail, LeftCommands, leftCommandsMessage } from './codex-left-commands'
 import { windowOf } from './codex-usage'
 import { mergeUsageReports, type UsageReport } from '../../usage-source'
 import { referencePathIn } from '../../reference-paths'
@@ -51,6 +54,7 @@ const Item = z.looseObject({
     query: z.string().nullish()
   })).catch([]).optional(),
   aggregatedOutput: z.string().nullish(),
+  antumiOutputTail: z.string().optional(),
   // The session a command runs in, by which a background one is stopped.
   processId: z.string().nullish(),
   exitCode: z.number().nullish(),
@@ -66,6 +70,7 @@ const Item = z.looseObject({
   server: z.string().optional(),
   tool: z.string().optional(),
   arguments: z.unknown().optional(),
+  antumiInput: z.object({ title: z.string(), input: z.string().nullable() }).optional().catch(undefined),
   result: z.unknown().optional(),
   error: z.looseObject({ message: z.string().optional() }).nullish(),
   // The picture an imageView item looked at.
@@ -100,6 +105,14 @@ const TurnEvent = z.looseObject({
 })
 const ThreadEvent = z.looseObject({ thread: z.looseObject({ id: z.string() }) })
 const ThreadRef = z.looseObject({ threadId: z.string() })
+// The little of a frame turnSignal reads, whatever its method.
+const SignalFrame = z.looseObject({
+  method: z.string(),
+  params: z.looseObject({
+    turnId: z.string().nullish().catch(null),
+    turn: z.looseObject({ id: z.string() }).optional().catch(undefined)
+  })
+})
 const ChildTurn = z.looseObject({
   turn: z.looseObject({
     status: z.string().optional(),
@@ -114,6 +127,7 @@ const Collaboration = z.looseObject({ mode: z.string() }).nullish().catch(undefi
 const ThreadOpened = z.looseObject({
   thread: z.looseObject({ id: z.string() }),
   model: z.string().nullish(),
+  serviceTier: z.string().nullish(),
   reasoningEffort: z.string().nullish(),
   approvalPolicy: z.unknown().optional(),
   sandbox: SandboxShape.optional().catch(undefined),
@@ -126,6 +140,7 @@ const SettingsUpdated = z.looseObject({
     sandboxPolicy: SandboxShape.optional().catch(undefined),
     model: z.string().nullish(),
     effort: z.string().nullish(),
+    serviceTier: z.string().nullish(),
     collaborationMode: Collaboration
   })
 })
@@ -171,10 +186,11 @@ const ModelEntry = z.looseObject({
   hidden: z.boolean().optional(),
   isDefault: z.boolean().optional(),
   supportedReasoningEfforts: z.array(z.looseObject({ reasoningEffort: z.string() })).catch([]).optional(),
+  serviceTiers: z.array(ChatServiceTier).optional().catch(undefined),
   defaultReasoningEffort: z.string().nullish()
 })
 type ModelEntry = z.infer<typeof ModelEntry>
-const ModelList = z.looseObject({ data: z.array(z.unknown()).catch([]) })
+const ModelList = z.looseObject({ data: z.array(z.unknown()).catch([]), nextCursor: z.string().nullish() })
 const SkillsList = z.looseObject({ data: z.array(z.looseObject({ skills: z.array(z.unknown()).catch([]) })).catch([]) })
 const SkillEntry = z.looseObject({
   name: z.string().min(1),
@@ -185,6 +201,21 @@ const SkillEntry = z.looseObject({
 })
 // The requests that start a turn: a message, and the commands Antumi offers.
 const TURN_METHODS: ReadonlySet<string> = new Set(['turn/start', 'thread/compact/start', 'review/start'])
+// The turns the stage starts by itself, for commands left running that ended.
+const RESUME_PREFIX = 'antumi-resume-'
+const isResume = (frame: Frame) => typeof frame.id === 'string' && frame.id.startsWith(RESUME_PREFIX)
+// Antumi's own requests that have Codex predict the user's next message on a throwaway fork of the
+// thread: `antumi-predict-fork:<turn>` opens it, `antumi-predict-turn:<turn>` asks it. Nothing of
+// them is a turn of the chat, so none is kept in the log or counted as one.
+const PREDICT_PREFIX = 'antumi-predict-'
+const PREDICT_FORK = `${PREDICT_PREFIX}fork:`
+const PREDICT_TURN = `${PREDICT_PREFIX}turn:`
+const PREDICTION_PROMPT = 'Predict the message the user is most likely to send next, judging from this conversation. Reply with only that message as the user would type it, in the language they have been using, in at most 12 words. Do not call any tool. If nothing is clearly likely, reply with NONE.'
+// A prediction as a suggestion: one short line, or nothing when the model declined to guess.
+function predictedMessage(text: string): string | null {
+  const line = text.trim().replace(/\s*\n\s*/g, ' ').replace(/^["“'‘「]+|["”'’」]+$/g, '').trim()
+  return line === '' || /^none\.?$/i.test(line) ? null : line.slice(0, 200)
+}
 // The text of a turn/start or turn/steer's input, its text parts joined.
 function inputText(params: unknown): string {
   const input = z.looseObject({ input: z.array(z.looseObject({ type: z.string(), text: z.string().optional() })).catch([]) }).safeParse(params)
@@ -262,6 +293,35 @@ const McpToolApproval = z.looseObject({
   })
 })
 const Decision = z.looseObject({ decision: z.unknown().optional(), answers: z.record(z.string(), z.unknown()).optional() })
+const McpApprovalResult = z.looseObject({
+  action: z.enum(['accept', 'decline', 'cancel']),
+  _meta: z.looseObject({ persist: z.string().nullish() }).nullish()
+})
+
+function mcpApprovalOutcome(
+  choices: readonly CodexChoice[],
+  result: unknown
+): { resolution: 'allowed' | 'allowedForSession' | 'denied' | 'cancelled'; chosen: string | null } | null {
+  const parsed = McpApprovalResult.safeParse(result)
+  if (!parsed.success) return null
+  const { action, _meta } = parsed.data
+  const persist = _meta?.persist ?? null
+  if (action === 'cancel') return { resolution: 'cancelled', chosen: null }
+  if (action === 'decline') {
+    const choice = choices.find((each) => {
+      const raw = McpApprovalResult.safeParse(each.raw)
+      return raw.success && raw.data.action === 'decline' && (raw.data._meta?.persist ?? null) === persist
+    })
+    return { resolution: 'denied', chosen: choice?.id ?? null }
+  }
+  if (persist !== null && persist !== 'session') return null
+  const resolution = persist === 'session' ? 'allowedForSession' : 'allowed'
+  const choice = choices.find((each) => {
+    const raw = McpApprovalResult.safeParse(each.raw)
+    return raw.success && raw.data.action === 'accept' && (raw.data._meta?.persist ?? null) === persist
+  })
+  return { resolution, chosen: choice?.id ?? null }
+}
 // userMcp: Antumi's mark, in the log, that the server was one of the user's it handed Codex.
 const McpStartup = z.looseObject({ name: z.string(), status: z.string(), userMcp: z.boolean().optional() })
 const Answers = z.looseObject({ answers: z.array(z.string()).catch([]) })
@@ -294,12 +354,11 @@ export const CODEX_MODES: Record<string, CodexMode> = {
   acceptEdits: DEFAULT_MODE,
   readOnly: { approvalPolicy: 'on-request', sandbox: 'read-only' },
   bypass: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
-  // Plan mode keeps Codex to reading, with the sandbox to back it up. Last, so the policy and
-  // sandbox alone read as readOnly (see codexMode).
-  plan: { approvalPolicy: 'on-request', sandbox: 'read-only' }
+  // Plan mode keeps Codex to reading locally, with the sandbox to back it up, and lets it reach
+  // the network for lookups. Last, so the policy and sandbox alone read as readOnly (see codexMode).
+  plan: { approvalPolicy: 'on-request', sandbox: 'read-only', network: true }
 }
 const PLAN_MODE = 'plan'
-const PLAN_SAVED = '计划已保存到任务里，等它依赖的任务完成后再执行。现在不要实现，也不要再修改计划，回复一句确认即可。'
 
 // The protocol spells a sandbox in kebab case on a thread and as a tagged object in a policy.
 function sandboxName(type: string | undefined): Sandbox | null {
@@ -330,7 +389,7 @@ function sandboxPolicy(sandbox: Sandbox, writableRoots: readonly string[], netwo
     case 'workspace-write':
       return { type: 'workspaceWrite', writableRoots: [...writableRoots], networkAccess: network, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
     case 'read-only':
-      return { type: 'readOnly', networkAccess: false }
+      return { type: 'readOnly', networkAccess: network }
     case 'danger-full-access':
       return { type: 'dangerFullAccess' }
   }
@@ -454,14 +513,25 @@ export function diffOf(change: { path: string; kind: { type: string }; diff: str
 }
 
 const McpContent = z.looseObject({ content: z.array(z.looseObject({ type: z.string().optional(), text: z.string().optional() })).catch([]) })
+const McpArguments = z.record(z.string(), z.unknown()).catch({})
+
+// File transfers can put megabytes in a single argument, sometimes the first one.
+export function mcpInput(raw: unknown, name: string) {
+  const args = McpArguments.parse(stripImageBytes(raw))
+  const browser = browserToolKind(name)
+  const first = Object.values(args).find((value) => typeof value === 'string')
+  const title = browser ? describeBrowserTool(browser, args) : typeof first === 'string' ? clip(first, 4000).split('\n', 1)[0]! : ''
+  const input = Object.keys(args).length && (!browser || showBrowserInput(browser)) ? clipInput(name, args) : null
+  return { title: clip(title, 200), input }
+}
 
 // An MCP result's text and the images it names (see imageMarker) or that were just kept from its
 // bytes; the error's message when it failed.
 function mcpResult(item: Item, kept: readonly ChatImage[] = []): { text: string | null; images: ChatImage[] } {
-  if (item.error?.message) return { text: item.error.message, images: [] }
+  if (item.error?.message) return { text: clip(item.error.message), images: [] }
   const content = McpContent.safeParse(item.result)
   const taken = takeImageMarkers(content.success ? content.data.content.map((part) => part.text ?? '').filter(Boolean).join('\n') : '')
-  return { text: taken.text || null, images: [...taken.images, ...kept] }
+  return { text: taken.text ? clip(taken.text) : null, images: [...taken.images, ...kept] }
 }
 
 // How Codex writes an async question as plain text: its title, then a line per option.
@@ -469,13 +539,12 @@ function plainQuestions(questions: ReadonlyArray<{ title: string; options?: stri
   return questions.map((question) => [question.title, ...(question.options ?? []).map((option) => `- ${option}`)].join('\n')).join('\n\n').trim()
 }
 
-// The answer as the message Codex takes it in: the choice alone for one question, each under its
-// question for several. A reply typed once for all of them goes once.
+// Include the question so Codex can identify the card even when options repeat across cards.
 function replyText(questions: readonly ChatQuestion[], answers: Readonly<Record<string, string[]>>): string {
-  const each = questions.map((question) => ({ question: question.question, answer: (answers[question.id] ?? []).join('；') }))
-  const single = new Set(each.map((one) => one.answer))
-  if (each.length === 1 || single.size === 1) return each[0]?.answer ?? ''
-  return each.filter((one) => one.answer).map((one) => `${one.question}\n→ ${one.answer}`).join('\n\n')
+  return questions.map((question) => {
+    const answer = (answers[question.id] ?? []).join('；')
+    return answer ? `${question.question}\n→ ${answer}` : ''
+  }).filter(Boolean).join('\n\n')
 }
 
 // Codex's refusal to open a thread another process is writing.
@@ -496,10 +565,12 @@ export class CodexAppServer implements ChatDriver {
   private readonly agents = new Map<string, string>()
   // What files a subagent's pending change touches, to name them when it asks to make it.
   private readonly childFiles = new Map<string, string>()
+  // The turn's calls still waiting on subagents.
+  private readonly openWaits = new Set<string>()
   private startError: string | null = null
   private exited = false
   // steerable: started by a message; a review or a compaction takes none into it.
-  private turn: { ref: string; turnId: string | null; assistant: string | null; steerable?: boolean; failureReason?: WorkFailureReason | undefined } | null = null
+  private turn: { ref: string; turnId: string | null; assistant: string | null; steerable?: boolean; resumed?: true; failureReason?: WorkFailureReason | undefined } | null = null
   private readonly endedTurns = new Set<string>()
   // Messages sent into the running turn, by request, until Codex takes or refuses them: one taken
   // shows as sent then; one refused waits in the queue for the turn to end instead.
@@ -519,9 +590,19 @@ export class CodexAppServer implements ChatDriver {
   private turnRequests: Array<{ turn: string; requests: ChatModelRequest[] }> = []
   private readonly pending = new Map<string, Pending>()
   // Images an MCP result carried in its bytes and the store took, by item id, until the log names
-  // them instead (withKeptImages).
+  // them instead (loggedTool).
   private readonly keptImages = new Map<string, ChatImage[]>()
   private readonly unanswered = new Map<string, string | number>()
+  // What Codex predicts the user will type next, from a turn's end until the next message.
+  private suggested: string | null = null
+  private suggestionsOff: boolean
+  // The last turn that completed, and the one a prediction was last asked for: none is asked twice.
+  private completedTurn: string | null = null
+  private predictedTurn: string | null = null
+  // The prediction under way: the turn it is for, its fork once opened, and what the fork has said.
+  private prediction: { turn: string; fork: string | null; asked: boolean; text: string | null } | null = null
+  // Every fork opened, whose events are no part of the chat.
+  private readonly forks = new Set<string>()
   // Requests to edit a reference project, declined without asking (ChatStageOptions.references).
   private readonly refused = new Map<string, string | number>()
   // The MCP tool call each server is running, to tie Codex's asking about it to its card.
@@ -536,6 +617,11 @@ export class CodexAppServer implements ChatDriver {
   private listingTerminals: string | null = null
   private terminalLists = 0
   private readonly stopsAsked = new Map<string, string>()
+  // Commands that end with the agent not waiting on them. Codex starts no turn for one, so the stage
+  // does; resumesInARow: how many of those since a message.
+  private readonly leftCommands = new LeftCommands()
+  private resumes = 0
+  private resumesInARow = 0
   private stops = 0
   // The user asked the running turn to stop: calls that fail from here on were cut short.
   private stopping = false
@@ -544,7 +630,13 @@ export class CodexAppServer implements ChatDriver {
   private readonly state: StageState
   private readonly queue = new ChatQueue()
   private modelsRequested = false
+  private modelsReceived = false
+  private modelsComplete = false
+  private confirmedServiceTier: string | null = null
   private configRequested = false
+  // The skills bundle's folder handed over as a root of Codex's own (ChatStageOptions.skills): once
+  // per process, which holds it in memory only. Never again on skills/changed, which it raises.
+  private skillRootsSent = false
   private skillsRequested = false
   private skills: CodexSkill[] | null = null
   private catalog: ModelEntry[] = []
@@ -552,6 +644,8 @@ export class CodexAppServer implements ChatDriver {
   private configModel: string | null = null
   private model: string | null = null
   private effort: string | null = null
+  // The speed tier the thread runs at, as picked or as Codex last reported it; null: its default.
+  private serviceTier: string | null = null
   private approvalPolicy: unknown = null
   private sandbox: Sandbox | null = null
   // Whether the thread runs in Codex's plan mode, as the last turn set it or the thread reports.
@@ -569,6 +663,7 @@ export class CodexAppServer implements ChatDriver {
 
   constructor(stageId: string, private readonly options: ChatStageOptions) {
     this.items = new ChatItems(stageId)
+    this.suggestionsOff = options.promptSuggestions !== true
     this.antumi = new AntumiRequests(this.items)
     this.state = new StageState(this.items)
     // A stage that only plans runs every turn in plan mode, whatever was remembered.
@@ -630,6 +725,7 @@ export class CodexAppServer implements ChatDriver {
       case 'item':
         this.items.restore(record.item)
     }
+    this.limitResumes(record.at)
     this.refreshOptions()
     // The composer offers sending into the turn while one that takes it runs.
     if (this.state.current.steerable !== this.canSteer()) this.state.set({ steerable: this.canSteer() })
@@ -652,6 +748,10 @@ export class CodexAppServer implements ChatDriver {
     }
     if (!this.initialized || this.startError) return frames
     if (!this.initializedSent) frames.push({ method: 'initialized' })
+    // Before the thread and skills/list, which Codex then answers with the bundle's skills.
+    if (this.options.skills && !this.options.lockdown && !this.skillRootsSent) {
+      frames.push({ id: 'antumi-skill-roots', method: 'skills/extraRoots/set', params: { extraRoots: [path.join(this.options.skills.dir, '.agents', 'skills')] } })
+    }
     if (!this.threadRequested) frames.push(this.openThread())
     if (!this.modelsRequested) frames.push({ id: 'antumi-models', method: 'model/list', params: {} })
     if (!this.configRequested) frames.push({ id: 'antumi-config', method: 'config/read', params: { cwd: this.options.cwd } })
@@ -659,7 +759,71 @@ export class CodexAppServer implements ChatDriver {
     if (this.threadId && !this.listingTerminals && this.unlistedBackground().length > 0) {
       frames.push({ id: `antumi-terminals-${this.terminalLists + 1}`, method: 'thread/backgroundTerminals/list', params: { threadId: this.threadId } })
     }
+    const resume = this.resumeFrame()
+    frames.push(...(resume ? [resume] : this.predictionFrames()))
     return frames
+  }
+
+  // The turn that takes the end of commands left running to the agent, in the mode the next message
+  // would run in. The user's own message goes first, and what waits on them is left waiting.
+  private resumeFrame(): unknown | null {
+    if (!this.ready() || !this.threadId || this.turn || this.pending.size > 0 || this.antumi.pending > 0 || this.queue.next()) return null
+    const ended = this.leftCommands.unseen()
+    if (!ended.length) return null
+    const text = leftCommandsMessage(ended, this.leftCommands.stillRunning())
+    return {
+      id: `${RESUME_PREFIX}${this.resumes + 1}`,
+      method: 'turn/start',
+      params: { threadId: this.threadId, input: [{ type: 'text', text, text_elements: [] }], ...this.turnOptions() }
+    }
+  }
+
+  // A command that fails and is started again each time would go on by itself for good.
+  private limitResumes(at: number): void {
+    if (this.turn || this.resumesInARow < MAX_WAKE_RELAYS || !this.leftCommands.unseen().length) return
+    this.leftCommands.told()
+    this.items.notice('info', `后台命令结束了。Codex 已经连续自动接着做了 ${MAX_WAKE_RELAYS} 次，先停在这里；要继续就发一条消息。`, at)
+  }
+
+  // What ended before this core was here is no news by now: an earlier version told of none.
+  replayed(): void {
+    if (!this.turn) this.leftCommands.told()
+  }
+
+  // Codex predicts nothing by itself (its thread/prediction/request is not implemented), so once a
+  // turn has completed the thread is forked in prediction mode, which shares the parent's history
+  // and prompt cache, and the fork is asked. It may only read: it answers, and is left to unload.
+  private predictionFrames(): unknown[] {
+    const turn = this.completedTurn
+    if (this.suggestionsOff || this.options.lockdown || this.turn || !this.threadId || !turn || this.pending.size > 0) return []
+    if (!this.prediction) {
+      if (this.predictedTurn === turn) return []
+      return [{ id: `${PREDICT_FORK}${turn}`, method: 'thread/fork', params: { threadId: this.threadId, ephemeral: true, excludeTurns: true, experimentalPredictionMode: true } }]
+    }
+    const { fork, asked } = this.prediction
+    if (!fork || asked || this.prediction.turn !== turn) return []
+    // A model that lists its efforts is asked for the least; one that does not is left its own.
+    const efforts = this.catalog.find((entry) => entry.id === this.model)?.supportedReasoningEfforts?.map((each) => each.reasoningEffort) ?? []
+    return [{
+      id: `${PREDICT_TURN}${turn}`,
+      method: 'turn/start',
+      params: { threadId: fork, input: [{ type: 'text', text: PREDICTION_PROMPT }], approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' }, ...(efforts.includes('low') ? { effort: 'low' } : {}) }
+    }]
+  }
+
+  suggestion(): string | null {
+    return this.suggested
+  }
+
+  // The setting is the machine's: off, the suggestion shown goes and none is asked for; on, the next
+  // turn's end asks again, whether or not the stage started with it.
+  pauseSuggestions(paused: boolean): unknown[] {
+    this.suggestionsOff = paused
+    if (paused) {
+      this.suggested = null
+      this.prediction = null
+    }
+    return []
   }
 
   // Background commands not yet tied to a process, and not yet looked up.
@@ -673,11 +837,28 @@ export class CodexAppServer implements ChatDriver {
   ready(): boolean {
     // A draft may already name a skill before this stage's own list arrives.
     return this.threadId !== null && !this.exited && (!this.skillsRequested || this.skills !== null)
+      && (!this.options.preferred?.serviceTier || (this.modelsReceived && !this.serviceTierFailure()))
+  }
+
+  catalogComplete(): boolean {
+    return this.modelsReceived && this.modelsComplete
   }
 
   failure(): string | null {
     if (this.startError) return this.startError
-    return this.exited && this.threadId === null ? 'exited' : null
+    return this.exited && this.threadId === null ? 'exited' : this.serviceTierFailure()
+  }
+
+  private serviceTierFailure(): string | null {
+    const tier = this.options.preferred?.serviceTier
+    if (!tier || !this.threadId || !this.modelsReceived) return null
+    const model = this.catalog.find((entry) => entry.id === this.model)
+    // Standard sends no priority hint, so a provider needs no catalog entry for it.
+    const providerStandard = this.options.providerModels && tier === 'default'
+    if (this.confirmedServiceTier === tier && (providerStandard || offersServiceTier(model, tier))) return null
+    // Named as Codex names it, from whichever model offers it.
+    const label = tier === 'default' ? 'Standard' : (this.options.providerModels ?? this.catalog).flatMap((model) => model.serviceTiers ?? []).find((option) => option.id === tier)?.name ?? tier
+    return `当前 Codex 模型或账号无法使用速度档 ${label}。请选择可用的速度档或跟随默认。`
   }
 
   sessionLost(): boolean {
@@ -687,12 +868,27 @@ export class CodexAppServer implements ChatDriver {
   activeTurnRef(): string | null { return this.turn?.ref ?? null }
   interruptTurnKey(): string | null { return this.turn ? String(this.turns) : null }
 
+  // Only what comes in is told apart: no first-frame timeout is set for Codex, so nothing asks
+  // about what goes out. Codex puts the turn's id on every frame of a turn, a retry's error too, and
+  // none on housekeeping, so a kind it adds later is told apart as well. A subagent's frames count
+  // only while the turn waits on it: otherwise it works on while the turn itself is stalled.
+  turnSignal(frame: unknown, dir: 'in' | 'out'): TurnSignal | null {
+    const parsed = SignalFrame.safeParse(frame)
+    if (dir === 'out' || !this.turn || !parsed.success) return null
+    const { method, params } = parsed.data
+    const turnId = params.turnId ?? params.turn?.id
+    if (!turnId || this.forkOf(params)) return null
+    if (this.childThread(method, params)) return this.openWaits.size > 0 ? 'turn' : null
+    return turnId === this.turn.turnId ? 'turn' : null
+  }
+
   // Between turns, a command left running in its session keeps the stage busy, so it is neither
   // stopped as idle nor out of sight.
   activity(): ChatTurnActivity {
     if (this.antumi.pending > 0) return 'awaiting'
     if (!this.turn) return [...this.pending.values()].some((pending) => pending.kind === 'plan') ? 'awaiting' : this.backgroundCommands() > 0 ? 'running' : 'idle'
-    return this.pending.size > 0 ? 'awaiting' : 'running'
+    // A plan left waiting is not what this turn waits on: it is answered once the turn is over.
+    return [...this.pending.values()].some((pending) => pending.kind !== 'plan') ? 'awaiting' : 'running'
   }
 
   betweenTurns(): boolean {
@@ -777,6 +973,12 @@ export class CodexAppServer implements ChatDriver {
       return []
     }
     const model = state.models.find((each) => each.id === state.model)
+    if (option === 'serviceTier') {
+      // Codex takes any tier a turn names and reports it back, so only the model's list tells.
+      if (value === 'inherit' && this.options.providerModels && model?.serviceTiers) return []
+      if (!offersServiceTier(model, value)) throw new Rejection('chat-option-invalid', `the model offers no speed tier ${value}`)
+      return []
+    }
     if (!model?.efforts.includes(value)) throw new Rejection('chat-option-invalid', `the model takes no effort ${value}`)
     return []
   }
@@ -788,9 +990,11 @@ export class CodexAppServer implements ChatDriver {
       if (!this.threadId || this.turn) throw new Rejection('chat-busy', 'the agent is still working on the last message')
       // Carrying the plan out is the next turn, out of plan mode, in the mode picked for it; sending
       // it back is one more plan-mode turn with the user's note, and so is keeping it for later.
-      if (answer.saved) return [this.turnStart(this.threadId, PLAN_SAVED, PLAN_MODE)]
+      const item = this.items.get(pending.itemId)
+      const plan = item?.kind === 'approval' ? item.detail : null
+      if (answer.saved) return [this.turnStart(this.threadId, PLAN_SAVED[planLanguage(plan)], PLAN_MODE)]
       if (answer.decision === 'deny') {
-        return [this.turnStart(this.threadId, answer.message ? `继续规划：${answer.message}` : '继续规划：请完善这个计划后再给我。', PLAN_MODE)]
+        return [this.turnStart(this.threadId, planContinue(answer.message, plan), PLAN_MODE)]
       }
       // Its checkout stays read-only however the plan is answered.
       if (this.options.planOnly || this.options.readOnly) throw new Rejection('plan-only', 'this stage may only plan')
@@ -798,7 +1002,7 @@ export class CodexAppServer implements ChatDriver {
       if (mode === PLAN_MODE || !this.state.current.permissionModes.includes(mode)) {
         throw new Rejection('chat-option-invalid', `this stage offers no permission mode ${mode} to carry out a plan in`)
       }
-      return [this.turnStart(this.threadId, '按这个计划开始执行。', mode)]
+      return [this.turnStart(this.threadId, PLAN_RUN[planLanguage(plan)], mode)]
     }
     return [{ id: pending.rawId, result: this.answerBody(pending, answer) }]
   }
@@ -839,7 +1043,7 @@ export class CodexAppServer implements ChatDriver {
     if (!this.turn.turnId) throw new Rejection('chat-turn-not-started', 'the turn has not started yet')
     const cancels = [...this.pending.values()].filter((pending) => pending.kind !== 'plan').map((pending) => ({
       id: pending.rawId,
-      result: pending.kind === 'question' ? { answers: {} } : { decision: 'cancel' }
+      result: pending.kind === 'question' ? { answers: {} } : pending.elicitation ? { action: 'cancel', content: null, _meta: null } : { decision: 'cancel' }
     }))
     const request = { id: `antumi-interrupt-${this.interrupts + 1}`, method: 'turn/interrupt', params: { threadId: this.threadId, turnId: this.turn.turnId } }
     return [...cancels, request]
@@ -858,6 +1062,8 @@ export class CodexAppServer implements ChatDriver {
     const parsed = Frame.safeParse(frame)
     if (!parsed.success) return null
     const { id, method } = parsed.data
+    if (typeof id === 'string' && id.startsWith(PREDICT_PREFIX)) return null
+    if (this.forkOf(parsed.data.params)) return null
     if (method === undefined) return this.loggedResponse(parsed.data)
     // Server requests are kept whole; of the notifications, only those that change what the chat shows.
     if (id !== undefined) return frame
@@ -868,9 +1074,9 @@ export class CodexAppServer implements ChatDriver {
     if (method === 'thread/settings/updated') {
       const update = SettingsUpdated.safeParse(parsed.data.params)
       if (!update.success) return null
-      const { approvalPolicy, sandboxPolicy, model, effort, collaborationMode } = update.data.threadSettings
+      const { approvalPolicy, sandboxPolicy, model, effort, serviceTier, collaborationMode } = update.data.threadSettings
       const collaboration = collaborationMode ? { mode: collaborationMode.mode } : undefined
-      return { method, params: { threadSettings: { approvalPolicy, sandboxPolicy: sandboxPolicy ? { type: sandboxPolicy.type } : undefined, model, effort, collaborationMode: collaboration } } }
+      return { method, params: { threadSettings: { approvalPolicy, sandboxPolicy: sandboxPolicy ? { type: sandboxPolicy.type } : undefined, model, effort, serviceTier, collaborationMode: collaboration } } }
     }
     if (method === 'thread/tokenUsage/updated') {
       const usage = TokenUsage.safeParse(parsed.data.params)
@@ -888,7 +1094,7 @@ export class CodexAppServer implements ChatDriver {
       return startup.success && this.unreachableUserMcp(startup.data) ? { method, params: { name: startup.data.name, status: startup.data.status, userMcp: true } } : null
     }
     const kept = ['thread/started', 'turn/started', 'turn/completed', 'turn/plan/updated', 'item/started', 'item/completed', 'serverRequest/resolved', 'error']
-    return kept.includes(method) ? stripImageBytes(this.withKeptImages(withoutDrawnBytes(parsed.data))) : null
+    return kept.includes(method) ? stripImageBytes(this.loggedTool(withoutDrawnBytes(parsed.data))) : null
   }
 
   // Codex reports every server it starts, its own config's too; only the user's that Antumi handed
@@ -907,16 +1113,30 @@ export class CodexAppServer implements ChatDriver {
     return kept
   }
 
-  // A completed item as the log keeps it: each picture the store took named by its marker instead.
-  private withKeptImages(frame: Frame): unknown {
-    if (this.keptImages.size === 0 || frame.method !== 'item/completed') return frame
+  // Tool notifications need only what the card will show. Requests, including approvals,
+  // never come through here. Keep the original frame for the live driver and wire log.
+  private loggedTool(frame: Frame): Frame {
+    if (frame.method !== 'item/started' && frame.method !== 'item/completed') return frame
     const event = ItemEvent.safeParse(frame.params)
-    const kept = event.success ? this.keptImages.get(event.data.item.id) : undefined
-    const result = event.success ? z.looseObject({ content: z.array(z.unknown()) }).safeParse(event.data.item.result) : null
-    if (!event.success || !kept || !result?.success) return frame
-    this.keptImages.delete(event.data.item.id)
-    const item = { ...event.data.item, result: { ...result.data, content: markKeptImages(result.data.content, kept) } }
-    return { ...frame, params: { ...event.data, item } }
+    if (!event.success) return frame
+    const { item } = event.data
+    if (item.type === 'commandExecution' && item.aggregatedOutput) {
+      const aggregatedOutput = clip(item.aggregatedOutput)
+      if (aggregatedOutput === item.aggregatedOutput) return frame
+      // A command that ends while the agent is away also needs the tail for its next turn.
+      const logged = { ...item, aggregatedOutput, antumiOutputTail: commandTail(item.aggregatedOutput) }
+      return { ...frame, params: { ...event.data, item: logged } }
+    }
+    if (item.type !== 'mcpToolCall') return frame
+    const antumiInput = item.antumiInput ?? mcpInput(item.arguments, `${item.server ?? 'mcp'}.${item.tool ?? 'tool'}`)
+    const kept = this.keptImages.get(item.id)
+    if (kept) this.keptImages.delete(item.id)
+    const { text, images } = mcpResult(item, kept)
+    const content = [...(text && !item.error?.message ? [text] : []), ...images.map(imageMarker)]
+    const result = { content: content.map((text) => ({ type: 'text', text })) }
+    const error = item.error?.message ? { message: text } : item.error
+    const logged = { ...item, arguments: undefined, antumiInput, result, error }
+    return { ...frame, params: { ...event.data, item: logged } }
   }
 
   takeTurnRequests(): Array<{ turn: string; requests: ChatModelRequest[] }> {
@@ -942,9 +1162,9 @@ export class CodexAppServer implements ChatDriver {
     const method = this.requests.get(String(frame.id))
     const thread = ThreadOpened.safeParse(frame.result)
     if ((method === 'thread/start' || method === 'thread/resume') && thread.success) {
-      const { model, reasoningEffort, approvalPolicy, sandbox, collaborationMode } = thread.data
+      const { model, serviceTier, reasoningEffort, approvalPolicy, sandbox, collaborationMode } = thread.data
       const collaboration = collaborationMode ? { mode: collaborationMode.mode } : undefined
-      return { id: frame.id, result: { thread: { id: thread.data.thread.id }, model, reasoningEffort, approvalPolicy, sandbox: sandbox ? { type: sandbox.type } : undefined, collaborationMode: collaboration } }
+      return { id: frame.id, result: { thread: { id: thread.data.thread.id }, model, serviceTier, reasoningEffort, approvalPolicy, sandbox: sandbox ? { type: sandbox.type } : undefined, collaborationMode: collaboration } }
     }
     if (method === 'model/list') {
       const list = ModelList.safeParse(frame.result)
@@ -964,8 +1184,8 @@ export class CodexAppServer implements ChatDriver {
     return data.flatMap((raw) => {
       const entry = ModelEntry.safeParse(raw)
       if (!entry.success || entry.data.hidden) return []
-      const { id, displayName, description, isDefault, supportedReasoningEfforts, defaultReasoningEffort } = entry.data
-      return [{ id, displayName, description, isDefault, supportedReasoningEfforts, defaultReasoningEffort }]
+      const { id, displayName, description, isDefault, supportedReasoningEfforts, defaultReasoningEffort, serviceTiers } = entry.data
+      return [{ id, displayName, description, isDefault, supportedReasoningEfforts, defaultReasoningEffort, serviceTiers }]
     })
   }
 
@@ -988,6 +1208,7 @@ export class CodexAppServer implements ChatDriver {
       label: entry.displayName ?? entry.id,
       description: entry.description ?? null,
       efforts: (entry.supportedReasoningEfforts ?? []).map((effort) => effort.reasoningEffort),
+      ...(entry.serviceTiers ? { serviceTiers: entry.serviceTiers } : {}),
       isDefault: configured ? entry.id === this.configModel : (entry.isDefault ?? false)
     }))
     const current = this.catalog.find((entry) => entry.id === this.model)
@@ -1000,6 +1221,10 @@ export class CodexAppServer implements ChatDriver {
       model: this.model,
       // A thread on its model's default effort reports none.
       effort: this.effort ?? current?.defaultReasoningEffort ?? null,
+      // Standard is what a model that lists tiers runs at unless told otherwise.
+      serviceTier: current?.serviceTiers
+        ? this.options.providerModels && !this.chosen.serviceTier ? null : this.serviceTier ?? 'default'
+        : null,
       permissionMode: this.options.lockdown ? 'readOnly' : this.planning ? PLAN_MODE : codexMode(this.approvalPolicy, this.sandbox),
       permissionModes: this.options.lockdown ? ['readOnly'] : this.options.planOnly ? [PLAN_MODE] : this.options.readOnly ? ['readOnly'] : ['ask', 'acceptEdits', PLAN_MODE, 'readOnly', ...(this.options.allowBypass ? ['bypass'] : [])]
     })
@@ -1031,15 +1256,32 @@ export class CodexAppServer implements ChatDriver {
       sandboxPolicy: sandboxPolicy(sandbox, [...this.options.extraDirs, ...(this.options.knowledgeBase?.write ? [this.options.knowledgeBase.path] : [])], network),
       ...(this.chosen.model ? { model: this.chosen.model } : {}),
       ...(this.chosen.effort ? { effort: this.chosen.effort } : {}),
+      // Omitting the field keeps the previous turn's tier. Null clears an explicit override.
+      ...(this.chosen.serviceTier ? { serviceTier: this.chosen.serviceTier } : this.options.providerModels?.some((model) => model.serviceTiers) ? { serviceTier: null } : {}),
       ...collaboration
     }
   }
 
   // Shows the choice at once; the next turn carries it to Codex, and its settings update confirms it.
   private choose(option: ChatOption, value: string): void {
+    if (option === 'serviceTier' && this.options.providerModels && value === 'inherit') {
+      delete this.chosen.serviceTier
+      this.serviceTier = null
+      return
+    }
     this.chosen[option] = value
-    if (option === 'model') this.model = value
+    if (option === 'model') {
+      this.model = value
+      // A tier the new model does not offer goes back to Standard, outright if the thread ran another.
+      const tier = this.chosen.serviceTier ?? this.serviceTier
+      const model = this.catalog.find((entry) => entry.id === value)
+      if (this.options.providerModels && !model?.serviceTiers) {
+        delete this.chosen.serviceTier
+        this.serviceTier = null
+      } else if (tier && tier !== 'default' && !offersServiceTier(model, tier)) this.chosen.serviceTier = this.serviceTier = 'default'
+    }
     if (option === 'effort') this.effort = value
+    if (option === 'serviceTier') this.serviceTier = value
     if (option === 'permissionMode') this.showMode(value)
   }
 
@@ -1055,7 +1297,8 @@ export class CodexAppServer implements ChatDriver {
   private openThread(): unknown {
     const { cwd, resume, fork } = this.options
     const { approvalPolicy, sandbox } = this.mode()
-    const common = { cwd, approvalPolicy, sandbox, ...(this.chosen.model ? { model: this.chosen.model } : {}), ...(this.options.lockdown ? { baseInstructions: this.options.instructions, developerInstructions: '' } : {}) }
+    const serviceTier = this.options.preferred?.serviceTier
+    const common = { cwd, approvalPolicy, sandbox, ...(this.chosen.model ? { model: this.chosen.model } : {}), ...(serviceTier ? { serviceTier } : {}), ...(this.options.lockdown ? { baseInstructions: this.options.instructions, developerInstructions: '' } : {}) }
     if (resume && fork) return { id: 'antumi-thread', method: 'thread/fork', params: { threadId: resume, lastTurnId: fork, ...common, excludeTurns: true } }
     return resume
       ? { id: 'antumi-thread', method: 'thread/resume', params: { threadId: resume, ...common, excludeTurns: true } }
@@ -1091,6 +1334,7 @@ export class CodexAppServer implements ChatDriver {
   }
 
   private response(frame: Frame, at: number): void {
+    if (typeof frame.id === 'string' && frame.id.startsWith(PREDICT_PREFIX)) return this.predictionAnswered(frame.id, frame.result, frame.error !== undefined)
     const method = this.requests.get(String(frame.id))
     const error = frame.error ? (frame.error.message ?? `error ${frame.error.code ?? ''}`.trim()) : null
     if (method === 'initialize') {
@@ -1105,6 +1349,8 @@ export class CodexAppServer implements ChatDriver {
       if (thread.success && !this.threadId) {
         this.threadId = thread.data.thread.id
         this.model = thread.data.model ?? this.model
+        this.confirmedServiceTier = thread.data.serviceTier ?? null
+        this.serviceTier = this.confirmedServiceTier
         this.effort = thread.data.reasoningEffort ?? this.effort
         this.approvalPolicy = thread.data.approvalPolicy ?? this.approvalPolicy
         this.sandbox = sandboxName(thread.data.sandbox?.type) ?? this.sandbox
@@ -1129,16 +1375,78 @@ export class CodexAppServer implements ChatDriver {
         this.items.notice('warning', `没能停止后台命令：${error ?? '它已经结束了'}`, at)
       }
     } else if (method === 'model/list') {
+      this.modelsReceived = true
       const list = ModelList.safeParse(frame.result)
-      if (list.success && !this.options.providerModels) this.catalog = this.modelEntries(list.data.data)
+      this.modelsComplete = list.success && !list.data.nextCursor
+      if (list.success) {
+        const entries = this.modelEntries(list.data.data)
+        const provider = this.options.providerModels
+        if (!provider) this.catalog = entries
+        else {
+          // Codex echoes even an unsupported tier but omits it from the HTTP request.
+          for (const model of this.catalog) {
+            const declared = provider.find((each) => each.id === model.id)?.serviceTiers
+            const loaded = entries.find((each) => each.id === model.id)
+            if (declared && declared.every((tier) => offersServiceTier(loaded, tier.id))) model.serviceTiers = declared
+          }
+        }
+      }
     } else if (method === 'config/read') {
       this.configModel = ConfigRead.safeParse(frame.result).data?.config.model ?? null
+    } else if (method === 'skills/extraRoots/set') {
+      // An older Codex goes on with its own skills only.
+      if (error) this.items.notice('warning', frame.error?.code === -32601 ? '当前 Codex 版本用不了技能库里的技能，升级 Codex 后可用' : `没能把技能库里的技能交给 Codex：${error}`, at)
     } else if (method === 'skills/list') {
       if (!error || this.skills === null) this.skills = this.skillEntries(frame.result)
     } else if (method && TURN_METHODS.has(method)) {
       const turn = TurnEvent.safeParse(frame.result)
       if (turn.success && this.turn && !this.turn.turnId && !this.endedTurns.has(turn.data.turn.id)) this.turn.turnId = turn.data.turn.id
       if (error) this.endTurn('failed', error, null, at)
+    }
+  }
+
+  private forkOf(params: unknown): string | null {
+    const thread = ThreadRef.safeParse(params)
+    return thread.success && this.forks.has(thread.data.threadId) ? thread.data.threadId : null
+  }
+
+  private predictionSent(id: string): void {
+    if (id.startsWith(PREDICT_FORK)) {
+      const turn = id.slice(PREDICT_FORK.length)
+      this.requests.set(id, 'antumi/predict-fork')
+      this.predictedTurn = turn
+      this.prediction = { turn, fork: null, asked: false, text: null }
+    } else if (id.startsWith(PREDICT_TURN)) {
+      this.requests.set(id, 'antumi/predict-turn')
+      if (this.prediction?.turn === id.slice(PREDICT_TURN.length)) this.prediction.asked = true
+    }
+  }
+
+  // The fork's own answer to opening it, or to the question put to it; an error ends the attempt,
+  // and the turn is not tried again.
+  private predictionAnswered(id: string, result: unknown, failed: boolean): void {
+    if (!id.startsWith(PREDICT_FORK)) {
+      if (failed && this.prediction?.turn === id.slice(PREDICT_TURN.length)) this.prediction = null
+      return
+    }
+    const opened = ThreadOpened.safeParse(result)
+    if (opened.success) this.forks.add(opened.data.thread.id)
+    if (this.prediction?.turn !== id.slice(PREDICT_FORK.length)) return
+    if (failed || !opened.success) this.prediction = null
+    else this.prediction.fork = opened.data.thread.id
+  }
+
+  // All of a fork's events are dropped but its answer and its end.
+  private forkNotification(fork: string, method: string, params: unknown): void {
+    const prediction = this.prediction?.fork === fork ? this.prediction : null
+    if (!prediction) return
+    if (method === 'item/completed') {
+      const item = ItemEvent.safeParse(params).data?.item
+      if (item?.type === 'agentMessage' && item.text) prediction.text = item.text
+    } else if (method === 'turn/completed') {
+      const turn = TurnEvent.safeParse(params).data?.turn
+      this.prediction = null
+      if (turn?.status === 'completed' && !this.turn && this.completedTurn === prediction.turn && prediction.text) this.suggested = predictedMessage(prediction.text)
     }
   }
 
@@ -1168,6 +1476,8 @@ export class CodexAppServer implements ChatDriver {
   }
 
   private notification(method: string, params: unknown, at: number): void {
+    const fork = this.forkOf(params)
+    if (fork) return this.forkNotification(fork, method, params)
     const child = this.childThread(method, params)
     if (child) return this.childNotification(child, method, params, at)
     switch (method) {
@@ -1196,6 +1506,7 @@ export class CodexAppServer implements ChatDriver {
         // A late completion must not settle the next locally recorded prompt, even before its id arrives.
         this.endedTurns.add(turn.data.turn.id)
         const { status, error, durationMs } = turn.data.turn
+        if (status === 'completed') this.completedTurn = turn.data.turn.id
         const state: ChatTurnState = status === 'interrupted' ? 'interrupted' : status === 'failed' ? 'failed' : 'completed'
         const message = state === 'failed' ? (error?.message ?? null) : null
         // Codex says nothing of when the limit lifts; core's usage reading does.
@@ -1221,7 +1532,9 @@ export class CodexAppServer implements ChatDriver {
         if (!delta.success) return
         if (this.turn) {
           this.sawStreamDeltas = true
-          recordVisibleText(this.ensureRequest('model'), delta.data.delta, at)
+          const request = this.ensureRequest('model')
+          recordVisibleText(request, delta.data.delta, at)
+          recordOutput(request, at)
         }
         // Made on the first delta rather than at item/started, which a replayed log also has: an
         // interrupted message then leaves no empty item behind.
@@ -1233,11 +1546,12 @@ export class CodexAppServer implements ChatDriver {
       case 'thread/settings/updated': {
         const update = SettingsUpdated.safeParse(params)
         if (!update.success) return
-        const { approvalPolicy, sandboxPolicy, model, effort, collaborationMode } = update.data.threadSettings
+        const { approvalPolicy, sandboxPolicy, model, effort, serviceTier, collaborationMode } = update.data.threadSettings
         if (approvalPolicy !== undefined) this.approvalPolicy = approvalPolicy
         this.sandbox = sandboxName(sandboxPolicy?.type) ?? this.sandbox
         if (model) this.model = model
         if (effort !== undefined) this.effort = effort
+        if (serviceTier !== undefined) this.serviceTier = serviceTier
         if (collaborationMode) this.planning = this.threadPlanning = collaborationMode.mode === PLAN_MODE
         return
       }
@@ -1262,6 +1576,7 @@ export class CodexAppServer implements ChatDriver {
         this.state.setContext({ used: last.totalTokens, window: modelContextWindow ?? null })
         // A resumed thread may first replay usage from its previous turn.
         if (!this.turn || (usage.data.turnId && usage.data.turnId !== this.turn.turnId)) return
+        this.leftCommands.requestEnded()
         const increment = (key: 'totalTokens' | 'inputTokens' | 'outputTokens' | 'reasoningOutputTokens' | 'cachedInputTokens' | 'cacheWriteInputTokens'): number | undefined => {
           const current = total?.[key]
           const before = previous?.[key]
@@ -1282,23 +1597,26 @@ export class CodexAppServer implements ChatDriver {
             const latest = this.meteredRequests.at(-1)
             if (latest) latest.output += output
           }
-          if (this.currentRequest && (input > 0 || output > 0)) {
-            if (input > 0 || !this.currentRequest.usageReported) {
-              this.currentRequest.outputTokens = visibleOutputTokens({
+          const request = this.currentRequest
+          if (request && (input > 0 || output > 0)) {
+            if (input > 0 || !request.usageReported) {
+              request.reportedOutputTokens = last.outputTokens
+              request.outputTokens = visibleOutputTokens({
                 totalOutput: output,
                 thinkingTokens: reasoning,
-                hadThinking: this.currentRequest.hadThinking,
-                hadToolCall: this.currentRequest.hadToolCall
+                hadThinking: request.hadThinking,
+                hadToolCall: request.hadToolCall
               })
-              this.currentRequest.usageReported = true
-            } else if (!this.currentRequest.hadToolCall) {
+              request.usageReported = true
+            } else {
+              if (request.reportedOutputTokens !== undefined) request.reportedOutputTokens += output
               const extra = visibleOutputTokens({
                 totalOutput: output,
                 thinkingTokens: reasoning,
-                hadThinking: this.currentRequest.hadThinking,
-                hadToolCall: false
+                hadThinking: request.hadThinking,
+                hadToolCall: request.hadToolCall
               })
-              if (extra !== null) this.currentRequest.outputTokens = (this.currentRequest.outputTokens ?? 0) + extra
+              if (extra !== null) request.outputTokens = (request.outputTokens ?? 0) + extra
             }
           }
         }
@@ -1321,6 +1639,7 @@ export class CodexAppServer implements ChatDriver {
       case 'turn/plan/updated': {
         const plan = PlanUpdated.safeParse(params)
         if (!plan.success) return
+        this.leftCommands.called()
         const todos = plan.data.plan.map((step) => ({ content: step.step, status: TODO_STATUS[step.status] ?? 'pending', activeForm: null }))
         this.state.setTodos(todos, this.turn?.ref ?? null, at)
         return
@@ -1387,6 +1706,7 @@ export class CodexAppServer implements ChatDriver {
   private trackToolItem(itemId: string, completed: boolean, _at: number): void {
     if (!this.turn) return
     if (!completed) {
+      this.leftCommands.called()
       this.contaminateRequestWithTool()
       this.activeToolItems.add(itemId)
     } else {
@@ -1426,8 +1746,11 @@ export class CodexAppServer implements ChatDriver {
       }
       case 'reasoning': {
         if (this.turn) {
-          if (!completed) this.ensureRequest('model').hadThinking = true
-          else if (this.currentRequest) this.currentRequest.hadThinking = true
+          const request = completed ? this.currentRequest : this.ensureRequest('model')
+          if (request) {
+            request.hadThinking = true
+            recordOutput(request, at)
+          }
         }
         const text = [...(item.summary ?? []), ...(item.content ?? []).filter((part) => typeof part === 'string')].join('\n')
         if (completed && text.trim()) this.items.put({ id: `r:${item.id}`, kind: 'reasoning', text, streaming: false }, at)
@@ -1441,6 +1764,8 @@ export class CodexAppServer implements ChatDriver {
         // Ended by the user's stop, Codex reports it failed: it was stopped, not a failure.
         const stopped = completed && [...this.stopsAsked.values()].includes(toolId)
         const background = earlier?.kind === 'tool' && earlier.background
+        if (completed) this.leftCommands.commandEnded(item.id, { command: unwrapShell(command), exitCode: item.exitCode ?? null, output: item.antumiOutputTail ?? item.aggregatedOutput ?? '' }, at, this.turn !== null, stopped)
+        else this.leftCommands.started(item.id, at)
         this.items.put({
           id: toolId,
           kind: 'tool',
@@ -1477,14 +1802,11 @@ export class CodexAppServer implements ChatDriver {
       }
       case 'mcpToolCall': {
         this.trackToolItem(item.id, completed, at)
-        const args = z.record(z.string(), z.unknown()).catch({}).parse(item.arguments ?? {})
         const name = `${item.server ?? 'mcp'}.${item.tool ?? 'tool'}`
         if (item.server && item.tool) {
           if (completed) this.mcpCalls.delete(item.server)
           else this.mcpCalls.set(item.server, { itemId: item.id, tool: item.tool })
         }
-        const browser = browserToolKind(name)
-        const first = Object.values(args).find((value) => typeof value === 'string')
         const result = completed ? mcpResult(item, this.keepImages(item)) : { text: null, images: [] }
         const earlier = this.items.get(toolId)
         const images = result.images.length ? result.images : earlier?.kind === 'tool' ? earlier.images : undefined
@@ -1492,8 +1814,7 @@ export class CodexAppServer implements ChatDriver {
           id: toolId,
           kind: 'tool',
           name,
-          title: browser ? describeBrowserTool(browser, args) : typeof first === 'string' ? first.split('\n')[0]! : '',
-          input: Object.keys(args).length && (!browser || showBrowserInput(browser)) ? clip(JSON.stringify(args, null, 2), 4000) : null,
+          ...(item.antumiInput ?? mcpInput(item.arguments, name)),
           status: completed ? this.settled(item.error ? 'failed' : toolStatus(item.status, null)) : 'running',
           output: result.text,
           diffs: [],
@@ -1557,6 +1878,8 @@ export class CodexAppServer implements ChatDriver {
       case 'collabAgentToolCall': {
         this.trackToolItem(item.id, completed, at)
         if (item.tool === 'spawnAgent') return this.spawned(item, completed, at)
+        if (completed) this.openWaits.delete(item.id)
+        else if (item.tool === 'wait') this.openWaits.add(item.id)
         // Waiting on, messaging or closing subagents shows as how each of them is doing.
         if (completed) {
           for (const [thread, state] of Object.entries(item.agentsStates ?? {})) this.agentState(thread, state.status, state.message ?? null, at)
@@ -1601,6 +1924,11 @@ export class CodexAppServer implements ChatDriver {
 
   private serverRequest(method: string, rawId: string | number, params: unknown, at: number): void {
     const requestId = String(rawId)
+    // A fork that asks for anything is told no: it is only to answer.
+    if (this.forkOf(params)) {
+      this.unanswered.set(requestId, rawId)
+      return
+    }
     const inTurn = Boolean(this.turn) && !this.childThread(method, params)
     if (method === 'item/commandExecution/requestApproval') {
       if (inTurn) this.contaminateRequestWithTool()
@@ -1719,8 +2047,10 @@ export class CodexAppServer implements ChatDriver {
   }
 
   private sent(frame: Frame, at: number, ref: string | undefined, images: readonly ChatImage[], strict = false, out?: Extract<ChatRecord, { dir: 'out' }>): void {
-    // Whatever the user says next answers, or passes over, what was asked in passing.
-    if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
+    const predicting = typeof frame.id === 'string' && frame.id.startsWith(PREDICT_PREFIX)
+    if (predicting) return this.predictionSent(String(frame.id))
+    // A card reply already closed its own question. Only a regular message passes over the rest.
+    if ((frame.method === 'turn/start' || frame.method === 'turn/steer') && !ref?.startsWith(QUESTION_REPLY_PREFIX) && !isResume(frame)) {
       for (const requestId of [...this.asks.keys()]) this.closeAsk(requestId, null, at)
     }
     if (frame.method !== undefined && frame.id !== undefined) {
@@ -1729,6 +2059,7 @@ export class CodexAppServer implements ChatDriver {
       if (frame.method === 'thread/start' || frame.method === 'thread/resume' || frame.method === 'thread/fork') this.threadRequested = true
       if (frame.method === 'model/list') this.modelsRequested = true
       if (frame.method === 'config/read') this.configRequested = true
+      if (frame.method === 'skills/extraRoots/set') this.skillRootsSent = true
       if (frame.method === 'skills/list') this.skillsRequested = true
       if (frame.method === 'turn/interrupt') {
         this.interrupts++
@@ -1760,12 +2091,19 @@ export class CodexAppServer implements ChatDriver {
     const requestId = String(frame.id)
     if (this.unanswered.delete(requestId) || this.refused.delete(requestId)) return
     const pending = this.pending.get(requestId)
-    const decision = Decision.safeParse(frame.result)
-    if (!pending || !decision.success) return
+    if (!pending) return
     if (pending.kind === 'question') {
+      const decision = Decision.safeParse(frame.result)
+      if (!decision.success) return
       const answers = Object.fromEntries(Object.entries(decision.data.answers ?? {}).map(([question, value]) => [question, Answers.parse(value).answers]))
       this.resolve(requestId, Object.keys(answers).length ? 'answered' : 'cancelled', answers, at)
+    } else if (pending.elicitation) {
+      const outcome = mcpApprovalOutcome(pending.choices ?? [], frame.result)
+      if (!outcome) return
+      this.resolve(requestId, outcome.resolution, null, at, outcome.chosen)
     } else {
+      const decision = Decision.safeParse(frame.result)
+      if (!decision.success) return
       const choice = codexChoiceOf(pending.choices ?? [], decision.data.decision)
       const resolution = choice ? RESOLUTIONS[choice.decision] : (DECISIONS[String(decision.data.decision)] ?? (codexAnswerAllows(decision.data.decision) ? 'allowedForSession' : 'denied'))
       this.resolve(requestId, resolution, null, at, choice?.id ?? null)
@@ -1774,6 +2112,10 @@ export class CodexAppServer implements ChatDriver {
 
   private startTurn(frame: Frame, at: number, ref: string | undefined, images: readonly ChatImage[]): void {
     this.turns++
+    // A message makes the prediction, and any still being made, stale.
+    this.suggested = null
+    this.completedTurn = null
+    this.prediction = null
     this.turnUsage = null
     this.meteredRequests = []
     this.meteredReports.clear()
@@ -1782,10 +2124,18 @@ export class CodexAppServer implements ChatDriver {
     this.activeToolItems.clear()
     this.sawStreamDeltas = false
     this.state.set({ turnUsage: null })
+    this.leftCommands.turnStarted()
+    const typed = inputText(frame.params)
     const params = TurnParams.safeParse(frame.params)
     // A command's turn runs in the thread's mode and leaves a waiting plan waiting.
-    if (params.success && frame.method === 'turn/start') this.turnMode(params.data, at)
-    const typed = inputText(frame.params)
+    if (params.success && frame.method === 'turn/start') this.turnMode(params.data, at, typed)
+    if (isResume(frame)) {
+      this.leftCommands.told()
+      this.resumesInARow++
+      this.turn = { ref: `resume-${++this.resumes}`, turnId: null, assistant: null, steerable: true, resumed: true }
+      return
+    }
+    this.resumesInARow = 0
     const text = frame.method ? (requestText(frame.method, frame.params) ?? typed) : typed
     const id = ref ?? `turn-${this.turns}`
     this.items.put({ id: `u:${id}`, kind: 'user', text, images: [...images] }, at)
@@ -1818,10 +2168,11 @@ export class CodexAppServer implements ChatDriver {
     this.messages.push({ role: 'user', text: messageText(message.text, message.images), eventKey: `chat:${message.ref}:user`, complete: false })
   }
 
-  // A turn answers a waiting plan by the mode it runs in: plan mode keeps planning, any other
-  // carries the plan out, and the conversation goes on in that mode. Read off the frame, so a
+  // A turn answers a waiting plan only when it is the user's answer: plan mode keeps planning,
+  // and the card's run message carries the plan out. Any other turn runs in its own mode and
+  // leaves the plan waiting, so an ordinary message cannot approve it. Read off the frame, so a
   // stage rebuilt from its log comes out the same.
-  private turnMode(params: z.infer<typeof TurnParams>, at: number): void {
+  private turnMode(params: z.infer<typeof TurnParams>, at: number, text: string): void {
     if (params.collaborationMode) this.planning = this.threadPlanning = params.collaborationMode.mode === PLAN_MODE
     const plans = [...this.pending].filter(([, pending]) => pending.kind === 'plan').map(([requestId]) => requestId)
     if (plans.length === 0) return
@@ -1830,6 +2181,7 @@ export class CodexAppServer implements ChatDriver {
       this.chosen.permissionMode = mode
       this.showMode(mode)
     }
+    if (!this.planning && !isPlanRun(text)) return
     const resolution = this.planning ? 'denied' : mode === 'ask' ? 'allowed' : 'allowedForSession'
     const carriedOutIn = ChatPermissionMode.safeParse(mode)
     plans.forEach((requestId) => this.resolve(requestId, resolution, null, at, null, carriedOutIn.success ? carriedOutIn.data : null))
@@ -1876,14 +2228,17 @@ export class CodexAppServer implements ChatDriver {
     if (turn?.turnId) this.endedTurns.add(turn.turnId)
     const id = turn ? `turn:${turn.ref}` : `turn:result-${++this.results}`
     const allRequests = [...this.completedRequests, ...(this.currentRequest ? [finalizeRequestDraft(this.currentRequest)] : [])]
-    const liveRequests = this.sawStreamDeltas && allRequests.length > 0 ? allRequests : undefined
-    this.items.put({ id, kind: 'turn', state, error, durationMs, usage: this.turnUsage, ...(failureReason && { failureReason }), ...(this.meteredRequests.length ? { metering: { models: this.meteredRequests, calls: this.meteredRequests.length, callsEstimated: true, reportedCostUsd: null } } : {}), providerRef: turn?.turnId ?? null }, at)
+    const liveRequests = allRequests.length > 0 && (this.sawStreamDeltas || allRequests.some((request) => request.reportedOutputTokens !== undefined))
+      ? allRequests
+      : undefined
+    this.items.put({ id, kind: 'turn', state, error, durationMs, usage: this.turnUsage, ...(turn?.resumed ? { resumed: true, resumedBy: 'command' as const } : {}), ...(failureReason && { failureReason }), ...(this.meteredRequests.length ? { metering: { models: this.meteredRequests, calls: this.meteredRequests.length, callsEstimated: true, reportedCostUsd: null } } : {}), providerRef: turn?.turnId ?? null }, at)
     if (liveRequests) this.turnRequests.push({ turn: id, requests: liveRequests })
     if (limit) this.items.usageLimit(id, limit, at)
     this.limited = null
     this.turnUsage = null
     this.completedRequests = []
     this.currentRequest = null
+    this.openWaits.clear()
     this.activeToolItems.clear()
     this.sawStreamDeltas = false
     this.state.set({ turnUsage: null })
@@ -1891,6 +2246,7 @@ export class CodexAppServer implements ChatDriver {
       this.messages.push({ role: 'assistant', text: turn.assistant, eventKey: `chat:${turn.ref}:assistant`, complete: true })
     }
     this.turn = null
+    this.leftCommands.turnEnded(state)
     // A command still running as its turn completes runs on in its session (unified exec) until it
     // exits, which Codex reports then: it is the agent's background work now.
     if (state === 'completed') {
@@ -1918,6 +2274,7 @@ export class CodexAppServer implements ChatDriver {
     for (const [requestId, pending] of [...this.pending]) {
       if (pending.kind === 'plan') this.resolve(requestId, 'cancelled', null, at)
     }
+    for (const requestId of this.asks.keys()) this.closeAsk(requestId, null, at)
     this.antumi.cancelAll(at)
     this.exited = true
     const plain = stripAnsi(stderr)

@@ -9,6 +9,8 @@ export const UsageWindowKind = z.enum(USAGE_WINDOW_KINDS)
 // What a client that names no kinds reads.
 export const LEGACY_USAGE_WINDOW_KINDS: readonly string[] = ['session', 'weekly']
 export type UsageWindowKind = z.infer<typeof UsageWindowKind>
+// How long each lasts.
+export const USUAL_WINDOW_MINUTES = { session: 300, daily: 1440, weekly: 10_080, monthly: 43_200 } as const
 
 export const UsageWindow = z.object({
   kind: UsageWindowKind,
@@ -17,9 +19,27 @@ export const UsageWindow = z.object({
   usedPercent: z.number().min(0).max(100),
   windowMinutes: z.number().int().positive(),
   resetsAt: z.number().nullable(),
-  recentRate: z.object({ percentPerHour: z.number().nonnegative(), measuredAt: z.number() }).optional()
+  // The service named no kind: it is only the nearest to windowMinutes (a plugin's quota).
+  kindFromLength: z.literal(true).optional(),
+  // What the service calls it, shown in place of its kind or length (a plugin's quota).
+  label: z.string().optional(),
+  recentRate: z.object({ percentPerHour: z.number().nonnegative(), measuredAt: z.number() }).optional(),
+  // The service reports 100% reached while still allowing requests (e.g. OpenCode's Use balance).
+  limited: z.boolean().optional()
 })
 export type UsageWindow = z.infer<typeof UsageWindow>
+
+// What a model is called in quota text: providers store ids like `opencode-go/`, with no model
+// after the slash, so a trailing slash is not part of the name.
+export function usageModelLabel(model: string): string {
+  return model.replace(/\/+$/, '')
+}
+
+// A window at 100% is only exhausted when the service says requests are limited; a service that
+// keeps allowing them at 100% (limited: false) is tight but not used up.
+export function windowExhausted(window: Pick<UsageWindow, 'usedPercent' | 'limited'>): boolean {
+  return window.usedPercent >= 100 && window.limited !== false
+}
 
 // ok: fresh numbers · signed-out: no local credentials for this agent
 // error: the last refresh failed; `windows` keeps the previous numbers, now stale
@@ -86,12 +106,18 @@ export const GlobalReset = z.object({
 })
 export type GlobalReset = z.infer<typeof GlobalReset>
 
+// A community tracker credited for what it gathered, as it asks to be.
+export const ResetSource = z.object({ name: z.string(), url: z.string() })
+export type ResetSource = z.infer<typeof ResetSource>
+
 export const GlobalResets = z.object({
   latest: GlobalReset.nullable(),
   upcoming: GlobalReset.nullable(),
   // The tracker's odds of another within 48 hours, from past intervals; null without enough history.
   chance48h: z.number().min(0).max(1).nullable(),
-  checkedAt: z.number()
+  checkedAt: z.number(),
+  // Who told of these; older cores leave it out, asking LimitReset and Codex Resets only.
+  sources: z.array(ResetSource).optional()
 })
 export type GlobalResets = z.infer<typeof GlobalResets>
 
@@ -117,22 +143,39 @@ export const AgentUsage = z.object({
 })
 export type AgentUsage = z.infer<typeof AgentUsage>
 
-// A model provider's coding or token plan, read with the key saved for it: the same windows an
-// agent's account has, with nothing of an account's extras.
+// A provider reports plan windows or a pay-as-you-go balance with the key saved for it.
 export const ProviderPlanUsage = z.object({
   status: UsageStatus,
   windows: z.array(UsageWindow),
   plan: z.string().nullable(),
-  // Stable code the UI can localize: 'auth-expired' is the key being refused.
+  wallet: UsageWallet.extend({
+    toppedUp: z.string().optional(),
+    granted: z.string().optional()
+  }).optional(),
+  // Stable code the UI can localize: 'auth-expired' is the key being refused, 'no-subscription'
+  // the key holding no active plan.
   error: z.string().nullable(),
-  updatedAt: z.number()
+  updatedAt: z.number(),
+  // How long the numbers stand, where they are read less often than usual; else QUOTA_STALE_MS.
+  staleAfterMs: z.number().positive().optional()
 })
 export type ProviderPlanUsage = z.infer<typeof ProviderPlanUsage>
+
+// A plugin's quota (contributes.quotas) as last read: id is the one its manifest declares.
+// identity: whose it is, as a mark that is new whenever the account may be another (PluginCheckin.identity).
+export const PluginQuota = z.object({ plugin: z.string().max(120), id: z.string().max(32), usage: ProviderPlanUsage, identity: z.string().max(64).optional() })
+export type PluginQuota = z.infer<typeof PluginQuota>
+// Every one there is a reading of; one a client cannot read (a newer core's) is left out alone.
+export const PluginQuotas = z.object({ quotas: z.array(z.unknown()).transform((quotas) => quotas.flatMap((quota) => {
+  const parsed = PluginQuota.safeParse(quota)
+  return parsed.success ? [parsed.data] : []
+})) })
 
 // What judging a reading takes, so an agent's usage and a provider's plan are judged alike.
 export type QuotaReading = Pick<AgentUsage, 'status' | 'windows' | 'updatedAt'> & {
   wallet?: UsageWallet | null
   subscription?: UsageSubscription | null
+  staleAfterMs?: number
 }
 
 export function usageReadable(kinds: ReadonlySet<string>, usage: AgentUsage): boolean {
@@ -155,12 +198,21 @@ export function usageLevel(usedPercent: number): UsageLevel {
   return usedPercent >= 60 ? 'warning' : 'normal'
 }
 
+// Tells the windows of one reading apart.
+export const usageWindowKey = ({ kind, windowMinutes, model, label }: UsageWindow): string => JSON.stringify([kind, windowMinutes, model, label ?? null])
+
 // The window closest to its cap is the one that will stall the agent first.
 export function tightestWindow(windows: readonly UsageWindow[]): UsageWindow | null {
   return windows.reduce<UsageWindow | null>(
     (tightest, window) => (!tightest || window.usedPercent > tightest.usedPercent ? window : tightest),
     null
   )
+}
+
+// The one model every window of a reading caps, null where any is shared or they cap different ones.
+export function onlyCap(windows: readonly UsageWindow[]): string | null {
+  const model = windows[0]?.model
+  return model && windows.every((window) => window.model === model) ? model : null
 }
 
 // ok: room to run · tight: close to a cap · exhausted: a cap is reached, the agent would stall
@@ -174,25 +226,31 @@ export type QuotaVerdict = { state: QuotaState; window: UsageWindow | null; stal
 export const QUOTA_STALE_MS = 30 * 60_000
 
 // `model` is any text naming the model to run (its id, label, description): a model-specific
-// window counts when that text names it, as 'Opus' names "Opus 5.5". Without one, only the
-// windows every model shares count.
+// cap counts when that text names it, as 'Opus' names "Opus 5.5". Without one, only the caps
+// every model shares count.
+export function capCounts(cap: UsageWindow['model'], model?: string | null): boolean {
+  return cap === null || (model?.toLowerCase().includes(cap.toLowerCase()) ?? false)
+}
+
+// `model`: as capCounts takes it.
 export function quotaVerdict(usage: QuotaReading | null | undefined, now: number, model?: string | null): QuotaVerdict {
   if (!usage || usage.status === 'signed-out') {
     return { state: 'unknown', window: null, stale: false }
   }
-  const named = model?.toLowerCase() ?? null
   const windows = usage.windows.filter(
     (window) =>
-      (window.model === null || (named !== null && named.includes(window.model.toLowerCase()))) &&
+      capCounts(window.model, model) &&
       // A window past its reset has started over; its percentage is from before.
       (window.resetsAt === null || window.resetsAt > now)
   )
-  const stale = usage.status === 'error' || now - usage.updatedAt > QUOTA_STALE_MS
+  const stale = usage.status === 'error' || now - usage.updatedAt > (usage.staleAfterMs ?? QUOTA_STALE_MS)
   const window = tightestWindow(windows)
   if (!window) {
-    return { state: usage.windows.length > 0 ? 'ok' : 'unknown', window: null, stale }
+    // A cap on one provider's models ('opencode-go/') tells nothing of the agent's other providers.
+    const told = usage.windows.some((each) => !each.model?.endsWith('/') || capCounts(each.model, model))
+    return { state: told ? 'ok' : 'unknown', window: null, stale }
   }
-  if (window.usedPercent >= 100) {
+  if (windowExhausted(window)) {
     return { state: 'exhausted', window, stale }
   }
   return { state: usageLevel(window.usedPercent) === 'critical' ? 'tight' : 'ok', window, stale }

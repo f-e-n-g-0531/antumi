@@ -7,12 +7,19 @@ import type { ChatModel, ProviderEndpoint, ProviderModel } from '@antumi/protoco
 export type ProviderLaunch = {
   providerId: string
   endpoint: ProviderEndpoint
+  codexWebSocket?: boolean
   models: readonly ProviderModel[]
   defaultModel: string
   smallModel: string
   // Sent on every request besides the agent's own (ModelProvider.headers).
   headers: Readonly<Record<string, string>>
   apiKey: string
+}
+
+// What a provider's models are named from: a stage's route, which keeps no key, or the provider
+// itself, always with the endpoint that agent reaches it at.
+export type ProviderModelsLaunch = Pick<ProviderLaunch, 'providerId' | 'models' | 'defaultModel'> & {
+  endpoint: Pick<ProviderEndpoint, 'wire' | 'baseUrl'>
 }
 
 // Marks a process as running on a provider, so Antumi's MCP launcher keeps the key from the

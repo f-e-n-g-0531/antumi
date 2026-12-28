@@ -1,9 +1,8 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { AgentProfile } from '@antumi/protocol'
+import { AgentProfile, DERIVED_COLOURS, DERIVED_MASCOTS, MASCOTS, PALETTE, agentAvatar, agentAvatarSvg, agentAvatarUri, rerolledAvatar } from '@antumi/protocol'
 import { AgentAvatar, MascotAvatar, ProfileAvatar } from './AgentAvatar'
-import { DERIVED_COLOURS, DERIVED_MASCOTS, MASCOTS, PALETTE, agentAvatar, agentAvatarUri, rerolledAvatar } from './agent-mascots'
+import { renderToStaticMarkup } from '../test-host'
 
 const profile = AgentProfile.parse({ id: '44444444-4444-4444-8444-444444444444', name: '审查员', agent: 'codex', archivedAt: null, createdAt: 0, updatedAt: 0 })
 const ids = Array.from({ length: 400 }, (_, n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`)
@@ -33,6 +32,31 @@ describe('an agent\'s face', () => {
   it('keeps every mascot and colour id once, as profiles store them', () => {
     expect(new Set(MASCOTS.map((each) => each.id)).size).toBe(MASCOTS.length)
     expect(new Set(PALETTE.map((each) => each.id)).size).toBe(PALETTE.length)
+  })
+
+  it('keeps saved avatar ids and gives every bot a distinct face in each colour', () => {
+    const bots = MASCOTS.slice(0, DERIVED_MASCOTS)
+    expect(bots.map((bot) => bot.id)).toEqual([
+      'mochi', 'drop', 'kitten', 'bunny', 'bear', 'penguin', 'chick', 'octopus', 'mushroom',
+      'star', 'cloud', 'flame', 'sprout', 'ghost', 'frog', 'pudding', 'robot', 'capsule'
+    ])
+    for (const color of PALETTE) {
+      const faces = bots.map((bot) => agentAvatarSvg(profile.id, { mascot: bot.id, color: color.id }))
+      expect(new Set(faces).size).toBe(bots.length)
+    }
+  })
+
+  it('has office workers after the bots, each a round face whose backdrop follows the colour', () => {
+    const people = MASCOTS.slice(DERIVED_MASCOTS)
+    expect(people.map((each) => each.id)).toContain('engineer')
+    expect(people.length).toBe(24)
+    for (const person of people) {
+      const coral = agentAvatarSvg(profile.id, { mascot: person.id, color: 'coral' })
+      expect(coral).toContain('<clipPath id="pc"><circle')
+      expect(agentAvatarSvg(profile.id, { mascot: person.id, color: 'sky' })).not.toBe(coral)
+    }
+    // Rerolling can land on one.
+    expect(rerolledAvatar(profile.id, undefined, () => 0.99).mascot).toBe(MASCOTS.at(-1)?.id)
   })
 
   it('shows the face the user rerolled, and the one its id gives for ids this client does not know', () => {
@@ -67,6 +91,7 @@ describe('an agent\'s face', () => {
     expect(renderToStaticMarkup(createElement(AgentAvatar, { id: profile.id }))).toBe(`<img class="agent-avatar" src="${agentAvatarUri(profile.id)}" alt="" draggable="false"/>`)
     const avatar = { mascot: 'ghost', color: 'lilac' }
     expect(renderToStaticMarkup(createElement(MascotAvatar, { id: profile.id, avatar }))).toContain(`src="${agentAvatarUri(profile.id, avatar)}"`)
+    expect(decodeURIComponent(agentAvatarUri(profile.id, avatar))).toContain(agentAvatarSvg(profile.id, avatar))
   })
 
   it('leaves a direct call\'s stand-in profile, saved nowhere, its agent\'s logo', () => {

@@ -1,7 +1,12 @@
 import type { GitAction } from '@antumi/protocol'
-import { openConversationDraft, useCore } from './core-store'
+import { openConversationDraft } from './core-store'
+import { useWindow } from './window-store'
 import { t } from './i18n'
-import { dockGitWithNavigation, thisPanelKind } from './panel-window-page'
+import { thisPanelKind } from './panel-window-kind'
+import { dockGitWithNavigation } from './panel-window-page'
+import { labelValue } from './text-punctuation'
+import { coreOf } from './hosts'
+import type { HostKey } from '../../shared/backend-location'
 
 // What went wrong on the Git page: the operation as git would name it, the error git gave, and the
 // files it stopped on.
@@ -62,7 +67,7 @@ export function gitProblemPrompt(problem: GitProblem, where: { directory: string
   const { operation } = problem
   const parts = [
     problem.conflicts.length > 0 ? t('GitHandoff.conflictIntro', { operation }) : t('GitHandoff.failureIntro', { operation }),
-    [`- ${t('GitHandoff.directory')}：${where.directory}`, `- ${t('GitHandoff.branch')}：${where.branch ?? t('GitInspector.detachedHead')}`, `- ${t('GitHandoff.operation')}：git ${operation}`].join('\n')
+    [`- ${labelValue(t('GitHandoff.directory'), where.directory)}`, `- ${labelValue(t('GitHandoff.branch'), where.branch ?? t('GitInspector.detachedHead'))}`, `- ${labelValue(t('GitHandoff.operation'), `git ${operation}`)}`].join('\n')
   ]
   if (problem.message) parts.push(`${t('GitHandoff.output')}\n\n\`\`\`\n${problem.message.trim()}\n\`\`\``)
   if (problem.conflicts.length > 0) {
@@ -77,8 +82,8 @@ export function gitProblemPrompt(problem: GitProblem, where: { directory: string
 
 // A new conversation in the checkout the action ran in, its first message written: the action, what
 // git said and, for conflicts, the clashing code. The user reads it over and sends it.
-export async function handGitProblemToAgent(problem: GitProblem, where: { directory: string; branch: string | null }): Promise<void> {
-  const { rpc } = useCore.getState()
+export async function handGitProblemToAgent(host: HostKey, problem: GitProblem, where: { directory: string; branch: string | null }): Promise<void> {
+  const { rpc } = coreOf(host).getState()
   const excerpts: ConflictExcerpt[] = []
   let budget = TOTAL_LINES
   for (const file of problem.conflicts) {
@@ -92,9 +97,9 @@ export async function handGitProblemToAgent(problem: GitProblem, where: { direct
   }
   const text = gitProblemPrompt(problem, where, excerpts)
   if (thisPanelKind() === 'git') {
-    dockGitWithNavigation({ type: 'conversation-draft', project: where.directory, text })
+    dockGitWithNavigation(host, { type: 'conversation-draft', project: where.directory, text })
     return
   }
-  openConversationDraft([where.directory])
-  useCore.setState({ conversationDraftCarry: { text, projects: [where.directory], agent: null, model: null } })
+  openConversationDraft(host, [where.directory])
+  useWindow.setState({ conversationDraftCarry: { text, projects: [where.directory], agent: null, model: null } })
 }

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileCandidates, fileReference, isImagePath, linkTarget, previewUrl } from './file-links'
+
+afterEach(() => vi.unstubAllGlobals())
 
 describe('fileReference', () => {
   it('reads Windows paths and filenames containing spaces or Unicode', () => {
@@ -12,6 +14,10 @@ describe('fileReference', () => {
     expect(fileReference('greet.js')).toEqual({ path: 'greet.js', line: null })
     expect(fileReference('../api/ping.js')).toEqual({ path: '../api/ping.js', line: null })
     expect(fileReference('/etc/hosts')).toEqual({ path: '/etc/hosts', line: null })
+  })
+
+  it('reads a document by its bare name', () => {
+    for (const name of ['report.docx', '季度 报表.xlsx', 'out/slides.PPTX', 'paper.pdf', 'rows.csv', 'old.doc', 'old.xls', 'macro.xlsm', 'old.ppt']) expect(fileReference(name)).toEqual({ path: name, line: null })
   })
 
   it('leaves code that only looks a little like a path alone', () => {
@@ -50,12 +56,14 @@ describe('linkTarget', () => {
     expect(linkTarget('file:///Users/me/My%20Shots/a.png')).toEqual({ kind: 'file', path: '/Users/me/My Shots/a.png', line: null })
     expect(linkTarget('src/app.ts:42')).toEqual({ kind: 'file', path: 'src/app.ts', line: 42 })
     expect(linkTarget('app.ts:42:7')).toEqual({ kind: 'file', path: 'app.ts', line: 42 })
+    expect(linkTarget('Dockerfile:12')).toEqual({ kind: 'file', path: 'Dockerfile', line: 12 })
     expect(linkTarget('/repo/src/app.ts#L10-L20')).toEqual({ kind: 'file', path: '/repo/src/app.ts', line: 10 })
     expect(linkTarget('C:/repo/a.ts')).toEqual({ kind: 'file', path: 'C:/repo/a.ts', line: null })
+    expect(linkTarget('C:%5Crepo%5Ca.ts')).toEqual({ kind: 'file', path: 'C:\\repo\\a.ts', line: null })
   })
 
   it('leaves anchors and other schemes alone, but opens a note in Obsidian', () => {
-    for (const href of ['#usage', 'mailto:me@example.com', 'vscode://file/a.ts', 'javascript:alert(1)']) {
+    for (const href of ['#usage', 'mailto:me@example.com', 'mailto:123', 'tel:12345', 'vscode://file/a.ts', 'javascript:alert(1)', 'javascript:123', 'data:123', 'vbscript:1', 'java\tscript:alert(1)']) {
       expect(linkTarget(href)).toBeNull()
     }
     expect(linkTarget('obsidian://open?vault=notes&file=Daily%2F2026-10-13')).toEqual({ kind: 'app', href: 'obsidian://open?vault=notes&file=Daily%2F2026-10-13' })
@@ -71,7 +79,18 @@ describe('images', () => {
   })
 
   it('escapes each part of the path for the preview protocol', () => {
-    expect(previewUrl('/Users/me/My Shots/#1.png')).toBe('antumi-preview://file/Users/me/My%20Shots/%231.png')
-    expect(previewUrl('C:\\Users\\me\\My Shots\\#1.png')).toBe('antumi-preview://file/C:/Users/me/My%20Shots/%231.png')
+    expect(previewUrl('local', '/Users/me/My Shots/#1.png')).toBe('antumi-preview://local/Users/me/My%20Shots/%231.png')
+    expect(previewUrl('local', 'C:\\Users\\me\\My Shots\\#1.png')).toBe('antumi-preview://local/C:/Users/me/My%20Shots/%231.png')
+  })
+
+  it('names the host a picture is on, whatever the path says', () => {
+    expect(previewUrl('ssh:dev@box', '/repo/a.png')).toBe('antumi-preview://ssh.x64657640626f78/repo/a.png')
+    expect(previewUrl('ssh:dev@box', 'antumi-preview://local/etc/a.png')).toMatch(/^antumi-preview:\/\/ssh\.x64657640626f78\//)
+    expect(previewUrl('ssh:dev@box', '61/a.png')).toBe('antumi-preview://ssh.x64657640626f78/61/a.png')
+  })
+
+  it('reads through the web gateway in a browser', () => {
+    vi.stubGlobal('window', { antumi: { web: { fileUrl: (path: string) => `/files/key${path}` } } })
+    expect(previewUrl('local', '/Users/me/My Shots/#1.png')).toBe('/files/key/Users/me/My%20Shots/%231.png')
   })
 })

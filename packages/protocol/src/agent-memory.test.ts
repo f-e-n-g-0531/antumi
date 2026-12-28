@@ -12,6 +12,9 @@ describe('an agent\'s memory', () => {
   it('reads an origin or a status a newer core added as the least trusted, and as not in use', () => {
     expect(AgentMemory.parse({ ...memory, origin: 'reviewer', status: 'archived' })).toMatchObject({ origin: 'agent', status: 'pending' })
     expect(MemoryWrite.parse({ memory, outcome: 'merged' }).outcome).toBe('saved')
+    expect(MemoryWrite.parse({ memory, outcome: 'saved', usage: { used: 6, capacity: MAX_PROJECT_MEMORY_CHARS, pending: 2 } }).usage)
+      .toEqual({ used: 6, capacity: MAX_PROJECT_MEMORY_CHARS, pending: 2 })
+    expect(MemoryWrite.parse({ memory, outcome: 'saved' }).usage).toBeUndefined()
   })
 
   it('says which entry a waiting one is to replace, and reads one that says nothing as replacing none', () => {
@@ -76,18 +79,20 @@ describe('an agent\'s memory', () => {
 })
 
 describe('agentMemories.*', () => {
-  const methods = ['list', 'save', 'remove', 'accept', 'clear', 'configure', 'scope', 'remember', 'forget', 'note', 'readHistory'].map((name) => `agentMemories.${name}`)
+  const methods = ['list', 'save', 'remove', 'accept', 'clear', 'configure', 'scope', 'remember', 'forget', 'note', 'readHistory', 'history', 'undo', 'clearHistory', 'pending'].map((name) => `agentMemories.${name}`)
 
-  it('is a feature of its own, kept off phones', () => {
+  const onPhones: readonly string[] = ['agentMemories.list', 'agentMemories.pending', 'agentMemories.accept', 'agentMemories.remove']
+  it('is a feature of its own, all but the few a phone settles entries with kept off phones', () => {
     expect(CORE_FEATURES).toContain('agent-memory')
     for (const method of methods) {
       expect(isRpcMethod(method), method).toBe(true)
-      expect(Object.hasOwn(MOBILE_METHODS, method), method).toBe(false)
+      expect(Object.hasOwn(MOBILE_METHODS, method), method).toBe(onPhones.includes(method))
     }
     // Every one of them, so that one added later is not left out of this by its name.
     expect(Object.keys(rpcSchemas).filter((method) => method.startsWith('agentMemories.')).sort()).toEqual([...methods].sort())
-    expect(MOBILE_NOTIFICATIONS.has('agentMemories.changed')).toBe(false)
+    expect(MOBILE_NOTIFICATIONS.has('agentMemories.changed')).toBe(true)
     expect(rpcNotificationSchemas['agentMemories.changed'].parse({ profileId: memory.profileId })).toEqual({ profileId: memory.profileId })
+    expect(rpcNotificationSchemas['agentMemories.changed'].parse({ profileId: memory.profileId, pending: 0 })).toEqual({ profileId: memory.profileId, pending: 0 })
   })
 
   it('takes the user\'s entry for everywhere or for a project, and an agent\'s for its conversation', () => {

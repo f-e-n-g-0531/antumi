@@ -1,3 +1,5 @@
+import { PullRequestNote } from './pull-request-note'
+import { RoutineRunNote } from './routine-run-note'
 import { WorkFailureReason } from './work-failure'
 import { AgentProxySettings } from './agent-proxy'
 import { z } from 'zod'
@@ -9,18 +11,24 @@ import { KnowledgeBase } from './knowledge'
 import { ProjectColors } from './project-color'
 import { RESERVED_MCP_SERVER_NAME } from './mcp'
 import { ModelMetering, SmallModelCost } from './model-cost'
+import { PluginViewShown } from './plugin-views'
+import { PluginRemark } from './plugin-before-tool'
 
 // idle: the agent waits for a message · running: a turn is under way · awaiting: the turn waits
 // on the user to approve or answer something
 export const ChatTurnActivity = z.enum(['idle', 'running', 'awaiting'])
 export type ChatTurnActivity = z.infer<typeof ChatTurnActivity>
 
+// A reply without a prompt has no turn ref. Its chat item id also keys its search record.
+export const BACKGROUND_ASSISTANT_PREFIX = 'background:assistant:'
+
 // Antumi's names for how freely an agent may act; each agent maps them onto its own settings and
 // offers the ones it has. Cursor maps ask to Agent, plan to Plan and readOnly to native Ask;
 // these names do not imply an OS sandbox. Others: ask: confirm each call · acceptEdits: file edits go through (Codex:
 // on-request) · plan: read and plan only · auto: the agent's own judgement · readOnly: a read-only
 // sandbox · bypass: nothing asked, nothing sandboxed.
-export const CHAT_PERMISSION_MODES = ['ask', 'acceptEdits', 'plan', 'auto', 'readOnly', 'bypass'] as const
+export const COMMON_PERMISSION_MODES = ['ask', 'acceptEdits', 'plan', 'auto', 'readOnly', 'bypass'] as const
+export const CHAT_PERMISSION_MODES = [...COMMON_PERMISSION_MODES, 'dontAsk', 'fullAccess', 'workspace-write', 'read-only', 'danger-full-access'] as const
 export const ChatPermissionMode = z.enum(CHAT_PERMISSION_MODES)
 export type ChatPermissionMode = z.infer<typeof ChatPermissionMode>
 
@@ -36,6 +44,16 @@ export type UnattendedMode = z.infer<typeof UnattendedMode>
 export const TitleNaming = z.enum(['off', 'first', 'latest'])
 export type TitleNaming = z.infer<typeof TitleNaming>
 
+export const AgentDefaultModel = z.object({ model: z.string().trim().min(1).max(200), effort: z.string().trim().min(1).max(40).optional() })
+export type AgentDefaultModel = z.infer<typeof AgentDefaultModel>
+
+// Default model and effort new conversations, delegations and tasks start on when none is picked
+// explicitly and no provider is used. Any key is taken and kinds this build does not know are
+// dropped, so a core or saved file with agents added later never makes settings unreadable.
+export const AgentDefaultModels = z.record(z.string(), z.unknown())
+  .transform((models) => Object.fromEntries(Object.entries(models).filter(([kind]) => isAgentKind(kind))))
+  .pipe(z.partialRecord(AgentKind, AgentDefaultModel.nullable()))
+
 // How chats run on this machine, whichever window asks; core keeps them.
 // How many processes of one agent may run at once where the user set no limit for it.
 export const DEFAULT_AGENT_CONCURRENCY = 6
@@ -46,12 +64,34 @@ export const AgentConcurrency = z.record(z.string(), z.unknown())
   .transform((limits) => Object.fromEntries(Object.entries(limits).filter(([kind]) => isAgentKind(kind))))
   .pipe(z.partialRecord(AgentKind, z.number().int().min(1).max(50)))
 
-// promptSuggestions: after each turn the agent predicts the user's next message (Claude Code only).
+// Per-agent startup timeout in seconds, only those the user set: a kind left out keeps its adapter's
+// default. Null clears a setting through a partial update. Any key is taken and kinds this build
+// does not know are dropped, so a core with agents added later never makes settings unreadable.
+export const AGENT_START_TIMEOUT_MIN = 10
+export const AGENT_START_TIMEOUT_MAX = 3600
+export const AgentStartTimeoutSeconds = z.number().int().min(AGENT_START_TIMEOUT_MIN).max(AGENT_START_TIMEOUT_MAX)
+export const AgentStartTimeouts = z.record(z.string(), z.unknown())
+  .transform((timeouts) => Object.fromEntries(Object.entries(timeouts).filter(([kind]) => isAgentKind(kind))))
+  .pipe(z.partialRecord(AgentKind, AgentStartTimeoutSeconds.nullable()))
+
+// ChatSettings.disabledAgents as a phone is told it: kinds its build does not know are dropped, so a
+// computer with agents added later never makes its chat defaults unreadable.
+export const DisabledAgents = z.array(z.string()).transform((agents) => agents.filter(isAgentKind))
+
+// promptSuggestionsByAgent: after each turn the agent predicts the user's next message (Claude Code and
+// Codex); promptSuggestions mirrors Claude Code's, for clients released before it was per agent.
 // unattendedMode: see UnattendedMode; always bypass from a core that no longer keeps runs careful,
 // and left out by older cores.
+export const CLAUDE_AUTO_COMPACT_MIN = 100_000
+export const CLAUDE_AUTO_COMPACT_MAX = 10_000_000
+export const CODEX_CONTEXT_MIN = 50_000
+export const CODEX_CONTEXT_MAX = 10_000_000
+
 export const ChatSettings = z.object({
   agentProxy: AgentProxySettings.optional(),
   promptSuggestions: z.boolean(),
+  // Whether Antumi's built-in help skill is given to agents from their next start.
+  productHelpEnabled: z.boolean().optional(),
   // Automatic titles after the first successful round, or after each round. Older cores omit it.
   titleNaming: TitleNaming.optional(),
   // Desktop's lightweight model choices, mirrored for background title requests without a window.
@@ -63,45 +103,75 @@ export const ChatSettings = z.object({
   // The permission mode new ordinary conversations start in when the chosen agent supports it;
   // null keeps each agent's existing default rule. Nullable so a client can clear it through a
   // partial update. Older cores omit it.
-  defaultPermissionMode: ChatPermissionMode.nullable().optional(),
+  defaultPermissionMode: z.enum(COMMON_PERMISSION_MODES).nullable().optional(),
   // The backend new conversations of an agent with several run on, or auto (agent-backend.ts).
   // Older cores omit it.
   agentBackends: z.partialRecord(AgentKind, z.string().trim().min(1).max(40)).optional(),
+  // Default model and effort new conversations, delegations and tasks of an external agent start
+  // on when none is picked explicitly and no provider is used; null clears a choice through a
+  // partial update. Older cores omit it.
+  agentDefaultModels: AgentDefaultModels.optional(),
   // Applies to live agent processes, including one awaiting the user's approval. Older cores
   // omit both limits, and send every agent's limit; this one only those the user changed.
   maxConcurrentAgents: z.number().int().min(1).max(50).optional(),
   agentConcurrency: AgentConcurrency.optional(),
+  // How long an agent's start may take, by agent, in seconds; unset keeps its adapter's default.
+  // Null clears a setting through a partial update. Older cores omit it.
+  agentStartTimeoutSeconds: AgentStartTimeouts.optional(),
   // Whether core records the raw traffic with chat agents (see WireEntry); older cores omit it.
   wireLog: z.boolean().optional(),
+  // For conversations using Claude Code's local configuration. Null leaves the CLI in charge.
+  claudeAutoCompactWindow: z.number().int().min(CLAUDE_AUTO_COMPACT_MIN).max(CLAUDE_AUTO_COMPACT_MAX).nullable().optional(),
+  // Codex's model_context_window and model_auto_compact_token_limit, for conversations on no
+  // provider. Codex holds the window to the model's largest, and the limit to 90% of the window.
+  // Null leaves the user's config.toml in charge. Older cores omit both.
+  codexContextWindow: z.number().int().min(CODEX_CONTEXT_MIN).max(CODEX_CONTEXT_MAX).nullable().optional(),
+  codexAutoCompactLimit: z.number().int().min(CODEX_CONTEXT_MIN).max(CODEX_CONTEXT_MAX).nullable().optional(),
   // Whether an agent that can may drive the user's own browser, signed in as they are (Claude Code
   // through Claude in Chrome), from its next start. Older cores omit it.
   userBrowser: z.boolean().optional(),
   // Whether agents get the tools that read the user's conversations, tasks and group chats in
   // Antumi (see HISTORY_TOOLS), from their next start. Older cores omit it.
   readHistory: z.boolean().optional(),
+  // The original Codex setting, mirrored for clients released before per-agent settings.
+  isolatedHistory: z.boolean().optional(),
+  isolatedHistoryByAgent: z.record(z.string(), z.boolean()).optional(),
+  promptSuggestionsByAgent: z.record(z.string(), z.boolean()).optional(),
   // Whether agents note down what is left for the user as the conversation's to-dos (TODO_TOOLS),
   // from their next start, and clients show them. Older cores omit it.
   userTodos: z.boolean().optional(),
+  // Which groups of Antumi's tools agents get, from their next start, by AntumiToolGroup; a group left
+  // out takes its default (antumiToolsOn). Keyed by any string so a client reads a group it does not
+  // know of. Older cores omit it, and serve every group.
+  antumiTools: z.record(z.string(), z.boolean()).optional(),
   // The user's local knowledge base, given to agents from their next start; null is none. Nullable so a
   // client can clear it through a partial update. Older cores omit it.
   knowledgeBase: KnowledgeBase.nullable().optional(),
   // Free conversations idle this many days are archived; null is off, the default. Nullable so a
   // client can turn it off through a partial update. Older cores omit it.
   autoArchiveDays: z.number().int().min(1).max(365).nullable().optional(),
-  // The worktrees of archived and deleted conversations, and of deleted tasks, are cleaned this many
-  // days on when they provably hold nothing: no change, no commit only they hold, no ignored file
-  // setup would not make again. Branches stay. null is off. Older cores omit it.
+  // The worktrees of archived and deleted conversations, of deleted tasks, and of finished tasks and
+  // delegations whose work is merged, are cleaned this many days on when they provably hold nothing:
+  // no change, no commit only they hold, no ignored file setup would not make again. Branches stay. null is off. Older cores omit it.
   worktreeCleanDays: z.number().int().min(1).max(365).nullable().optional(),
   // The folder new worktrees are laid out under; null is the default under Antumi's home
   // (system.hello's worktreesDefault). Ones laid out before a change stay where they are. Nullable
   // so a client can go back to the default through a partial update. Older cores omit it.
   worktreeRoot: z.string().trim().min(1).max(4096).nullable().optional(),
-  // Whether core asks limitreset.net, hourly, about the resets agents' services announce for
+  // Per-project folders new worktrees are laid out under, by project path, as canonical absolute
+  // paths; a project listed here takes precedence over worktreeRoot. Clients send the whole map;
+  // a project left out goes back to worktreeRoot. Older cores omit it.
+  projectWorktreeRoots: z.record(z.string(), z.string().trim().min(1).max(4096)).optional(),
+  // Whether core asks community trackers, hourly, about the resets agents' services announce for
   // everyone (AgentUsage.globalResets). Older cores omit it.
   resetAnnouncements: z.boolean().optional(),
+  // Claim the desktop login reward once per service day, only by request.
+  raccoonLoginPoints: z.boolean().optional(),
   // The agents the user turned off on the desktop, mirrored so that core delegates to none of them.
   // Older cores omit it.
   disabledAgents: z.array(AgentKind).optional(),
+  // Only the user can opt MCP delegations into choosing a speed tier.
+  allowAgentFast: z.boolean().optional(),
   // Whether core accepts a task on the user's behalf once every pull request of its branches is
   // merged (checkAcceptOnMerge). Off by default. Older cores omit it.
   pullRequestAutoAccept: z.boolean().optional(),
@@ -110,7 +180,9 @@ export const ChatSettings = z.object({
   projectColors: ProjectColors.optional(),
   // Whether Antumi injects user-defined unified coding rules into eligible conversations and tasks.
   // Off by default so turning nothing on incurs zero UI or prompt overhead. Older cores omit it.
-  codingRulesEnabled: z.boolean().optional()
+  codingRulesEnabled: z.boolean().optional(),
+  // Plugin authors: load a plugin from a directory in place (plugins.installDev). Off by default.
+  pluginDeveloperMode: z.boolean().optional()
 })
 export type ChatSettings = z.infer<typeof ChatSettings>
 
@@ -169,7 +241,8 @@ export const TaskLaunchOptions = z.object({
 })
 export type TaskLaunchOptions = z.infer<typeof TaskLaunchOptions>
 
-export const CHAT_OPTIONS = ['permissionMode', 'model', 'effort'] as const
+// serviceTier: the speed tier (Codex's tiers, Claude Code's fast mode), where core declares chat-service-tier.
+export const CHAT_OPTIONS = ['permissionMode', 'model', 'effort', 'serviceTier'] as const
 export const ChatOption = z.enum(CHAT_OPTIONS)
 export type ChatOption = z.infer<typeof ChatOption>
 
@@ -181,6 +254,9 @@ export const ChatTodo = z.object({
 })
 export type ChatTodo = z.infer<typeof ChatTodo>
 
+export const ChatServiceTierId = z.string().trim().min(1).max(100)
+export const ChatServiceTier = z.object({ id: ChatServiceTierId, name: z.string(), description: z.string() })
+
 export const ChatModel = z.object({
   id: z.string(),
   label: z.string(),
@@ -188,6 +264,9 @@ export const ChatModel = z.object({
   // The reasoning efforts it takes, in the agent's own words; empty when it takes none.
   efforts: z.array(z.string()),
   isDefault: z.boolean(),
+  // The speed tiers it runs at besides Standard: Codex's advertised ones, Claude Code's fast mode.
+  // An empty list means Standard is the only choice.
+  serviceTiers: z.array(ChatServiceTier).optional(),
   // What it takes at once, in tokens, where the agent tells. Older cores leave it out.
   contextWindow: z.number().int().positive().nullable().optional(),
   // What running it costs, in the agent's own words (CodeArts' `0.12x`), not a price per token.
@@ -200,6 +279,18 @@ export const ChatModel = z.object({
   unlisted: z.boolean().optional()
 })
 export type ChatModel = z.infer<typeof ChatModel>
+
+// Whether a model runs at a speed tier: one it lists, or Standard ('default') on one that lists any.
+export function offersServiceTier(model: Pick<ChatModel, 'serviceTiers'> | undefined, tier: string): boolean {
+  return Boolean(model?.serviceTiers && (tier === 'default' || model.serviceTiers.some((each) => each.id === tier)))
+}
+
+// The tier a choice keeps on switching to a model: as it was where the model offers it, Standard
+// where the model lists others, none where it lists none.
+export function keptServiceTier(model: Pick<ChatModel, 'serviceTiers'> | undefined, tier: string | undefined): string | undefined {
+  if (!tier || !model?.serviceTiers) return undefined
+  return offersServiceTier(model, tier) ? tier : 'default'
+}
 
 // A slash command the agent offers: the composer sends it as the text `/name args`, and the
 // driver passes it on in whatever form its agent takes.
@@ -217,9 +308,38 @@ export const ChatCommand = z.object({
 })
 export type ChatCommand = z.infer<typeof ChatCommand>
 
+// Where a model catalog came from:
+// - probe: a live CLI/API catalog probe
+// - provider: a configured model provider's model list
+// - stage: reused from a historical or running conversation stage
+// - cache: a cached fallback kept when a live probe failed or could not refresh
+export const ChatCatalogSource = z.enum(['probe', 'provider', 'stage', 'cache'])
+export type ChatCatalogSource = z.infer<typeof ChatCatalogSource>
+
+// How long a provably complete live probe stays fresh enough to treat an unlisted model as retired.
+export const CHAT_CATALOG_FRESH_MS = 5 * 60_000
+
 // What an agent offers a chat before one starts: the models it lists, its default among them.
-export const ChatCatalog = z.object({ models: z.array(ChatModel) })
+// source, complete and observedAt indicate whether the list came from a fresh, provably complete
+// source; older cores leave them out.
+export const ChatCatalog = z.object({
+  models: z.array(ChatModel),
+  source: ChatCatalogSource.optional(),
+  complete: z.boolean().optional(),
+  observedAt: z.number().int().nonnegative().optional()
+})
 export type ChatCatalog = z.infer<typeof ChatCatalog>
+
+// True only when the catalog is a fresh, provably complete list of currently available models
+// (a configured provider list, or a fresh live probe marked complete). Stage-reused, cached,
+// stale, incomplete, or unproven (metadata-free) catalogs return false so an unlisted model is
+// never mistakenly treated as retired and silently switched.
+export function isAuthoritativeCatalog(catalog: ChatCatalog | null | undefined, now = Date.now()): boolean {
+  if (!catalog || catalog.models.length === 0 || catalog.complete !== true) return false
+  if (catalog.source === 'provider') return true
+  if (catalog.source !== 'probe') return false
+  return catalog.observedAt !== undefined && now - catalog.observedAt <= CHAT_CATALOG_FRESH_MS
+}
 
 // How much of the model's context the conversation fills, in tokens; window is null until known.
 export const ChatContextUse = z.object({ used: z.number(), window: z.number().nullable() })
@@ -266,6 +386,8 @@ export type UsageLimitStatus = (typeof USAGE_LIMIT_STATUSES)[number]
 // Every item has a stable id; a newer revision of it replaces the one the client holds.
 const Base = z.object({ id: z.string(), stageId: z.string(), revision: z.number().int(), at: z.number() })
 
+export const ChatModelSettings = z.object({ model: z.string().nullable(), effort: z.string().nullable() })
+
 export const ChatModelRequest = z.object({
   // Epoch ms when the model request was sent; null when unknown.
   startedAt: z.number().nullable(),
@@ -273,15 +395,24 @@ export const ChatModelRequest = z.object({
   firstTextAt: z.number().nullable(),
   // Epoch ms when visible assistant body text finished streaming; null when not observed.
   streamEndedAt: z.number().nullable(),
+  // The span this request spent writing, thinking and tool input alike: from its first output to its
+  // last. Waiting on its first token is not in it. Omitted where unobserved, and by older cores.
+  generationMs: z.number().int().nonnegative().optional().catch(undefined),
   // Visible-text output tokens for this request; null when unavailable or inseparable from tool/thinking tokens.
-  outputTokens: z.number().int().nonnegative().nullable()
+  outputTokens: z.number().int().nonnegative().nullable(),
+  // The agent's output usage for this request, which may include tool calls or reasoning.
+  reportedOutputTokens: z.number().int().nonnegative().optional().catch(undefined),
+  tpsUnavailable: z.enum(['tool-only', 'mixed-with-tools', 'no-text-stream', 'no-stream-duration', 'no-text-tokens']).optional().catch(undefined)
 })
 export type ChatModelRequest = z.infer<typeof ChatModelRequest>
 
 export const ChatItem = z.discriminatedUnion('kind', [
   // steer: sent into a running turn rather than starting one; the agent took it mid-way.
-  Base.extend({ kind: z.literal('user'), text: z.string(), images: z.array(ChatImage).default([]), steer: z.boolean().optional(), references: z.array(ChatReference).optional(), delivery: z.enum(['submitted', 'undelivered']).optional() }),
-  Base.extend({ kind: z.literal('assistant'), text: z.string(), streaming: z.boolean() }),
+  // plugin: the plugin that sent it (a plugin's id), added as core hands it out; absent for the user's own.
+  Base.extend({ kind: z.literal('user'), text: z.string(), images: z.array(ChatImage).default([]), steer: z.boolean().optional(), references: z.array(ChatReference).optional(), delivery: z.enum(['submitted', 'undelivered']).optional(), plugin: z.string().max(120).optional() }),
+  // quiet: the last reply of a turn nobody waited on, which only says there is nothing to say
+  // (quiet-reply.ts): shown as a line saying so. Older cores leave it out.
+  Base.extend({ kind: z.literal('assistant'), text: z.string(), streaming: z.boolean(), quiet: z.boolean().optional() }),
   Base.extend({ kind: z.literal('reasoning'), text: z.string(), streaming: z.boolean() }),
   Base.extend({
     kind: z.literal('tool'),
@@ -313,6 +444,8 @@ export const ChatItem = z.discriminatedUnion('kind', [
     // limit, or background work the user stopped. Older cores leave it out.
     stopReason: z.enum(['timeLimit', 'user']).optional().catch(undefined),
     diffs: z.array(ChatDiff).default([]),
+    // The model a subagent runs on, as its agent reports it. Older cores leave it out.
+    model: z.string().optional(),
     // What a subagent did, once it reports back: its calls, tokens and time. Older cores leave it out.
     metrics: z.object({ tools: z.number(), tokens: z.number(), durationMs: z.number() }).nullable().optional(),
     // Images the call returned (a browser screenshot), from core's attachment store. Older cores leave it out.
@@ -343,7 +476,11 @@ export const ChatItem = z.discriminatedUnion('kind', [
     // A plan carried out: the permission mode it was carried out in. Older cores leave it out.
     mode: ChatPermissionMode.nullable().catch(null).optional(),
     // A native plan review may resume in only some of the stage's permission modes.
-    runModes: z.array(ChatPermissionMode).optional()
+    runModes: z.array(ChatPermissionMode).optional(),
+    // Denied by a plugin and not by the user (feature plugin-before-tool); what plugins noted for
+    // the user on it.
+    refusedBy: PluginRemark.optional().catch(undefined),
+    notes: z.array(PluginRemark).optional().catch(undefined)
   }),
   Base.extend({
     kind: z.literal('question'),
@@ -355,11 +492,20 @@ export const ChatItem = z.discriminatedUnion('kind', [
     // Asked in passing (Codex's async questions): the agent works on, and the answer reaches it as
     // a message. Answered with null answers when the user wrote something else instead. Older cores
     // leave it out.
-    async: z.boolean().optional()
+    async: z.boolean().optional(),
+    // Of a question left with ask_user (user-question.ts), which older cores never have: what the
+    // agent was doing and why it asked; and how one with no answer ended, other than by the user
+    // writing something else.
+    context: z.string().optional(),
+    closed: z.enum(['dismissed', 'superseded', 'closed']).optional().catch(undefined),
+    // Of one that is a proposal: what the user would make, and what came of it (proposalOf).
+    proposal: z.unknown().optional()
   }),
   Base.extend({
     kind: z.literal('turn'),
     state: ChatTurnState.catch('completed'),
+    // The stage's model and effort when the turn ended, where the agent reported them.
+    modelSettings: ChatModelSettings.optional(),
     failureReason: WorkFailureReason.optional().catch(undefined),
     error: z.string().nullable(),
     durationMs: z.number().nullable(),
@@ -394,13 +540,20 @@ export const ChatItem = z.discriminatedUnion('kind', [
       // The turn is still running, silent: retrying stops it first.
       stop: z.boolean().optional(),
       sync: z.boolean().optional()
-    }).nullable().optional()
+    }).nullable().optional(),
+    // How a routine's run came out, put into the home conversation of the agent it ran as (feature
+    // routine-home-notes). text says the same, for a client that reads no more of it.
+    routineRun: RoutineRunNote.optional().catch(undefined),
+    // What happened on a pull request core watches for the agent (feature pull-request-watch); text
+    // says the same.
+    pullRequest: PullRequestNote.optional().catch(undefined)
   }),
   // The turn before it (turn:<ref> for limit:<ref>) failed because the account's usage limit was
   // reached. The agent's words come from the stage; what is done about it is core's, kept apart.
   Base.extend({
     kind: z.literal('usageLimit'),
     message: z.string().nullable(),
+    rateLimited: z.boolean().optional(),
     // When the limit lifts, as the agent said or core's usage reading tells; null when neither can.
     resetsAt: z.number().nullable(),
     // Whether core sends the continue message itself once the limit lifts.
@@ -421,6 +574,10 @@ export const ChatItem = z.discriminatedUnion('kind', [
   }),
   // A turn's checklist as it last stood, where the turn first touched it.
   Base.extend({ kind: z.literal('todos'), todos: z.array(ChatTodo) }),
+  // A card a plugin put in the conversation (chat.card, feature plugin-chat-cards): shown to the
+  // user, never part of what the agent is sent. Core sends it as it is only to a client reading
+  // PLUGIN_CHAT_CARDS_READ; any other gets, under the same id, an info notice of fallback.
+  Base.extend({ kind: z.literal('pluginCard'), plugin: z.string().max(120), view: PluginViewShown, fallback: z.string() }),
   // The stage as it stands now, one per stage and not part of the conversation's flow: the
   // composer reads it for the options it offers and the progress it shows.
   Base.extend({
@@ -432,6 +589,9 @@ export const ChatItem = z.discriminatedUnion('kind', [
     billingModel: z.string().nullable().optional(),
     models: z.array(ChatModel),
     effort: z.string().nullable(),
+    // The speed tier it runs at ('default' is Standard), where its model lists tiers; older cores
+    // leave it out.
+    serviceTier: z.string().nullable().optional(),
     context: ChatContextUse.nullable(),
     todos: z.array(ChatTodo),
     // What the agent says it is doing right now.

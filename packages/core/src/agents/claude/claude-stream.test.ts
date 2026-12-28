@@ -122,6 +122,32 @@ describe('ClaudeStream', () => {
     expect(ofKind(driver.items.list(), 'state')[0]).toMatchObject({ activity: null })
   })
 
+  it('names the model each subagent runs on, while it works and after, the same when rebuilt from its log', () => {
+    const at = 1_790_000_000_000
+    const call = (id: string) => ({ type: 'tool_use', id, name: 'Agent', input: { subagent_type: 'web-fetch', description: 'Read docs', prompt: 'p' } })
+    const answered = (id: string, result: Record<string, unknown>) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: 'ok' }] }] }, tool_use_result: result })
+    const spoke = (id: string, model: string) => ({ type: 'assistant', parent_tool_use_id: id, message: { id: `s-${id}-${model}`, model, content: [{ type: 'text', text: 'reading' }] } })
+    const started = [
+      { type: 'system', subtype: 'init', session_id: 's-1', model: 'claude-opus-5-6' },
+      { type: 'assistant', message: { id: 'm1', content: [call('back'), call('front')] } },
+      answered('back', { isAsync: true, status: 'async_launched', resolvedModel: 'claude-haiku-5-5' }),
+      // A stand-in the CLI wrote itself names no model.
+      spoke('front', '<synthetic>'),
+      spoke('front', 'claude-sonnet-5-6')
+    ]
+    const frames = [...started, answered('front', { status: 'completed', resolvedModel: 'claude-sonnet-5-6', totalToolUseCount: 1, totalTokens: 10, totalDurationMs: 100 })]
+    const driver = new ClaudeStream('stage-1', OPTIONS)
+    const apply = (frame: unknown) => driver.apply({ dir: 'in', at, frame })
+    const models = (from: ClaudeStream) => ofKind(from.items.list(), 'tool').map((tool) => [tool.status, tool.model])
+
+    started.forEach(apply)
+    expect(models(driver)).toEqual([['running', 'claude-haiku-5-5'], ['running', 'claude-sonnet-5-6']])
+    frames.slice(started.length).forEach(apply)
+    expect(models(driver)).toEqual([['running', 'claude-haiku-5-5'], ['done', 'claude-sonnet-5-6']])
+    const logged = frames.flatMap((frame) => { const kept = driver.logged(frame); return kept ? [{ dir: 'in' as const, at, frame: kept }] : [] })
+    expect(models(replay(logged))).toEqual(models(driver))
+  })
+
   it('settles a background subagent from the result\'s count when no hand-back frame comes', () => {
     const at = 1_790_000_000_000
     const records: ChatRecord[] = [
@@ -607,6 +633,156 @@ describe('ClaudeStream options', () => {
   })
 })
 
+describe('ClaudeStream fast mode', () => {
+  const at = 1
+  // As Claude Code 2.1.340 answers initialize: fast mode on Opus and the default, not on Sonnet.
+  const models = [
+    { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default (recommended)', supportedEffortLevels: ['high'], supportsFastMode: true },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['high'], supportsFastMode: true },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ['high'] }
+  ]
+  type Report = { fast_mode_state: string; fast_mode_disabled_reason?: string }
+  const OPT_IN: Report = { fast_mode_state: 'off', fast_mode_disabled_reason: 'sdk_opt_in_required' }
+  const ALLOWED: Report = { fast_mode_state: 'on' }
+  const NO_CREDITS: Report = { fast_mode_state: 'off', fast_mode_disabled_reason: 'extra_usage_disabled' }
+  const live = new ClaudeStream('stage-1', OPTIONS)
+  // An answer as the log keeps it, so each case also holds when a restart replays the log.
+  const answer = (driver: ClaudeStream, requestId: string, response: object = {}) =>
+    driver.apply({ dir: 'in', at, frame: live.logged({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } }) })
+  const fastFrames = (driver: ClaudeStream) => driver.due().filter((frame) => JSON.stringify(frame).includes('fast'))
+  const send = (driver: ClaudeStream, frames: unknown[]) => frames.forEach((frame) => driver.apply({ dir: 'out', at, frame }))
+  // Started, initialize answered with `first`; where the start then checks, the check answered with `checked`.
+  const started = (options: ChatStageOptions = OPTIONS, first: Report = OPT_IN, checked: Report = ALLOWED) => {
+    const driver = new ClaudeStream('stage-1', options)
+    send(driver, driver.due())
+    answer(driver, 'antumi-init', { models, ...first, account: { email: 'someone@example.com' } })
+    const check = fastFrames(driver)
+    if (JSON.stringify(check).includes('antumi-fast-opt-in')) {
+      expect(check).toEqual([
+        { type: 'control_request', request_id: 'antumi-fast-opt-in', request: { subtype: 'apply_flag_settings', settings: { fastMode: true } } },
+        { type: 'control_request', request_id: 'antumi-fast-check-1', request: { subtype: 'initialize' } }
+      ])
+      send(driver, check)
+      expect(driver.ready()).toBe(false)
+      answer(driver, 'antumi-fast-opt-in')
+      answer(driver, 'antumi-fast-check-1', checked)
+    }
+    return driver
+  }
+  // What the start then sets fast mode to, sent and answered; null for nothing.
+  const settled = (driver: ClaudeStream): boolean | null => {
+    const [owed] = fastFrames(driver)
+    if (!owed) return null
+    expect(driver.ready()).toBe(false)
+    send(driver, [owed])
+    answer(driver, 'antumi-fast-mode')
+    return Reflect.get(Reflect.get(Reflect.get(Object(owed), 'request'), 'settings'), 'fastMode')
+  }
+  const stateOf = (driver: ClaudeStream) => ofKind(driver.items.list(), 'state')[0]
+  const tiersOf = (driver: ClaudeStream) => stateOf(driver)?.models.map((model) => [model.id, model.serviceTiers?.map((tier) => tier.id)])
+
+  it('offers Fast on the models that have it once the account allows it, opting back out to Standard', () => {
+    const driver = started()
+    expect(tiersOf(driver)).toEqual([['opus', ['fast']], ['sonnet', undefined]])
+    // The check opted in, which would run turns fast: the start sets Standard before any message.
+    expect(settled(driver)).toBe(false)
+    expect(driver.ready()).toBe(true)
+    expect(stateOf(driver)?.serviceTier).toBe('default')
+    // Already opted in by the user's own settings, there is nothing to check and nothing to set.
+    const own = started(OPTIONS, ALLOWED)
+    expect(settled(own)).toBeNull()
+    expect(stateOf(own)).toMatchObject({ serviceTier: 'fast', models: expect.arrayContaining([expect.objectContaining({ id: 'opus', serviceTiers: [expect.objectContaining({ id: 'fast' })] })]) })
+  })
+
+  it.each(['extra_usage_disabled', 'model_not_allowed', 'some_reason_added_later'])('hides the tier where the account cannot use fast mode: %s', (reason) => {
+    const driver = started(OPTIONS, OPT_IN, { fast_mode_state: 'off', fast_mode_disabled_reason: reason })
+    expect(tiersOf(driver)).toEqual([['opus', undefined], ['sonnet', undefined]])
+    expect(stateOf(driver)?.serviceTier).toBeNull()
+    expect(settled(driver)).toBe(false)
+    expect(() => driver.setOption('serviceTier', 'fast')).toThrow(expect.objectContaining({ reason: 'chat-option-invalid' }))
+    // Reported straight away, without an opt-in to wait for, the same.
+    expect(stateOf(started(OPTIONS, NO_CREDITS))?.serviceTier).toBeNull()
+  })
+
+  it('applies the tier it was started with where it may, and Standard where it may not', () => {
+    const fast = { ...OPTIONS, preferred: { model: 'opus', serviceTier: 'fast' } }
+    // The check's opt-in already turned it on.
+    const allowed = started(fast)
+    expect(settled(allowed)).toBeNull()
+    expect(stateOf(allowed)?.serviceTier).toBe('fast')
+    expect(settled(started(fast, OPT_IN, NO_CREDITS))).toBe(false)
+    expect(settled(started({ ...OPTIONS, preferred: { model: 'sonnet', serviceTier: 'fast' } }))).toBe(false)
+    expect(settled(started({ ...OPTIONS, preferred: { serviceTier: 'default' } }, ALLOWED))).toBe(false)
+    expect(settled(started({ ...OPTIONS, preferred: { serviceTier: 'fast' } }, ALLOWED))).toBeNull()
+    // An id that is not Claude's leaves it as it stands.
+    expect(settled(started({ ...OPTIONS, preferred: { serviceTier: 'priority' } }, ALLOWED))).toBeNull()
+  })
+
+  it('checks again on a switch to Fast, which goes with a notice when the account cannot use it', () => {
+    const driver = started()
+    settled(driver)
+    const frames = driver.setOption('serviceTier', 'fast')
+    expect(frames).toEqual([
+      { type: 'control_request', request_id: 'antumi-option-1', request: { subtype: 'apply_flag_settings', settings: { fastMode: true } } },
+      { type: 'control_request', request_id: 'antumi-fast-check-2', request: { subtype: 'initialize' } }
+    ])
+    send(driver, frames)
+    answer(driver, 'antumi-option-1')
+    expect(stateOf(driver)?.serviceTier).toBe('fast')
+    answer(driver, 'antumi-fast-check-2', NO_CREDITS)
+    expect(stateOf(driver)?.serviceTier).toBeNull()
+    expect(ofKind(driver.items.list(), 'notice').at(-1)?.text).toContain('extra_usage_disabled')
+  })
+
+  it('switches back to Standard between turns only', () => {
+    const driver = started(OPTIONS, ALLOWED)
+    const [frame] = driver.setOption('serviceTier', 'default')
+    expect(frame).toEqual({ type: 'control_request', request_id: 'antumi-option-1', request: { subtype: 'apply_flag_settings', settings: { fastMode: false } } })
+    send(driver, [frame])
+    answer(driver, 'antumi-option-1')
+    expect(stateOf(driver)?.serviceTier).toBe('default')
+    expect(stateOf(driver)?.effort).toBeNull()
+    expect(() => driver.setOption('serviceTier', 'priority')).toThrow(expect.objectContaining({ reason: 'chat-option-invalid' }))
+    driver.apply({ dir: 'out', at, frame: driver.send('go').wire, ref: 'ref-1' })
+    expect(() => driver.setOption('serviceTier', 'fast')).toThrow(expect.objectContaining({ reason: 'chat-busy' }))
+  })
+
+  it('hides the tier when a turn reports the account cannot use it, and a later opt-in report does not bring it back', () => {
+    const driver = started({ ...OPTIONS, preferred: { serviceTier: 'fast' } }, ALLOWED)
+    expect(stateOf(driver)?.serviceTier).toBe('fast')
+    driver.apply({ dir: 'out', at, frame: driver.send('go').wire, ref: 'ref-1' })
+    const init = { type: 'system', subtype: 'init', session_id: 's-1', model: 'claude-opus-5-5', ...NO_CREDITS }
+    driver.apply({ dir: 'in', at, frame: live.logged(init) })
+    expect(stateOf(driver)?.serviceTier).toBeNull()
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: '', session_id: 's-1', ...OPT_IN } })
+    expect(stateOf(driver)?.serviceTier).toBeNull()
+    expect(stateOf(driver)?.models.some((model) => model.serviceTiers)).toBe(false)
+  })
+
+  it('turns fast mode off with a switch to a model without it, which then shows no tier', () => {
+    const driver = started(OPTIONS, ALLOWED)
+    const frames = driver.setOption('model', 'sonnet')
+    expect(frames).toEqual([
+      { type: 'control_request', request_id: 'antumi-option-1', request: { subtype: 'set_model', model: 'sonnet' } },
+      { type: 'control_request', request_id: 'antumi-option-2', request: { subtype: 'apply_flag_settings', settings: { fastMode: false } } }
+    ])
+    send(driver, frames)
+    answer(driver, 'antumi-option-1')
+    answer(driver, 'antumi-option-2')
+    expect(stateOf(driver)).toMatchObject({ model: 'sonnet', serviceTier: null })
+    expect(() => driver.setOption('serviceTier', 'fast')).toThrow(expect.objectContaining({ reason: 'chat-option-invalid' }))
+    expect(driver.setOption('model', 'opus')).toHaveLength(1)
+  })
+
+  it('lists no tier on a model provider, and checks nothing', () => {
+    const providerModels = [{ id: 'claude-opus-5-5', label: 'Opus', description: null, efforts: [], isDefault: true }]
+    const driver = started({ ...OPTIONS, providerModels })
+    expect(driver.ready()).toBe(true)
+    expect(stateOf(driver)?.models.some((model) => model.serviceTiers)).toBe(false)
+    expect(stateOf(driver)?.serviceTier).toBeNull()
+  })
+})
+
 describe('ClaudeStream commands', () => {
   const at = 1
   const started = (options = OPTIONS) => {
@@ -808,6 +984,30 @@ describe('ClaudeStream commands', () => {
     expect(driver.items.get('turn:ref-1')).toMatchObject({ state: 'interrupted' })
     expect(driver.activity()).toBe('idle')
   })
+
+  it('surfaces result.errors ahead of result.result on failed turns such as auto_mode_unchecked', () => {
+    const driver = started()
+    driver.apply({ dir: 'out', at, frame: driver.send('run curl').wire, ref: 'ref-auto' })
+    driver.apply({ dir: 'in', at, frame: { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Done' }] } } })
+    driver.apply({ dir: 'in', at, frame: {
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      result: 'Done',
+      errors: ['Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, use another permission mode. [auto_mode_unchecked]'],
+      duration_ms: 42
+    } })
+    expect(driver.items.get('turn:ref-auto')).toMatchObject({
+      state: 'failed',
+      error: 'Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, use another permission mode. [auto_mode_unchecked]'
+    })
+
+    // Without result.errors, result.result remains the failure message.
+    driver.apply({ dir: 'out', at, frame: driver.send('retry').wire, ref: 'ref-plain' })
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Invalid API key', duration_ms: 10 } })
+    expect(driver.items.get('turn:ref-plain')).toMatchObject({ state: 'failed', error: 'Invalid API key' })
+  })
+
   it('shows an image as its bytes before the text, and logs the message without them', () => {
     const driver = started()
     const image = { id: `${'a'.repeat(64)}.png`, width: 4, height: 3, mime: 'image/png' as const, path: '/store/a.png', read: () => Uint8Array.from([1, 2, 3]) }
@@ -1036,6 +1236,92 @@ describe('ClaudeStream background tasks, as recorded', () => {
   })
 })
 
+describe('ClaudeStream a background subagent’s approval', () => {
+  const at = 1_790_000_000_000
+  const started = () => {
+    const driver = new ClaudeStream('stage-1', OPTIONS)
+    driver.apply({ dir: 'out', at, frame: driver.due()[0] })
+    driver.apply({ dir: 'in', at, frame: { type: 'control_response', response: { subtype: 'success', request_id: 'antumi-init' } } })
+    const [settings] = driver.due()
+    driver.apply({ dir: 'out', at, frame: settings })
+    driver.apply({ dir: 'out', at, frame: driver.send('go').wire, ref: 'ref-1' })
+    driver.apply({ dir: 'in', at, frame: { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'tool_use', id: 'A1', name: 'Agent', input: { subagent_type: 'Explore', description: 'Look', prompt: 'p', run_in_background: true } }] } } })
+    driver.apply({ dir: 'in', at, frame: { type: 'system', subtype: 'task_started', task_id: 'T1', tool_use_id: 'A1', task_type: 'local_agent', is_backgrounded: true } })
+    return driver
+  }
+  const ask = (requestId: string, agentId: string | null, toolUseId = 'toolu_inner') => ({
+    type: 'control_request',
+    request_id: requestId,
+    request: {
+      subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: toolUseId,
+      ...(agentId ? { agent_id: agentId } : {})
+    }
+  })
+  const endTurn = (driver: ClaudeStream, ref: string) => {
+    driver.apply({ dir: 'out', at, frame: driver.send('next').wire, ref })
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'success', is_error: false, duration_ms: 10 } })
+  }
+  const mainAsk = 'a:main-1'
+  const subAsk = 'a:sub-1'
+
+  it('waits on the user after the turn ends, and keeps waiting through later turns', () => {
+    const driver = started()
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'success', is_error: false, duration_ms: 10 } })
+    expect(driver.activity()).toBe('running')
+    driver.apply({ dir: 'in', at, frame: ask('sub-1', 'T1') })
+    expect(driver.activity()).toBe('awaiting')
+    // With no turn under way, a new message starts one instead of waiting behind the request.
+    expect(driver.betweenTurns()).toBe(true)
+    expect(driver.items.get(subAsk)).toMatchObject({ resolution: null })
+    endTurn(driver, 'ref-2')
+    expect(driver.items.get(subAsk)).toMatchObject({ resolution: null })
+    expect(driver.activity()).toBe('awaiting')
+    // The answer still finds the request the CLI keeps waiting on.
+    expect(driver.respond('sub-1', { decision: 'allow' })).toHaveLength(1)
+  })
+
+  it('still ends the main thread’s own requests with its turn', () => {
+    const driver = started()
+    driver.apply({ dir: 'in', at, frame: ask('main-1', null, 'A2') })
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'success', is_error: false, duration_ms: 10 } })
+    expect(driver.items.get(mainAsk)).toMatchObject({ resolution: 'cancelled' })
+    expect(() => driver.respond('main-1', { decision: 'allow' })).toThrow(expect.objectContaining({ reason: 'chat-request-gone' }))
+  })
+
+  it('stops the turn without denying a request the background work still waits on', () => {
+    const driver = started()
+    driver.apply({ dir: 'in', at, frame: ask('sub-1', 'T1') })
+    driver.apply({ dir: 'in', at, frame: ask('main-1', null, 'A2') })
+    const frames = driver.interrupt()
+    const answered = frames.flatMap((frame) => {
+      if (typeof frame !== 'object' || frame === null || !('response' in frame)) return []
+      const { response } = frame
+      if (typeof response !== 'object' || response === null || !('request_id' in response) || typeof response.request_id !== 'string') return []
+      return [response.request_id]
+    })
+    expect(answered).toEqual(['main-1'])
+    frames.forEach((frame) => driver.apply({ dir: 'out', at, frame }))
+    expect(driver.items.get(subAsk)).toMatchObject({ resolution: null })
+  })
+
+  it('ends a foreground subagent’s request with the turn', () => {
+    const driver = started()
+    driver.apply({ dir: 'in', at, frame: ask('fg-1', 'agent-in-the-turn', 'A3') })
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 10 } })
+    expect(driver.items.get('a:fg-1')).toMatchObject({ resolution: 'cancelled' })
+    expect(driver.activity()).not.toBe('awaiting')
+  })
+
+  it('ends a background subagent’s request when its work ends', () => {
+    const driver = started()
+    driver.apply({ dir: 'in', at, frame: { type: 'result', subtype: 'success', is_error: false, duration_ms: 10 } })
+    driver.apply({ dir: 'in', at, frame: ask('sub-1', 'T1') })
+    driver.apply({ dir: 'in', at, frame: { type: 'system', subtype: 'task_notification', task_id: 'T1', tool_use_id: 'A1', status: 'stopped', summary: 'Look' } })
+    expect(driver.items.get(subAsk)).toMatchObject({ resolution: 'cancelled' })
+    expect(driver.activity()).toBe('idle')
+  })
+})
+
 describe('ClaudeStream step_progress checklist', () => {
   it('updates a multi-step checklist in place without tool cards, replays identically, and leaves simple turns clean', () => {
     const live = new ClaudeStream('stage-1', OPTIONS)
@@ -1117,5 +1403,67 @@ describe('ClaudeStream step_progress checklist', () => {
     expect(ofKind(live.items.list(), 'todos').map((item) => item.id)).toEqual(['todos:ref-1'])
     expect(ofKind(live.items.list(), 'todos')[0]?.todos.every((each) => each.status === 'completed')).toBe(true)
     expect(shown(replayed.items.list())).toEqual(shown(live.items.list()))
+  })
+
+  it('tells a turn\'s own frames from heartbeats, config answers and background work', () => {
+    const driver = new ClaudeStream('stage-1', OPTIONS)
+    const incoming = (frame: unknown) => driver.turnSignal(frame, 'in')
+    // A subagent the turn left in the background, and one it waits on.
+    driver.apply({ dir: 'in', at: 1, frame: { type: 'system', subtype: 'task_started', task_id: 'T1', tool_use_id: 'background', task_type: 'local_agent', is_backgrounded: true } })
+    const text = [{ type: 'text', text: 'working' }]
+
+    for (const frame of [
+      { type: 'system', subtype: 'init', session_id: 's-1' },
+      { type: 'system', subtype: 'api_retry', attempt: 2, retry_delay_ms: 1000 },
+      { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 50 },
+      { type: 'system', subtype: 'task_summary', detail: 'Running tests' },
+      { type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } },
+      { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: text } },
+      { type: 'assistant', parent_tool_use_id: 'foreground', message: { id: 'm2', content: text } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      { type: 'control_request', request_id: 'r1', request: { subtype: 'can_use_tool' } },
+      { type: 'result', subtype: 'success', is_error: false, result: 'done' }
+    ]) expect(incoming(frame), JSON.stringify(frame)).toBe('turn')
+
+    for (const frame of [
+      { type: 'keep_alive' },
+      { type: 'stream_event', event: { type: 'ping' }, parent_tool_use_id: null },
+      { type: 'assistant', parent_tool_use_id: 'background', message: { id: 'm3', content: text } },
+      { type: 'user', parent_tool_use_id: 'background', message: { content: [{ type: 'tool_result', tool_use_id: 't2', content: 'ok' }] } },
+      { type: 'system', subtype: 'task_progress', task_id: 'T1', tool_use_id: 'background' },
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [] },
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } },
+      { type: 'control_response', response: { subtype: 'success', request_id: 'antumi-settings', response: {} } },
+      { type: 'prompt_suggestion', suggestion: 'next' },
+      { type: 'system', subtype: 'status', status: 'requesting' },
+      { type: 'system', subtype: 'commands_changed', commands: [] },
+      { type: 'system' },
+      { type: 'user', isReplay: true, message: { content: 'older' } },
+      { type: 'unknown' }
+    ]) expect(incoming(frame), JSON.stringify(frame)).toBeNull()
+    expect(incoming(null)).toBeNull()
+  })
+})
+
+describe('ClaudeStream hooks', () => {
+  const hooks = (watchedTools?: ChatStageOptions['watchedTools']) => {
+    const [init] = new ClaudeStream('stage-1', { ...OPTIONS, ...(watchedTools ? { watchedTools } : {}) }).due()
+    return init
+  }
+
+  it('asks to hear of calls before they are made only where plugins watch some, and of those kinds', () => {
+    const plain = { type: 'control_request', request_id: 'antumi-init', request: { subtype: 'initialize', perTaskStopAffordance: true } }
+    const watching = (matcher?: string) => ({ ...plain, request: { ...plain.request, hooks: { PreToolUse: [{ ...(matcher ? { matcher } : {}), hookCallbackIds: ['antumi-before-tool'], timeout: 600 }] } } })
+    expect(hooks()).toEqual(plain)
+    expect(hooks([])).toEqual(plain)
+    expect(hooks(['command'])).toEqual(watching('Bash|Monitor|mcp__antumi__terminal_run'))
+    expect(hooks(['command', 'edit'])).toEqual(watching('Bash|Monitor|mcp__antumi__terminal_run|Write|Edit|MultiEdit|NotebookEdit'))
+    expect(hooks(['edit', 'other'])).toEqual(watching())
+  })
+
+  it('still answers another hook as a request it does not handle', () => {
+    const driver = replay([{ dir: 'in', at: 1, frame: { type: 'control_request', request_id: 'h', request: { subtype: 'hook_callback', callback_id: 'someone-else', input: {} } } }])
+    expect(driver.heldCalls()).toEqual([])
+    expect(driver.due()).toContainEqual({ type: 'control_response', response: { subtype: 'error', request_id: 'h', error: 'Antumi does not handle this request' } })
   })
 })

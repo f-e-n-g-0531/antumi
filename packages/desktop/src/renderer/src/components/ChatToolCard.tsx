@@ -3,7 +3,8 @@ import { createContext, useContext, useEffect, useState, useSyncExternalStore } 
 import { terminalToolKind, type ChatDiff, type ChatItem, type ChatToolStatus } from '@antumi/protocol'
 import { ChatFindExpansion, useDisclosure } from '../chat-disclosure'
 import { itemKey } from '../chat-state'
-import { showTerminal, useCore } from '../core-store'
+import { useCore } from '../core-store'
+import { showTerminal } from '../window-store'
 import { commandExitCode, diffCounts, elapsedText, runHeadline, toolDisplayStatus, toolLabel, toolRunStatus, toolTitle } from '../chat-tools'
 import { DiffLines } from './DiffLines'
 import { ChatToolIcon } from './ChatToolIcon'
@@ -241,7 +242,7 @@ export function ChatToolRun({ tools, summary }: { tools: readonly ToolItem[]; su
     <div className="chat-tool-run" data-open={open || undefined} data-live={Boolean(running) || finished || undefined} data-finished={finished || undefined}>
       <button type="button" className="chat-tool-row" aria-expanded={open} onClick={() => setOpen(!open)}>
         <ChatToolIcon name={running?.name ?? only?.name ?? ''} display={(running ?? only)?.display} status={outcome.status} />
-        <span className="chat-tool-summary" title={headline.described ? running?.title : undefined}>{headline.text}{waiting && <>{headline.text && '，'}<span className="chat-memory-waiting">{waiting}</span></>}</span>
+        <span className="chat-tool-summary" title={headline.described ? running?.title : undefined}>{headline.text}{waiting && <>{headline.text && t('labels.clauseSeparator')}<span className="chat-memory-waiting">{waiting}</span></>}</span>
         <span className="chat-tool-chevron" aria-hidden="true"><ChevronRightIcon /></span>
         {running && !headline.described && <span className="chat-tool-title mono" title={runningTitle}>{shorten(runningTitle)}</span>}
         {running && <ToolStatus status="running" since={running.at} />}

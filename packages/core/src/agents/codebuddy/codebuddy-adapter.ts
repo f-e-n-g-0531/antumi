@@ -5,6 +5,8 @@ import { codebuddyDialect } from './codebuddy-dialect'
 import { codebuddyCatalog, codebuddyInstallation, detectCodebuddy, requireCodebuddy } from './codebuddy-cli'
 import { codebuddyHome, codebuddyTranscripts } from './codebuddy-transcripts'
 import { codebuddyAccounts, codebuddySignedIn } from './codebuddy-account'
+import { prepareCodebuddyHistory } from './codebuddy-history'
+import { withOpenHarmonyUserInfoEnv } from '../openharmony-user-info'
 
 // Its auto memory off (AgentLaunch.nativeMemory), as WorkBuddy's, which runs this command: the
 // variable it reads before its settings, so the user's memory folder is neither put in the prompt
@@ -44,6 +46,7 @@ export const codebuddy: AgentAdapter = {
   mcpApproval: 'antumi',
   catalog: codebuddyCatalog,
   detect: detectCodebuddy,
+  detectChecksDefaultSignIn: true,
   // Only the user's own account signs in in a terminal: the others are API keys, which core reads.
   signedIn: async (home) => home === undefined ? codebuddySignedIn() : null,
   accounts: codebuddyAccounts,
@@ -51,7 +54,14 @@ export const codebuddy: AgentAdapter = {
   installWithoutApplication: true,
   launch: {
     mcp: (server) => server,
-    prepare: async () => ({ command: await requireCodebuddy() }),
+    prepare: async (stage, _mcp, launch) => {
+      const command = await requireCodebuddy()
+      const history = launch.isolatedHistory
+        ? await prepareCodebuddyHistory(stage.sessionsRoot, 'codebuddy', launch.account?.env.CODEBUDDY_CONFIG_DIR ?? codebuddyHome(), launch.account?.id ?? 'default')
+        : {}
+      const env = withOpenHarmonyUserInfoEnv(history)
+      return Object.keys(env).length > 0 ? { command, env } : { command }
+    },
     ready: async () => {}
   },
   turns: { serialized: true, stopAfterCancel: { cancelGraceMs: 3000, termGraceMs: 2000 }, retryByRestart: true, denialAsMessage: true },

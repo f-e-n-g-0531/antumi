@@ -20,6 +20,7 @@ import * as backendRuntime from './antigravity-backend'
 import { backendDataDir, agyCliTokenFile, setAntigravityRuntimeMode } from './antigravity-backend'
 import { writePrivateJson } from './antigravity-credentials'
 import { antigravitySessionRoots, discoverAntigravitySessionRoots, antigravityTranscripts } from './antigravity-transcripts'
+import { Rejection } from '../../rejection'
 
 // As Antigravity ACP 1.4.1 answered on darwin-arm64 (2026-10-22), trimmed to what Antumi reads.
 const initialized = {
@@ -290,8 +291,10 @@ describe('Antigravity captured activity frames', () => {
     } } } })
     const question = items(driver, 'question')[0]!
     expect(question.questions).toHaveLength(multiple ? 2 : 1)
-    expect(question.questions[0]).toMatchObject({ id: 'q1', header: '', question: 'Pick a color', multiSelect: false })
-    if (multiple) expect(question.questions[1]).toMatchObject({ id: 'q2', header: '', question: 'Pick tools', multiSelect: true })
+    expect(question.questions[0]).toMatchObject({ id: 'q1', header: '', question: 'Pick a color', multiSelect: false, freeTextField: 'q1_other' })
+    if (multiple) expect(question.questions[1]).toMatchObject({ id: 'q2', header: '', question: 'Pick tools', multiSelect: true, freeTextField: 'q2_other' })
+    const customAnswer = driver.respond(question.requestId, { decision: 'allow', answers: { q1_other: ['Green'], ...(multiple ? { q2: ['1'], q2_other: ['Build'] } : {}) } })
+    expect(customAnswer).toEqual([{ jsonrpc: '2.0', id: 87, result: { action: 'accept', content: { q1_other: 'Green', ...(multiple ? { q2: ['1'], q2_other: 'Build' } : {}) } } }])
     const answer = driver.respond(question.requestId, { decision: 'allow', answers: { q1: ['2'], ...(multiple ? { q2: ['1', '2'] } : {}) } })
     expect(answer).toEqual([{ jsonrpc: '2.0', id: 87, result: { action: 'accept', content: { q1: '2', ...(multiple ? { q2: ['1', '2'] } : {}) } } }])
     for (const frame of answer) apply({ dir: 'out', at: records.length, frame })
@@ -334,6 +337,70 @@ describe('Antigravity captured activity frames', () => {
     for (const raw of [null, 'plain text', [], [{ exitCode: 0 }], { unrelated: true }]) expect(antigravityDialect.toolOutput?.(raw, { name: 'commandExecution' })).toBeUndefined()
     expect(antigravityDialect.toolOutput?.({ exit_code: 2, output: '', stderr: 'error' }, { name: 'commandExecution' })).toEqual({ text: 'error', exitCode: 2 })
     expect(antigravityDialect.toolOutput?.({ formatted_output: 'formatted' }, { name: 'commandExecution' })).toEqual({ text: 'formatted', exitCode: null })
+    replay()
+  })
+
+  it('fails the turn and peels raw text when Antigravity ends with an Agent execution error chunk', () => {
+    const { driver, update, receive, replay } = activity(antigravityDialect)
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-1', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster.png' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-1', status: 'failed', rawOutput: 'Agent execution terminated due to error. ("agent executor error: trajectory converted to zero chat messages")' })
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Agent execution error: trajectory converted to zero chat messages' } })
+    receive({ id: 'antigravity-prompt-1', result: { stopReason: 'end_turn' } })
+    expect(items(driver, 'assistant')[0]?.text).toBe('')
+    expect(items(driver, 'turn')[0]).toMatchObject({ state: 'failed', error: 'Antigravity 会话轨迹损坏，这一轮没有完成' })
+    expect(items(driver, 'notice')[0]).toMatchObject({
+      level: 'warning',
+      action: { kind: 'retryTurn', userItemId: 'u:activity' }
+    })
+    expect(items(driver, 'notice')[0]?.text).toContain('agy 原生 ACP')
+    replay()
+  })
+
+  it('fails the turn with a warning notice when a tool runtime error is followed by no further output', () => {
+    const { driver, update, receive, replay } = activity(antigravityDialect)
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '先看一下文件。' } })
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-1', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster-1.png' } })
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-2', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster-2.png' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-1', status: 'failed', rawOutput: 'Model produced invalid output. ("model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again")' })
+    // Even if a sibling call from the same batch completes late, it must not mask the harness failure.
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-2', status: 'completed' })
+    receive({ id: 'antigravity-prompt-1', result: { stopReason: 'end_turn' } })
+    expect(items(driver, 'turn')[0]).toMatchObject({ state: 'failed', error: 'Antigravity 返回了空结果，这一轮没有完成' })
+    expect(items(driver, 'notice')[0]).toMatchObject({
+      level: 'warning',
+      action: { kind: 'retryTurn', userItemId: 'u:activity' }
+    })
+    expect(items(driver, 'notice')[0]?.text).toContain('agy 原生 ACP')
+    replay()
+  })
+
+  it('keeps the turn completed with a retry warning when upstream still replies after a tool runtime error', () => {
+    const { driver, update, receive, replay } = activity(antigravityDialect)
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-1', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster-1.png' } })
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-2', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster-2.png' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-1', status: 'failed', rawOutput: 'Model produced invalid output. ("model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again")' })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-2', status: 'completed' })
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'It looks like your message only contains the error.' } })
+    receive({ id: 'antigravity-prompt-1', result: { stopReason: 'end_turn' } })
+    expect(items(driver, 'turn')[0]).toMatchObject({ state: 'completed', error: null })
+    expect(items(driver, 'notice')[0]).toMatchObject({
+      level: 'warning',
+      action: { kind: 'retryTurn', userItemId: 'u:activity' }
+    })
+    expect(items(driver, 'notice')[0]?.text).toContain('agy 原生 ACP')
+    replay()
+  })
+
+  it('clears a transient model output tool failure when a subsequent tool call succeeds in the same turn', () => {
+    const { driver, update, receive, replay } = activity(antigravityAgyCliDialect)
+    update({ sessionUpdate: 'tool_call', toolCallId: 'view-1', title: 'Running view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/project/poster.png' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'view-1', status: 'failed', rawOutput: 'Model produced invalid output. ("model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again")' })
+    update({ sessionUpdate: 'tool_call', toolCallId: 'cmd-2', title: 'ls', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'ls' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd-2', status: 'completed', rawOutput: { output: 'poster.png', exit_code: 0 } })
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered and completed the task.' } })
+    receive({ id: 'antigravity-prompt-1', result: { stopReason: 'end_turn' } })
+    expect(items(driver, 'turn')[0]?.state).toBe('completed')
+    expect(items(driver, 'notice')).toEqual([])
     replay()
   })
 })
@@ -971,7 +1038,7 @@ describe('Antigravity agy-cli takeover steering', () => {
     expect(items(driver, 'state').at(-1)?.steerable).toBe(false)
     expect(items(driver, 'assistant').map((item) => item.text)).toEqual(['OMEGA_STEERED_OK'])
     expect(items(driver, 'tool')[0]).toMatchObject({ status: 'done', output: expect.stringContaining('CMD_FINISHED') })
-    expect(items(driver, 'turn')).toMatchObject([{ id: 'turn:r1', state: 'completed', usage: { input: 19845, output: 427 } }])
+    expect(items(driver, 'turn')).toMatchObject([{ id: 'turn:r1', state: 'completed', usage: { input: 19845, output: 249 } }])
     expect(items(driver, 'turn')).toHaveLength(1)
     const replay = new AcpDriver(antigravityAgyCliDialect, 'stage', { cwd: '/work', extraDirs: [], resume: null })
     records.forEach((record) => replay.apply(record))
@@ -993,7 +1060,7 @@ describe('Antigravity agy-cli takeover steering', () => {
     expect(driver.activity()).toBe('running')
     text('both instructions applied')
     receive({ id: next, result: { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 8, cachedWriteTokens: 7 } } })
-    expect(items(driver, 'turn')).toMatchObject([{ state: 'completed', usage: { input: 73, output: 17 }, metering: { models: [{ cacheRead: 6, cacheWrite: 7 }] } }])
+    expect(items(driver, 'turn')).toMatchObject([{ state: 'completed', usage: { input: 73, output: 14 }, metering: { models: [{ cacheRead: 6, cacheWrite: 7 }] } }])
     expect(items(driver, 'turn')).toHaveLength(1)
     const replay = new AcpDriver(antigravityAgyCliDialect, 'stage', { cwd: '/project', extraDirs: [], resume: null })
     records.forEach((record) => replay.apply(record))
@@ -1007,7 +1074,7 @@ describe('Antigravity agy-cli takeover steering', () => {
     for (const frame of driver.interrupt()) apply({ dir: 'out', at: 20, frame })
     expect(driver.canSteer()).toBe(false)
     receive({ id, result: { stopReason: 'cancelled' } })
-    expect(items(driver, 'turn')).toMatchObject([{ state: 'interrupted', usage: { input: 10, output: 7 } }])
+    expect(items(driver, 'turn')).toMatchObject([{ state: 'interrupted', usage: { input: 10, output: 5 } }])
     expect(items(driver, 'turn')).toHaveLength(1)
   })
 
@@ -1082,5 +1149,37 @@ describe('Antigravity agy-cli takeover steering', () => {
     expect(driver.canSteer()).toBe(false)
     expect(items(driver, 'state').at(-1)?.steerable).toBe(false)
     expect(() => driver.steer('do not send')).toThrow(expect.objectContaining({ reason: 'chat-no-steer' }))
+  })
+})
+
+describe('agy cold-start retry policy', () => {
+  const baseLaunch: AgentLaunch = {
+    backend: 'agy-cli',
+    instructions: '',
+    providerSessionId: null,
+    resume: false,
+    handoffPath: null,
+    cwd: '/project',
+    extraProjects: [],
+    todos: false
+  }
+
+  it('retries transient agy-cli and provider cold-start failures with exponential backoff', () => {
+    const delays = antigravity.launch?.startRetry?.delaysMs
+    expect(delays?.(baseLaunch, new Rejection('chat-start-failed', 'Antigravity 进程已退出'))).toEqual([500, 1000, 2000])
+    expect(delays?.({ ...baseLaunch, backend: 'managed-acp', provider: { providerId: 'p1', apiKey: 'k', headers: {}, endpoint: { wire: 'gemini', baseUrl: 'https://example.com', anthropic: null }, models: [], defaultModel: 'gemini-3.8-flash', smallModel: 'gemini-3.8-flash' } }, new Rejection('chat-start-failed', 'exited'))).toEqual([500, 1000, 2000])
+  })
+
+  it('skips retry for managed-acp, non-startup-failure reasons, and permanent auth or version errors', () => {
+    const delays = antigravity.launch?.startRetry?.delaysMs
+    expect(delays?.({ ...baseLaunch, backend: 'managed-acp' }, new Rejection('chat-start-failed', 'exited'))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-start-timeout', 'the agent did not start in time'))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-session-lost', 'conversation not found'))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-start-cancelled', '智能体启动已取消'))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-start-failed', 'Antigravity 未登录，请先在终端里登录后重试', undefined, undefined, true))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-start-failed', 'Antigravity ACP 协议版本不兼容，请升级 CLI', undefined, undefined, true))).toBeUndefined()
+    expect(delays?.(baseLaunch, new Rejection('chat-start-failed', '此 Antigravity CLI 不支持恢复会话，请升级', undefined, undefined, true))).toBeUndefined()
+    // The same Chinese text without the driver's mark is still retried: retry follows the mark, not the words.
+    expect(delays?.(baseLaunch, new Rejection('chat-start-failed', 'Antigravity 未登录，请先在终端里登录后重试'))).toEqual([500, 1000, 2000])
   })
 })

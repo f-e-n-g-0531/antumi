@@ -3,19 +3,36 @@ import { DatabaseSync } from 'node:sqlite'
 import { AgentCall, AgentGroup, AgentProfile, AgentProfileFields, sortAgentGroups } from '@antumi/protocol'
 import { Rejection } from './rejection'
 
+// What else is written in the transaction that makes something, given its id: both are kept or neither.
+export type MadeLink = (db: DatabaseSync, id: string) => void
+
 export class AgentProfileStore {
   private readonly db: DatabaseSync
+  private readonly unreadable = new Set<string>()
   constructor(file: string, private readonly now: () => number = Date.now) {
     this.db = new DatabaseSync(file)
     this.db.exec('PRAGMA journal_mode = WAL')
   }
   close(): void { this.db.close() }
   list(): AgentProfile[] {
-    return this.db.prepare('SELECT data FROM agent_profiles ORDER BY rowid DESC').all().map((row) => AgentProfile.parse(JSON.parse(String(row.data))))
+    return this.db.prepare('SELECT id, data FROM agent_profiles ORDER BY rowid DESC').all().flatMap((row) => this.read(row) ?? [])
   }
   find(id: string): AgentProfile | null {
-    const row = this.db.prepare('SELECT data FROM agent_profiles WHERE id = ?').get(id)
-    return row ? AgentProfile.parse(JSON.parse(String(row.data))) : null
+    const row = this.db.prepare('SELECT id, data FROM agent_profiles WHERE id = ?').get(id)
+    return row ? this.read(row) : null
+  }
+  // A row core did not write (#634: one written straight into the database) is passed over, so it
+  // cannot take every conversation's start down with it. Logged once per row.
+  private read(row: Record<string, unknown>): AgentProfile | null {
+    let parsed: ReturnType<typeof AgentProfile.safeParse> | null = null
+    try { parsed = AgentProfile.safeParse(JSON.parse(String(row.data))) } catch { parsed = null }
+    if (parsed?.success) return parsed.data
+    const id = String(row.id)
+    if (!this.unreadable.has(id)) {
+      this.unreadable.add(id)
+      console.warn(`[antumi-core] agent profile ${id} is unreadable and was skipped`)
+    }
+    return null
   }
   get(id: string): AgentProfile {
     const profile = this.find(id)
@@ -23,10 +40,16 @@ export class AgentProfileStore {
     return profile
   }
   // groupId: where a new profile goes. Fields hold no group, so saving one keeps whatever it is in.
-  save(fields: AgentProfileFields, id?: string, groupId: string | null = null): AgentProfile {
+  // createWithId: the id is the one the caller wants for a profile nothing was saved under.
+  save(fields: AgentProfileFields, id?: string, groupId: string | null = null, options: { createWithId?: boolean; link?: MadeLink } = {}): AgentProfile {
     const at = this.now()
-    const profile = AgentProfile.parse({ ...(id ? this.get(id) : { id: randomUUID(), archivedAt: null, createdAt: at, groupId }), ...AgentProfileFields.parse(fields), updatedAt: at })
-    this.write(profile)
+    const base = id
+      ? (options.createWithId ? this.find(id) : null) ?? (options.createWithId ? { id, archivedAt: null, createdAt: at, groupId } : this.get(id))
+      : { id: randomUUID(), archivedAt: null, createdAt: at, groupId }
+    const profile = AgentProfile.parse({ ...base, ...AgentProfileFields.parse(fields), updatedAt: at })
+    const { link } = options
+    if (link) this.transaction(() => { this.write(profile); link(this.db, profile.id) })
+    else this.write(profile)
     return profile
   }
   // Its home conversation is core's to name, apart from what the user edits.
@@ -85,6 +108,7 @@ export class AgentProfileStore {
     this.transaction(() => {
       this.db.prepare('DELETE FROM agent_profiles WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM agent_memories WHERE profile_id = ?').run(id)
+      this.db.prepare('DELETE FROM agent_memory_history WHERE profile_id = ?').run(id)
       this.db.prepare('DELETE FROM agent_memory_settings WHERE profile_id = ?').run(id)
       this.db.prepare('DELETE FROM agent_memory_dismissed WHERE profile_id = ?').run(id)
       this.db.prepare(`DELETE FROM agent_memory_notes WHERE conversation_id IN (
@@ -97,6 +121,28 @@ export class AgentProfileStore {
   calls(parentId?: string): AgentCall[] {
     const rows = parentId ? this.db.prepare('SELECT data FROM agent_calls WHERE parent_id = ? ORDER BY rowid').all(parentId)
       : this.db.prepare('SELECT data FROM agent_calls ORDER BY rowid').all()
+    return rows.map((row) => AgentCall.parse(JSON.parse(String(row.data))))
+  }
+  // Callers with a call still open or a result not yet delivered, in the order they first called:
+  // what scheduling walks, read without parsing finished history.
+  pendingParents(): string[] {
+    const rows = this.db.prepare(
+      `SELECT parent_id FROM agent_calls WHERE json_extract(data, '$.state') IN ('queued', 'starting', 'running', 'awaiting')
+        OR json_extract(data, '$.delivered') = 0 GROUP BY parent_id ORDER BY MIN(rowid)`
+    ).all()
+    return rows.map((row) => String(row.parent_id))
+  }
+  // Counted in the database: a finished call carries its whole result.
+  finishedCalls(profileId: string): number {
+    const row = this.db.prepare(
+      "SELECT COUNT(*) AS n FROM agent_calls WHERE json_extract(data, '$.state') = 'completed' AND json_extract(data, '$.profile.id') = ?"
+    ).get(profileId)
+    return Number(row?.n ?? 0)
+  }
+  underwayCalls(): AgentCall[] {
+    const rows = this.db.prepare(
+      `SELECT data FROM agent_calls WHERE json_extract(data, '$.state') IN ('starting', 'running', 'awaiting') ORDER BY rowid`
+    ).all()
     return rows.map((row) => AgentCall.parse(JSON.parse(String(row.data))))
   }
   call(id: string): AgentCall {

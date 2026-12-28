@@ -1,32 +1,47 @@
-import { AGENT_KINDS, compareConversations, conversationAsking, conversationOrigin, conversationProject, conversationWaiting, nestByOrigin, taskOrigin, type AgentKind, type Conversation, type Discussion, type ItemOrigin, type LineageNode, type Task } from '@antumi/protocol'
-import { getLocale, t } from './i18n'
+import { AGENT_KINDS, compareConversations, conversationAsking, conversationOrigin, conversationProject, conversationWaiting, nestByOrigin, taskOrigin, type AgentKind, type Conversation, type ConversationSort as SortBy, type Discussion, type ItemOrigin, type LineageNode, type Task } from '@antumi/protocol'
+import { shallow } from 'zustand/shallow'
+import { getLanguage, getLocale, t } from './i18n'
 import { agentLabel } from './labels'
 import { conversationState, delegationNeedsInput } from './conversation-state'
 import { primaryProjectName, projectName } from './components/ProjectPicker'
+import { hostOf } from './hosts'
+import { projectColorKey } from './project-colors'
+import type { PullRequestLine } from './pull-requests'
+import type { TeamStatus } from './work-activity'
 import type { Preferences } from './preferences'
 
-type GroupBy = Preferences['conversationGroup']
-type SortBy = Preferences['conversationSort']
+// By computer, the list groups each host's rows itself (conversation-list-hosts.ts).
+type GroupBy = Exclude<Preferences['conversationGroup'], 'host'>
+
 export type ConversationKinds = Preferences['conversationKinds']
 
 // What the sidebar's conversation list holds: conversations, group chats and started tasks side by
 // side. Each keeps its own kind, so what is done to a row goes to the right one. A task's row is
-// the task (its id, title and projects) with the chat it runs in, where its activity shows.
+// the task (its id, title and projects) with the chat it runs in, where its activity shows. pull:
+// how its pull request stands, while its agent rests (pullRequestLine).
 export type ListItem =
-  | { kind: 'conversation'; id: string; conversation: Conversation }
+  | { kind: 'conversation'; id: string; conversation: Conversation; pull?: PullRequestLine }
   | { kind: 'discussion'; id: string; discussion: Discussion }
-  | { kind: 'task'; id: string; task: Task; conversation: Conversation }
+  | { kind: 'task'; id: string; task: Task; conversation: Conversation; team?: TeamStatus; pull?: PullRequestLine }
 
-export function conversationItem(conversation: Conversation): ListItem {
-  return { kind: 'conversation', id: conversation.id, conversation }
+export function conversationItem(conversation: Conversation, pull?: PullRequestLine): ListItem {
+  return { kind: 'conversation', id: conversation.id, conversation, pull }
 }
 
 export function discussionItem(discussion: Discussion): ListItem {
   return { kind: 'discussion', id: discussion.id, discussion }
 }
 
-export function taskItem(task: Task, conversation: Conversation): ListItem {
-  return { kind: 'task', id: task.id, task, conversation }
+// Whether two readings of a row would draw it the same: what a host tells is replaced where it
+// changed, and a team's standing is worked out anew each time.
+export function sameItem(a: ListItem, b: ListItem): boolean {
+  if (a.kind === 'conversation') return b.kind === 'conversation' && a.conversation === b.conversation && shallow(a.pull, b.pull)
+  if (a.kind === 'discussion') return b.kind === 'discussion' && a.discussion === b.discussion
+  return b.kind === 'task' && a.task === b.task && a.conversation === b.conversation && shallow(a.team, b.team) && shallow(a.pull, b.pull)
+}
+
+export function taskItem(task: Task, conversation: Conversation, team?: TeamStatus, pull?: PullRequestLine): ListItem {
+  return { kind: 'task', id: task.id, task, conversation, team, pull }
 }
 
 // The chat a row's activity, unread mark and search hits come from; a group chat has none of its own.
@@ -70,6 +85,7 @@ export function itemShown(item: ListItem, kinds: ConversationKinds): boolean {
 // Waiting on the user: an approval, a question asked in passing, or a delegated agent's approval.
 export function itemWaiting(item: ListItem): boolean {
   if (item.kind === 'discussion') return item.discussion.members.some((member) => member.status === 'awaiting')
+  if (item.kind === 'task' && item.team) return item.team.glyph === 'awaiting'
   const conversation = item.conversation
   return conversationWaiting(conversation) || conversationAsking(conversation) || delegationNeedsInput(conversation)
 }
@@ -89,19 +105,46 @@ export function groupActivity(items: readonly ListItem[], unseen: Readonly<Recor
     const conversation = item.conversation
     const state = conversationState(conversation)
     if (itemWaiting(item)) counts.awaiting++
-    else if (state.failed) counts.failed++
+    else if (item.kind === 'task' && item.team) {
+      if (item.team.glyph === 'running') counts.running++
+      else if (item.team.glyph === 'failed') counts.failed++
+    } else if (state.failed) counts.failed++
     else if (state.running) counts.running++
     if (unseen[conversation.id]) counts.unseen++
   }
   return counts
 }
 
+export function compareItems(sort: SortBy): (a: ListItem, b: ListItem) => number {
+  const locale = getLocale()
+  return (a, b) => compareConversations(fields(a), fields(b), sort, locale)
+}
+
 export function sortItems(items: readonly ListItem[], sort: SortBy): ListItem[] {
-  return [...items].sort((a, b) => compareConversations(fields(a), fields(b), sort, getLocale()))
+  return [...items].sort(compareItems(sort))
 }
 
 function primaryProject(item: ListItem): string | undefined {
   return conversationProject(item.kind === 'conversation' ? item.conversation : fields(item))
+}
+
+// The month, by the local clock, that a row was last active in.
+function activityMonth(item: ListItem): { date: Date; key: string; rank: number } {
+  const date = new Date(fields(item).updatedAt)
+  const year = date.getFullYear()
+  const month = date.getMonth() + 1
+  return { date, key: `month:${year}-${String(month).padStart(2, '0')}`, rank: year * 12 + month }
+}
+
+// Building a formatter costs far more than using one, and every row asks for its month.
+let monthFormat: { language: string; format: Intl.DateTimeFormat } | undefined
+
+function monthLabel(date: Date): string {
+  const language = getLanguage()
+  if (monthFormat?.language !== language) monthFormat = { language, format: new Intl.DateTimeFormat(language, { year: 'numeric', month: 'long' }) }
+  const label = monthFormat.format.format(date)
+  // Portuguese writes a month's name in lower case, but this one heads a group.
+  return label.charAt(0).toLocaleUpperCase(language) + label.slice(1)
 }
 
 // Projects go by name, with what has no project last.
@@ -109,18 +152,24 @@ export function groupOf(item: ListItem, by: Exclude<GroupBy, 'none'>): { label: 
   switch (by) {
     case 'project': {
       const project = primaryProject(item)
-      return { label: primaryProjectName(project ? [project] : []), rank: project ? 0 : 1 }
+      return { label: primaryProjectName(hostOf(item.id), project ? [project] : []), rank: project ? 0 : 1 }
     }
     case 'agent':
       return item.kind !== 'discussion'
         ? { label: agentLabel(item.conversation.agent), rank: AGENT_KINDS.indexOf(item.conversation.agent) }
         : { label: t('DiscussionView.groupChat_910'), rank: AGENT_KINDS.length }
     case 'status':
-      return itemRunning(item) ? { label: t('ConversationList.running'), rank: 0 } : { label: t('ConversationList.stopped'), rank: 1 }
+      // An agent waiting on its pull request's checks is not done, though its turn is.
+      return itemRunning(item) || (item.kind !== 'discussion' && item.pull?.state === 'waiting') ? { label: t('ConversationList.running'), rank: 0 } : { label: t('ConversationList.stopped'), rank: 1 }
+    case 'month': {
+      const { date, rank } = activityMonth(item)
+      return { label: monthLabel(date), rank }
+    }
   }
 }
 
 export function groupKey(item: ListItem, by: Exclude<GroupBy, 'none'>): string {
+  if (by === 'month') return activityMonth(item).key
   const project = by === 'project' ? primaryProject(item) : undefined
   return project ? `project:${project}` : `group:${groupOf(item, by).label}`
 }
@@ -154,31 +203,50 @@ export function itemFamilies(items: readonly ListItem[], { nest, sort }: { nest:
 }
 
 // `project`: the primary project a project's group stands for, where its ＋ starts a conversation.
+// `pinned`: a project group pinned to the top of the project list.
 // `agent`: the agent an agent's group stands for, whose mark its heading carries for its rows.
 // `families`: its top-level rows, each with what came from it; flat outside a project's group.
 // `items` keeps every row, for its activity.
-export type ItemGroup = { key: string; label: string | null; rank: number; items: ListItem[]; families: LineageNode<ListItem>[]; project?: string; agent?: AgentKind; discussions?: true }
+export type ItemGroup = { key: string; label: string | null; rank: number; items: ListItem[]; families: LineageNode<ListItem>[]; project?: string; pinned?: true; agent?: AgentKind; discussions?: true }
 
 // Pinned ones come first, in a group of their own, whatever the grouping. Only a project's group
 // nests rows under their source, and not while searching (`flat`), where each hit stands alone.
-export function arrangeItems(items: readonly ListItem[], by: GroupBy, sort: SortBy, { flat = false }: { flat?: boolean } = {}): ItemGroup[] {
+export function arrangeItems(
+  items: readonly ListItem[],
+  by: GroupBy,
+  sort: SortBy,
+  { flat = false, separatePinned = true, pinnedProjects = [] }: { flat?: boolean; separatePinned?: boolean; pinnedProjects?: readonly string[] } = {}
+): ItemGroup[] {
   const sorted = sortItems(items, sort)
-  const pinned = sorted.filter(itemPinned)
-  const rest = sorted.filter((item) => !itemPinned(item))
+  const pinned = separatePinned ? sorted.filter(itemPinned) : []
+  const rest = separatePinned ? sorted.filter((item) => !itemPinned(item)) : sorted
   const top: ItemGroup[] = pinned.length > 0 ? [{ key: 'pinned', label: t('ConversationList.pinned'), rank: -1, items: pinned, families: flatFamilies(pinned) }] : []
   if (by === 'none') return rest.length > 0 ? [...top, { key: 'all', label: null, rank: 0, items: rest, families: flatFamilies(rest) }] : top
+  const pinnedRank = new Map(pinnedProjects.map((key, index) => [key, index]))
   const groups = new Map<string, ItemGroup>()
   for (const item of rest) {
     const { label, rank } = groupOf(item, by)
     const project = by === 'project' ? primaryProject(item) : undefined
     const key = groupKey(item, by)
     const mark = by === 'agent' ? (item.kind !== 'discussion' ? { agent: item.conversation.agent } : { discussions: true as const }) : {}
-    const group = groups.get(key) ?? { key, label, rank, items: [], families: [], ...(project ? { project } : {}), ...mark }
+    const projectPinned = project && pinnedRank.has(projectColorKey(project)) ? { pinned: true as const } : {}
+    const group = groups.get(key) ?? { key, label, rank, items: [], families: [], ...(project ? { project } : {}), ...projectPinned, ...mark }
     group.items.push(item)
     groups.set(key, group)
   }
   for (const group of groups.values()) group.families = itemFamilies(group.items, { nest: by === 'project' && !flat, sort })
-  return [...top, ...[...groups.values()].sort((a, b) => a.rank - b.rank || (a.label ?? '').localeCompare(b.label ?? '', getLocale()))]
+  return [...top, ...[...groups.values()].sort((a, b) => {
+    const byRank = by === 'month' ? b.rank - a.rank : a.rank - b.rank
+    if (byRank !== 0) return byRank
+    const aPin = a.project ? pinnedRank.get(projectColorKey(a.project)) : undefined
+    const bPin = b.project ? pinnedRank.get(projectColorKey(b.project)) : undefined
+    if (aPin !== undefined || bPin !== undefined) {
+      if (aPin === undefined) return 1
+      if (bPin === undefined) return -1
+      if (aPin !== bPin) return aPin - bPin
+    }
+    return (a.label ?? '').localeCompare(b.label ?? '', getLanguage())
+  })]
 }
 
 // A group shows its first few rows, and a few more each time it is asked; the open one stays in
@@ -196,8 +264,9 @@ export function shownFamilies(families: LineageNode<ListItem>[], selected: strin
 // By title or project name, ignoring case. Message text is searched by core, for conversations.
 export function itemMatches(item: ListItem, query: string): boolean {
   const needle = query.toLowerCase()
+  const host = hostOf(item.id)
   const { title, projectPaths } = fields(item)
   const project = primaryProject(item)
-  return [title, ...projectPaths.map(projectName), ...(project && project !== projectPaths[0] ? [projectName(project)] : [])]
+  return [title, ...projectPaths.map((path) => projectName(host, path)), ...(project && project !== projectPaths[0] ? [projectName(host, project)] : [])]
     .some((text) => text.toLowerCase().includes(needle))
 }

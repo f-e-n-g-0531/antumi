@@ -5,7 +5,7 @@ import { ZCodeAppServer } from './zcode-app-server'
 import { detectZCode, findZCode, zcodeCatalog, zcodeInstallation, zcodeProviderCatalog, zcodeSignedIn } from './zcode-cli'
 import { zcodeCommand } from './zcode-command'
 import { ZCODE_MODES } from './zcode-modes'
-import { zcodeTranscripts } from './zcode-transcripts'
+import { zcodeSessionDb, zcodeTranscripts } from './zcode-transcripts'
 import { readZCodeUsage } from './zcode-usage'
 import { zcodeProviderLaunch, zcodeProviderModels } from './zcode-provider'
 
@@ -32,10 +32,12 @@ export const zcode: AgentAdapter = {
   startTimeoutMs: 60_000,
   // It asks before any MCP tool runs, Antumi's among them; the driver lets the read-only ones through.
   mcpApproval: 'agent',
+  turns: { denialInReply: true },
   catalog: zcodeCatalog,
   // The desktop app puts no zcode on PATH; its own runtime is found inside it.
   detect: detectZCode,
   transcripts: zcodeTranscripts(),
+  usageTranscripts: { format: 'zcode', home: () => zcodeSessionDb() },
   signedIn: (home) => zcodeSignedIn(home),
   // The GLM Coding Plan's quota, where ZCode runs on a plan key.
   usage: (home) => readZCodeUsage(home),

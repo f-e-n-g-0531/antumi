@@ -1,6 +1,18 @@
-import { describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { ChatSurfaceContext } from './components/chat-surface'
+import { ChatPlanCard } from './components/ChatPlan'
+import { popupSurface } from './components/RequestPopup'
+import { noticesBetween } from './attention'
+import { t } from './i18n'
+import { describe, expect, it, vi } from 'vitest'
 import { Squad, SquadRun, type Conversation, type ConversationRequest, type Task } from '@antumi/protocol'
 import { followPopupComposition, islandActivity, newlyWaiting, popupKey, popupLabel, popupQueue } from './request-popup'
+import { renderToStaticMarkup } from './test-host'
+
+vi.hoisted(() => {
+  vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
+  vi.stubGlobal('navigator', { userAgent: 'Mac', platform: 'MacIntel' })
+})
 
 const request = (requestId: string, patch: Partial<ConversationRequest> = {}): ConversationRequest => ({
   requestId, kind: 'approval', tool: 'Bash', title: 'pnpm test', decisions: ['allow', 'deny'], open: 1, ...patch
@@ -89,6 +101,53 @@ describe('islandActivity', () => {
 })
 
 describe('popupQueue', () => {
+  const uuid = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`
+  const squad = Squad.parse({
+    id: uuid(1),
+    name: '研发团队',
+    leaderId: uuid(2),
+    archivedAt: null,
+    createdAt: 0,
+    updatedAt: 0,
+    members: [
+      { id: uuid(2), name: '队长', agent: 'claude', capability: 'readOnly' },
+      { id: uuid(3), name: '后端开发', agent: 'codex', capability: 'develop' },
+      { id: uuid(4), name: '代码审查', agent: 'claude', capability: 'readOnly' }
+    ]
+  })
+
+  it('offers team approval on the popup plan only when the task is ready', () => {
+    const chat = awaiting('leader', request('plan', { tool: 'ExitPlanMode' }), { taskId: 't', planOnly: true })
+    const pending = task('t', { conversationId: chat.id, status: 'pending', squadId: squad.id })
+    const render = (dependsOn: string[], status: Task['status'], squads = byId([squad])) => {
+      const tasks = byId([{ ...pending, dependsOn }, task('dep', { status })])
+      const [entry] = popupQueue({ tasks, conversations: byId([chat]) }, new Set())
+      if (!entry) throw new Error('missing plan request')
+      const value = popupSurface('local', entry, chat, tasks, squads)
+      return renderToStaticMarkup(createElement(ChatSurfaceContext.Provider, { value },
+        createElement(ChatPlanCard, { conversationId: chat.id, modes: [], item: {
+          id: 'p', stageId: 's', revision: 1, at: 0, kind: 'approval', requestId: 'plan', tool: 'ExitPlanMode',
+          title: 'Plan', toolItemId: null, detail: 'Plan', decisions: ['allow', 'deny'], resolution: null
+        } })))
+    }
+    const ready = render([], 'running')
+    expect(ready).toContain(squad.name)
+    expect(ready).toContain(t('ChatPlan.startSquadDevelopment'))
+    expect(ready).toContain(t('ChatPlan.savePlanFirstAssignToSquadLater'))
+    expect(ready).not.toContain(t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen'))
+    expect(render(['dep'], 'done')).toContain(t('ChatPlan.startSquadDevelopment'))
+    const unavailable = render([], 'running', {})
+    expect(unavailable).toContain(t('ChatPlan.teamUnavailable'))
+    expect(unavailable).toContain(t('ChatPlan.savePlan'))
+    expect(unavailable).not.toContain(t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen'))
+    expect(unavailable).not.toContain(t('ChatPlan.savePlanFirstExecuteAfterDependenciesFinish'))
+    const blocked = render(['dep'], 'running')
+    expect(blocked).toContain(t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen'))
+    expect(render(['dep'], 'running', {})).toContain(t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen'))
+    expect(blocked).not.toContain(squad.name)
+    expect(blocked).toContain(t('ChatPlan.savePlan'))
+  })
+
   it('keeps a delegated approval actionable from outside the parent conversation', () => {
     const asked = request('delegated')
     const parent = conversation('parent', { chat: { turn: 'running' }, delegation: { open: 1, awaiting: 1, writing: false } })
@@ -133,21 +192,44 @@ describe('popupQueue', () => {
     expect(popupQueue({ conversations, tasks: {} }, closed)).toHaveLength(1)
   })
 
-  it('queues squad leader and multiple members separately with member titles and direct member targets', () => {
-    const uuid = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`
-    const squad = Squad.parse({
-      id: uuid(1),
-      name: '研发团队',
-      leaderId: uuid(2),
-      archivedAt: null,
-      createdAt: 0,
-      updatedAt: 0,
-      members: [
-        { id: uuid(2), name: '队长', agent: 'claude', capability: 'readOnly' },
-        { id: uuid(3), name: '后端开发', agent: 'codex', capability: 'develop' },
-        { id: uuid(4), name: '代码审查', agent: 'claude', capability: 'readOnly' }
-      ]
+  it('surfaces an idle developer’s question once the team is waiting for its result', () => {
+    const id = uuid(11)
+    const runId = uuid(20)
+    const job = task('team', { squadId: squad.id, conversationId: uuid(10) })
+    const run = SquadRun.parse({
+      id: runId, taskId: job.id, squad, leaderConversationId: job.conversationId, state: 'running',
+      permissionMode: 'ask', allowBypass: false, summary: null, createdAt: 0, updatedAt: 0,
+      works: [{ id: uuid(30), memberId: uuid(3), conversationId: id, instruction: '验证', capability: 'develop',
+        state: 'awaiting', result: null, error: null, delivered: false, createdAt: 0, updatedAt: 0 }]
     })
+    const question = request('async:q', { kind: 'question', tool: null, title: '是否发布？', async: true })
+    const snapshot = (state: 'awaiting' | 'running' | 'cancelled', turn: 'idle' | 'running', asked = question) => ({
+      tasks: byId([job]), unseen: {},
+      squadRuns: byId([{ ...run, works: run.works.map(work => ({ ...work, state })) }]),
+      conversations: byId([conversation(id, { squadRunId: runId, chat: { turn, request: asked } })])
+    })
+    const waiting = snapshot('awaiting', 'idle')
+    const target = { kind: 'conversation', id }
+    const notice = { title: squad.name, body: t('SquadWorkPanel.resultHeld'), target }
+    expect(popupQueue(waiting, new Set())).toEqual([{ conversationId: id, title: job.title + ' · 后端开发', target, request: question }])
+    expect(islandActivity(waiting, new Set([id]))).toEqual([])
+    for (const before of [snapshot('running', 'idle'), snapshot('awaiting', 'running')]) {
+      expect(popupQueue(before, new Set())).toEqual([])
+      expect(noticesBetween(before, waiting)).toEqual([notice])
+      expect(noticesBetween(before, waiting, false)).toEqual([])
+    }
+    expect(noticesBetween(waiting, snapshot('awaiting', 'idle'))).toEqual([])
+    expect(noticesBetween({ ...waiting, conversations: {}, squadRuns: {} }, waiting)).toEqual([])
+    expect(popupQueue(snapshot('cancelled', 'idle'), new Set())).toEqual([])
+    const closed = new Set([popupKey(id, question)])
+    expect(popupQueue(waiting, closed)).toEqual([])
+    const more = snapshot('awaiting', 'idle', { ...question, open: 2 })
+    expect(popupQueue(more, closed)).toHaveLength(1)
+    expect(noticesBetween(waiting, more)).toEqual([notice])
+    expect(noticesBetween(more, waiting)).toEqual([])
+  })
+
+  it('queues squad leader and multiple members separately with member titles and direct member targets', () => {
     const leaderId = uuid(10)
     const devId = uuid(11)
     const reviewId = uuid(12)
@@ -178,7 +260,7 @@ describe('popupQueue', () => {
     const leader = awaiting(leaderId, leaderReq, { taskId: squadTask.id, updatedAt: 5 })
     const dev = awaiting(devId, devReq, { squadRunId: runId, title: '你是团队成员「后端开发」。职责：开发', updatedAt: 10, agent: 'codex' })
     const reviewer = awaiting(reviewId, reviewReq, { squadRunId: runId, title: '你是团队成员「代码审查」。职责：审查', updatedAt: 15 })
-    const asyncMember = conversation(asyncId, { squadRunId: runId, chat: { turn: 'idle', request: asyncReq }, updatedAt: 20 })
+    const asyncMember = conversation(asyncId, { squadRunId: runId, chat: { turn: 'running', request: asyncReq }, updatedAt: 20 })
 
     const snapshot = {
       tasks: byId([squadTask]),
@@ -186,7 +268,7 @@ describe('popupQueue', () => {
       squadRuns: byId([squadRun])
     }
 
-    // Leader and both blocking members enter separately; async question stays out.
+    // A question asked in passing while the member's turn runs stays out.
     const queue = popupQueue(snapshot, new Set())
     expect(queue).toEqual([
       { conversationId: leaderId, title: '重构认证模块 · 队长', target: { kind: 'task', id: squadTask.id }, request: leaderReq },

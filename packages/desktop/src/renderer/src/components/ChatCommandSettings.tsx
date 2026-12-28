@@ -1,12 +1,14 @@
 import { t, tr } from '../i18n'
 import { useEffect, useId, useState, type FormEvent } from 'react'
 import { CHAT_COMMAND_ARGUMENTS, ChatCommandFields, MAX_PINNED_CHAT_COMMANDS, type SavedChatCommand } from '@antumi/protocol'
-import { deleteChatCommand, perform, pinChatCommand, saveChatCommand, useCore } from '../core-store'
+import { deleteChatCommand, pinChatCommand, saveChatCommand, useCore, usePerform, useHostKey } from '../core-store'
 import { isShortcut, useShortcutLabel } from '../keyboard-shortcuts'
+import { PluginOriginPill } from './PluginOriginPill'
 import { projectName } from './ProjectPicker'
 import { SettingsEmptyState } from './SettingsEmptyState'
 import { SettingsGroup } from './SettingsControls'
 import { PencilIcon, PinIcon, TerminalIcon } from './icons'
+import { ChatPicker } from './ChatPicker'
 
 type Draft = { id?: string; name: string; description: string; prompt: string; projectPath: string | null }
 
@@ -17,6 +19,7 @@ const EXAMPLES = [
 ] as const
 
 function CommandForm({ draft, projects, onDone }: { draft: Draft; projects: readonly string[]; onDone: () => void }) {
+  const host = useHostKey()
   const submitKey = useShortcutLabel('submit-form')
   const [name, setName] = useState(draft.name)
   const [description, setDescription] = useState(draft.description)
@@ -34,7 +37,7 @@ function CommandForm({ draft, projects, onDone }: { draft: Draft; projects: read
     event?.preventDefault()
     if (!valid || saving) return
     setSaving(true)
-    const saved = await saveChatCommand({ id: draft.id, ...fields })
+    const saved = await saveChatCommand(host, { id: draft.id, ...fields })
     setSaving(false)
     if (saved) onDone()
   }
@@ -78,15 +81,11 @@ function CommandForm({ draft, projects, onDone }: { draft: Draft; projects: read
         />
         <span id={promptHintId} className="chat-command-hint">{tr('ChatCommandSettings.expandsIntoTheComposerForEditingBeforeSending', { CHAT_COMMAND_ARGUMENTS: CHAT_COMMAND_ARGUMENTS })}</span>
       </label>
-      <label className="chat-command-field">
+      <div className="chat-command-field">
         <span>{t('ChatCommandSettings.showInConversations')}</span>
-        <select className="input" value={projectPath ?? ''} onChange={(event) => setProjectPath(event.target.value || null)}>
-          <option value="">{t('ChatCommandSettings.allConversations')}</option>
-          {choices.map((project) => (
-            <option key={project} value={project}>{tr('ChatCommandSettings.only', { value1: projectName(project), project: project })}</option>
-          ))}
-        </select>
-      </label>
+        <ChatPicker label={t('ChatCommandSettings.showInConversations')} value={projectPath ?? ''} placeholder="" size="field" placement="below" onChange={(value) => setProjectPath(value || null)}
+          options={[{ value: '', label: t('ChatCommandSettings.allConversations') }, ...choices.map((project) => ({ value: project, label: t('ChatCommandSettings.only', { value1: projectName(host, project), project }) }))]} />
+      </div>
       <div className="chat-command-actions">
         <button type="button" className="button ghost" onClick={onDone}>{t('ChatCommandSettings.cancel')}</button>
         <button type="submit" className="button primary" disabled={!valid || saving}>{tr('ChatCommandSettings.save', { value1: submitKey && <kbd>{submitKey}</kbd> })}</button>
@@ -97,6 +96,7 @@ function CommandForm({ draft, projects, onDone }: { draft: Draft; projects: read
 
 // pins: whether core keeps pins, and whether all of them are taken.
 function CommandRow({ command, onEdit, pins }: { command: SavedChatCommand; onEdit: () => void; pins: { full: boolean } | null }) {
+  const host = useHostKey()
   const [removing, setRemoving] = useState(false)
   const pinned = command.pinnedAt != null
   // Left focusable when full, so its tooltip can say why.
@@ -108,8 +108,9 @@ function CommandRow({ command, onEdit, pins }: { command: SavedChatCommand; onEd
           <div className="settings-entry-title">
             <strong className="mono">/{command.name}</strong>
             <span className="settings-state-pill" title={command.projectPath ?? undefined}>
-              {command.projectPath ? projectName(command.projectPath) : t('ChatCommandSettings.allConversations')}
+              {command.projectPath ? projectName(host, command.projectPath) : t('ChatCommandSettings.allConversations')}
             </span>
+            {command.pluginId && <PluginOriginPill pluginId={command.pluginId} />}
           </div>
           {command.description && <p>{command.description}</p>}
           <p className="command-library-prompt" title={command.prompt}>{command.prompt}</p>
@@ -121,17 +122,17 @@ function CommandRow({ command, onEdit, pins }: { command: SavedChatCommand; onEd
             aria-pressed={pinned}
             aria-disabled={blocked || undefined}
             data-tooltip={blocked ? t('ChatCommandSettings.pinsFull', { max: MAX_PINNED_CHAT_COMMANDS }) : pinned ? t('ChatCommandSettings.unpinHint') : t('ChatCommandSettings.pinHint')}
-            onClick={() => { if (!blocked) pinChatCommand(command.id, !pinned) }}
+            onClick={() => { if (!blocked) pinChatCommand(host, command.id, !pinned) }}
           >
             <PinIcon />{pinned ? t('ChatCommandSettings.pinned') : t('ChatCommandSettings.pin')}
           </button>}
-          <button type="button" className="button" onClick={onEdit}>{t('chatTools.edit')}</button>
-          <button type="button" className="button ghost" onClick={() => setRemoving(true)}>{t('ChatCommandSettings.delete')}</button>
+          {!command.pluginId && <button type="button" className="button" onClick={onEdit}>{t('chatTools.edit')}</button>}
+          {!command.pluginId && <button type="button" className="button ghost" onClick={() => setRemoving(true)}>{t('ChatCommandSettings.delete')}</button>}
         </div>
       </div>
       {removing && <div className="account-remove-confirm">
         <p>{t('ChatCommandSettings.deleteNamed', { name: command.name })}</p>
-        <button type="button" className="button" onClick={() => deleteChatCommand(command.id)}>{t('McpSettingsSection.confirmDeletion')}</button>
+        <button type="button" className="button" onClick={() => deleteChatCommand(host, command.id)}>{t('McpSettingsSection.confirmDeletion')}</button>
         <button type="button" className="button ghost" onClick={() => setRemoving(false)}>{t('ChatCommandSettings.cancel')}</button>
       </div>}
     </li>
@@ -139,6 +140,7 @@ function CommandRow({ command, onEdit, pins }: { command: SavedChatCommand; onEd
 }
 
 export function ChatCommandSettings() {
+  const perform = usePerform()
   const connected = useCore((s) => s.connection === 'connected')
   const commands = useCore((s) => s.chatCommands)
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -151,7 +153,7 @@ export function ChatCommandSettings() {
 
   useEffect(() => {
     if (connected) void perform((rpc) => rpc.call('projects.recent', {})).then((recent) => setProjects(recent ?? []))
-  }, [connected])
+  }, [connected, perform])
 
   if (!connected) return <p className="settings-empty">{t('ChatCommandSettings.connectToAntumiCoreToView')}</p>
   if (draft) return <SettingsGroup title={draft.id ? t('chatTools.edit') : t('ChatCommandSettings.newCommand')} icon={<PencilIcon />}><CommandForm key={draft.id ?? 'new'} draft={draft} projects={projects} onDone={() => setDraft(null)} /></SettingsGroup>
@@ -167,13 +169,15 @@ export function ChatCommandSettings() {
           <div className="command-starters">
             <h3>{t('ChatCommandSettings.startFromExample')}</h3>
             <p className="settings-note">{t('ChatCommandSettings.exampleHint')}</p>
-            {EXAMPLES.map((example) => (
-              <button key={example.name} type="button" className="command-starter" onClick={() => setDraft({
-                ...NEW_DRAFT, name: example.name, description: t(example.title), prompt: t(example.prompt, { args: CHAT_COMMAND_ARGUMENTS })
-              })}>
-                <span className="mono">/{example.name}</span><span>{t(example.title)}</span><span>{t('chatTools.edit')}</span>
-              </button>
-            ))}
+            <div className="settings-card command-starter-list">
+              {EXAMPLES.map((example) => (
+                <button key={example.name} type="button" className="command-starter" onClick={() => setDraft({
+                  ...NEW_DRAFT, name: example.name, description: t(example.title), prompt: t(example.prompt, { args: CHAT_COMMAND_ARGUMENTS })
+                })}>
+                  <span className="mono">/{example.name}</span><span>{t(example.title)}</span><span>{t('chatTools.edit')}</span>
+                </button>
+              ))}
+            </div>
           </div>
         </>
       ) : (
@@ -186,9 +190,9 @@ export function ChatCommandSettings() {
             {t('ChatCommandSettings.count', { count: visible.length, total: commands.length })}
             {pins && ` · ${t('ChatCommandSettings.pinnedCount', { count: pinnedCount, max: MAX_PINNED_CHAT_COMMANDS })}`}
           </p>
-          <ul className="settings-project-list">
+          {visible.length > 0 && <ul className="settings-card settings-project-list">
             {visible.map((command) => <CommandRow key={command.id} command={command} pins={pins} onEdit={() => setDraft(command)} />)}
-          </ul>
+          </ul>}
           {visible.length === 0 && <div className="settings-filter-empty">
             <p>{t('ChatCommandSettings.noMatches')}</p>
             <button type="button" className="button ghost" onClick={() => setQuery('')}>{t('SidebarSearch.clear')}</button>

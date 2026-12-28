@@ -1,20 +1,23 @@
 import { useId, useMemo, useState } from 'react'
 import type { Conversation } from '@antumi/protocol'
 import { t } from '../i18n'
-import { selectConversation, useCore } from '../core-store'
+import { selectConversation, useCore, useHostKey } from '../core-store'
 import { agentLabel } from '../labels'
 import { timeAgo } from '../conversation-state'
 import { archivedByProject, type ArchivedGroup } from '../archived-conversations'
 import { deleteConversations } from './ConversationActions'
+import { ProfileAvatar } from './AgentAvatar'
 import { AgentIcon, ChevronRightIcon } from './icons'
 import { Spinner } from './Spinner'
 import { projectName } from './ProjectPicker'
+import { coreOf } from '../hosts'
 
 // Picked by row, by project or all at once, then deleted together. Rows leave as core says they went.
 export function ArchivedConversationSettings() {
+  const host = useHostKey()
   const connected = useCore((s) => s.connection === 'connected')
   const conversations = useCore((s) => s.conversations)
-  const groups = useMemo(() => archivedByProject(Object.values(conversations), projectName), [conversations])
+  const groups = useMemo(() => archivedByProject(Object.values(conversations), (path) => projectName(host, path)), [conversations, host])
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set())
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<ReadonlyMap<string, boolean>>(new Map())
@@ -23,7 +26,7 @@ export function ArchivedConversationSettings() {
   const needle = query.trim().toLowerCase()
   const visible = needle
     ? groups.flatMap((group) => {
-      const found = group.project && projectName(group.project).toLowerCase().includes(needle)
+      const found = group.project && projectName(host, group.project).toLowerCase().includes(needle)
         ? group.conversations
         : group.conversations.filter((conversation) => conversation.title.toLowerCase().includes(needle))
       return found.length ? [{ ...group, conversations: found }] : []
@@ -48,7 +51,7 @@ export function ArchivedConversationSettings() {
       await deleteConversations(picked.map((conversation) => conversation.id))
     } finally {
       // What went is gone from the store; only what is still archived stays picked.
-      const left = new Set(Object.values(useCore.getState().conversations).filter((each) => each.archivedAt != null).map((each) => each.id))
+      const left = new Set(Object.values(coreOf(host).getState().conversations).filter((each) => each.archivedAt != null).map((each) => each.id))
       setChosen((current) => new Set([...current].filter((id) => left.has(id))))
       setBusy(false)
     }
@@ -97,11 +100,12 @@ function ArchivedGroupRows({ group, chosen, busy, expanded, toggle, onExpand }: 
   toggle: (ids: readonly string[], on: boolean) => void
   onExpand: () => void
 }) {
+  const host = useHostKey()
   const listId = useId()
   const ids = group.conversations.map((conversation) => conversation.id)
   const selected = ids.filter((id) => chosen.has(id)).length
   const all = selected === ids.length
-  const name = group.project ? projectName(group.project) : t('ArchivedConversationSettings.noProject')
+  const name = group.project ? projectName(host, group.project) : t('ArchivedConversationSettings.noProject')
   return (
     <section className="session-import-group">
       <div className="session-import-folder">
@@ -128,7 +132,7 @@ function ArchivedRow({ conversation, checked, busy, toggle }: { conversation: Co
     <li className="settings-project session-import-row">
       <input type="checkbox" checked={checked} disabled={busy} onChange={(event) => toggle([conversation.id], event.target.checked)}
         aria-label={t('SessionImportSettings.select', { value1: conversation.title })} />
-      <span className="session-import-agent" title={agentLabel(conversation.agent)}><AgentIcon agent={conversation.agent} /></span>
+      <span className="session-import-agent" title={conversation.profile?.name ?? agentLabel(conversation.agent)}>{conversation.profile ? <ProfileAvatar profile={conversation.profile} /> : <AgentIcon agent={conversation.agent} />}</span>
       <span className="session-import-title" title={conversation.title}>{conversation.title}</span>
       <span className="muted session-import-time" title={t('ArchivedConversationSettings.archivedAt')}>{timeAgo(conversation.archivedAt ?? conversation.updatedAt, Date.now())}</span>
       <button type="button" className="button ghost" onClick={() => selectConversation(conversation.id)}>{t('SessionImportSettings.open')}</button>

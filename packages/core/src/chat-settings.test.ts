@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { ChatSettingsStore } from './chat-settings'
 import { Rejection } from './rejection'
 
 const defaultConcurrency = {}
+const TOOLS = { terminal: true, pullRequests: true, browser: true, squadCalls: true, taskCalls: true, wakes: true, conversationLink: true, devices: false, profiles: false, squads: false, schedules: false, routines: false, skills: false, chatCommands: false }
 
 describe('ChatSettingsStore', () => {
   let root: string
@@ -22,20 +23,40 @@ describe('ChatSettingsStore', () => {
 
   afterEach(() => rmSync(root, { recursive: true, force: true }))
 
+  it('claims Raccoon login points only after opt-in and remembers turning it off', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load(true)).raccoonLoginPoints).toBe(false)
+    await store.update({ raccoonLoginPoints: true })
+    await store.update({ wireLog: true })
+    const reopened = new ChatSettingsStore(file, () => {})
+    expect((await reopened.load()).raccoonLoginPoints).toBe(true)
+    await reopened.update({ raccoonLoginPoints: false })
+    expect((await store.load()).raccoonLoginPoints).toBe(false)
+  })
+
+  it('only allows agents to choose Fast after opt-in and persists revocation', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    await store.load()
+    await store.update({ allowAgentFast: true })
+    expect((await new ChatSettingsStore(file, () => {}).load()).allowAgentFast).toBe(true)
+    await store.update({ allowAgentFast: false })
+    expect((await new ChatSettingsStore(file, () => {}).load()).allowAgentFast).toBe(false)
+  })
+
   it('suggests the next message and allows scheduled runs everything, and keeps what the user changed', async () => {
     const store = new ChatSettingsStore(file, (settings) => changes.push(settings))
-    expect(await store.load()).toEqual({ promptSuggestions: true, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
+    expect(await store.load()).toEqual({ promptSuggestions: true, promptSuggestionsByAgent: { claude: true, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: false, isolatedHistoryByAgent: {}, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
 
-    await store.update({ promptSuggestions: false })
+    await store.update({ promptSuggestions: false, isolatedHistory: true })
     // A client from before asking for the careful mode gets this one; told of it, the home is owed nothing more.
     await store.update({ unattendedMode: 'acceptEdits', unattendedWidened: false })
     expect(changes).toEqual([
-      { promptSuggestions: false, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS },
-      { promptSuggestions: false, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: false, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS }
+      { promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: true, isolatedHistoryByAgent: { codex: true }, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS },
+      { promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: false, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: true, isolatedHistoryByAgent: { codex: true }, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS }
     ])
 
     const reopened = new ChatSettingsStore(file, () => {})
-    expect(await reopened.load()).toEqual({ promptSuggestions: false, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: false, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
+    expect(await reopened.load()).toEqual({ promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: false, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: true, isolatedHistoryByAgent: { codex: true }, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
   })
 
   it('allows every scheduled run everything, and owes word of it once to a home that kept them careful, file or not', async () => {
@@ -59,9 +80,59 @@ describe('ChatSettingsStore', () => {
 
   it('falls back to the default for a file it cannot read', async () => {
     writeFileSync(file, '{"promptSuggestions": "nope", "unattendedMode": "yolo", "defaultPermissionMode": "everything", "projectColors": {"/a": "nope"}}')
-    expect(await new ChatSettingsStore(file, () => {}).load()).toEqual({ promptSuggestions: true, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toEqual({ promptSuggestions: true, promptSuggestionsByAgent: { claude: true, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: false, isolatedHistoryByAgent: {}, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
     writeFileSync(file, 'not json')
-    expect(await new ChatSettingsStore(file, () => {}).load()).toEqual({ promptSuggestions: true, titleNaming: 'first', titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, wireLog: false, userBrowser: true, readHistory: true, userTodos: true, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, resetAnnouncements: true, disabledAgents: [], pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, agentBackends: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toEqual({ promptSuggestions: true, promptSuggestionsByAgent: { claude: true, codex: true }, titleNaming: 'first', productHelpEnabled: true, titleModels: {}, unattendedMode: 'bypass', unattendedWidened: true, defaultPermissionMode: null, maxConcurrentAgents: 20, agentConcurrency: defaultConcurrency, agentStartTimeoutSeconds: {}, wireLog: false, claudeAutoCompactWindow: null, codexContextWindow: null, codexAutoCompactLimit: null, userBrowser: true, readHistory: true, isolatedHistory: false, isolatedHistoryByAgent: {}, userTodos: true, antumiTools: TOOLS, knowledgeBase: null, autoArchiveDays: null, worktreeCleanDays: 7, worktreeRoot: null, projectWorktreeRoots: {}, resetAnnouncements: true, raccoonLoginPoints: false, disabledAgents: [], allowAgentFast: false, pullRequestAutoAccept: false, projectColors: {}, codingRulesEnabled: false, pluginDeveloperMode: false, agentBackends: {}, agentDefaultModels: {}, agentProxy: DEFAULT_AGENT_PROXY_SETTINGS })
+  })
+
+  it('carries the one next-message switch of before to both agents, then keeps each its own', async () => {
+    writeFileSync(file, JSON.stringify({ promptSuggestions: false }))
+    const store = new ChatSettingsStore(file, () => {})
+    expect(await store.load()).toMatchObject({ promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: false } })
+    await store.update({ promptSuggestionsByAgent: { codex: true } })
+    expect(store.current()).toMatchObject({ promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: true } })
+    // A client from before knows Claude Code alone.
+    await store.update({ promptSuggestions: true })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toMatchObject({ promptSuggestions: true, promptSuggestionsByAgent: { claude: true, codex: true } })
+    await store.update({ promptSuggestionsByAgent: { claude: false } })
+    expect(store.current()).toMatchObject({ promptSuggestions: false, promptSuggestionsByAgent: { claude: false, codex: true } })
+  })
+
+  it('migrates Codex history isolation and keeps concurrent changes for different agents', async () => {
+    writeFileSync(file, JSON.stringify({ isolatedHistory: true }))
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load()).isolatedHistoryByAgent).toEqual({ codex: true })
+    await Promise.all([
+      store.update({ isolatedHistoryByAgent: { dsh: true } }),
+      store.update({ isolatedHistoryByAgent: { kimi: true } })
+    ])
+    await store.update({ isolatedHistoryByAgent: { codex: false } })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toMatchObject({
+      isolatedHistory: false, isolatedHistoryByAgent: { codex: false, dsh: true, kimi: true }
+    })
+  })
+
+  it('keeps a Claude Code compaction window and clears it', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load()).claudeAutoCompactWindow).toBeNull()
+    await store.update({ claudeAutoCompactWindow: 200_000 })
+    await store.update({ promptSuggestions: false })
+    expect((await new ChatSettingsStore(file, () => {}).load()).claudeAutoCompactWindow).toBe(200_000)
+    await store.update({ claudeAutoCompactWindow: null })
+    expect((await new ChatSettingsStore(file, () => {}).load()).claudeAutoCompactWindow).toBeNull()
+    expect(() => ChatSettings.partial().parse({ claudeAutoCompactWindow: 99_999 })).toThrow()
+    expect(ChatSettings.partial().parse({ claudeAutoCompactWindow: 100_000 })).toEqual({ claudeAutoCompactWindow: 100_000 })
+  })
+
+  it('keeps the Codex context window and compaction limit apart, and clears each', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    await store.load()
+    await store.update({ codexContextWindow: 872_000 })
+    await store.update({ codexAutoCompactLimit: 400_000 })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toMatchObject({ codexContextWindow: 872_000, codexAutoCompactLimit: 400_000 })
+    await store.update({ codexContextWindow: null })
+    expect(await new ChatSettingsStore(file, () => {}).load()).toMatchObject({ codexContextWindow: null, codexAutoCompactLimit: 400_000 })
+    expect(() => ChatSettings.partial().parse({ codexContextWindow: 49_999 })).toThrow()
   })
 
   it('defaults new conversation permission mode to null, persists a picked mode, and resets back to null', async () => {
@@ -118,6 +189,24 @@ describe('ChatSettingsStore', () => {
     expect(() => ChatSettings.parse({ promptSuggestions: true, maxConcurrentAgents: 0 })).toThrow()
   })
 
+  it('persists per-agent startup timeouts, clears one with null, and ignores corrupt entries', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    await store.load()
+    await store.update({ agentStartTimeoutSeconds: { cursor: 120 } })
+    await store.update({ agentStartTimeoutSeconds: { claude: 45 } })
+    expect(store.current().agentStartTimeoutSeconds).toEqual({ cursor: 120, claude: 45 })
+    expect((await new ChatSettingsStore(file, () => {}).load()).agentStartTimeoutSeconds).toEqual({ cursor: 120, claude: 45 })
+    await store.update({ agentStartTimeoutSeconds: { cursor: null } })
+    expect(store.current().agentStartTimeoutSeconds).toEqual({ claude: 45 })
+    expect((await new ChatSettingsStore(file, () => {}).load()).agentStartTimeoutSeconds).toEqual({ claude: 45 })
+    await expect(store.update({ agentStartTimeoutSeconds: { cursor: 5 } })).rejects.toThrow()
+    await expect(store.update({ agentStartTimeoutSeconds: { cursor: 4000 } })).rejects.toThrow()
+    const released = z.object({ agentConcurrency: z.partialRecord(z.enum(['claude', 'codex']), z.number().int().min(1).max(50)).optional() })
+    expect(released.safeParse(store.current()).success).toBe(true)
+    writeFileSync(file, JSON.stringify({ version: 1, agentStartTimeoutSeconds: { claude: 'slow', cursor: 90 } }))
+    expect((await new ChatSettingsStore(file, () => {}).load()).agentStartTimeoutSeconds).toEqual({ cursor: 90 })
+  })
+
   it('archives nothing on its own until the user picks a number of days, and turns it off again', async () => {
     const store = new ChatSettingsStore(file, () => {})
     expect((await store.load()).autoArchiveDays).toBeNull()
@@ -162,6 +251,32 @@ describe('ChatSettingsStore', () => {
     expect((await new ChatSettingsStore(file, () => {}).load()).worktreeRoot).toBeNull()
   })
 
+  it('keeps per-project worktree roots by project, checked once per change and cleared when left out', async () => {
+    const project = path.join(root, 'repo')
+    const other = path.join(root, 'other')
+    const checked: [string, string | undefined][] = []
+    const store = new ChatSettingsStore(file, () => {}, async (root, at) => {
+      checked.push([root, at])
+      if (root === 'bad') throw new Rejection('worktree-root-not-ignored', root)
+      return root === 'rel' ? path.join(project, 'worktrees') : root
+    })
+    await store.load()
+    await store.update({ projectWorktreeRoots: { [project]: 'rel', [other]: '/data/other' } })
+    expect(checked).toEqual([['rel', project], ['/data/other', other]])
+    expect(store.current().projectWorktreeRoots).toEqual({ [project]: path.join(project, 'worktrees'), [other]: '/data/other' })
+    // Unchanged canonical entries are not checked again; a project left out goes back to the global root.
+    checked.length = 0
+    const saved = store.current().projectWorktreeRoots
+    await store.update({ projectWorktreeRoots: { [project]: saved[project] ?? '' } })
+    expect(checked).toEqual([])
+    expect(store.current().projectWorktreeRoots).toEqual({ [project]: path.join(project, 'worktrees') })
+    await expect(store.update({ projectWorktreeRoots: { [project]: 'bad' } })).rejects.toMatchObject({ reason: 'worktree-root-not-ignored' })
+    expect(store.current().projectWorktreeRoots).toEqual({ [project]: path.join(project, 'worktrees') })
+    await expect(store.update({ projectWorktreeRoots: { repo: '/x' } })).rejects.toMatchObject({ reason: 'invalid-params' })
+    await expect(new ChatSettingsStore(file, () => {}).update({ projectWorktreeRoots: { [project]: '/x' } })).rejects.toMatchObject({ reason: 'worktree-root-unsupported' })
+    expect((await new ChatSettingsStore(file, () => {}).load()).projectWorktreeRoots).toEqual({ [project]: path.join(project, 'worktrees') })
+  })
+
   it('lets an agent drive the user\'s own browser until the user turns it off', async () => {
     const store = new ChatSettingsStore(file, () => {})
     expect((await store.load()).userBrowser).toBe(true)
@@ -183,11 +298,33 @@ describe('ChatSettingsStore', () => {
     expect((await new ChatSettingsStore(file, () => {}).load()).userTodos).toBe(false)
   })
 
+  it('gives agents every group of Antumi tools but managing Antumi, and keeps each group the user switches', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load()).antumiTools).toEqual(TOOLS)
+    await store.update({ antumiTools: { routines: true } })
+    await store.update({ antumiTools: { browser: false } })
+    expect((await new ChatSettingsStore(file, () => {}).load()).antumiTools).toEqual({ ...TOOLS, routines: true, browser: false })
+  })
+
+  it('falls back on the default of each group when the file holds something else for it', async () => {
+    writeFileSync(file, JSON.stringify({ version: 1, antumiTools: { terminal: false, browser: 'no', someday: true } }))
+    expect((await new ChatSettingsStore(file, () => {}).load()).antumiTools).toEqual({ ...TOOLS, terminal: false })
+    writeFileSync(file, JSON.stringify({ version: 1, antumiTools: 'all' }))
+    expect((await new ChatSettingsStore(file, () => {}).load()).antumiTools).toEqual(TOOLS)
+  })
+
   it('keeps no wire log until the user turns it on', async () => {
     const store = new ChatSettingsStore(file, () => {})
     expect((await store.load()).wireLog).toBe(false)
     await store.update({ wireLog: true })
     expect((await new ChatSettingsStore(file, () => {}).load()).wireLog).toBe(true)
+  })
+
+  it('keeps the plugin developer switch off by default and persists it', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load()).pluginDeveloperMode).toBe(false)
+    await store.update({ pluginDeveloperMode: true })
+    expect((await new ChatSettingsStore(file, () => {}).load()).pluginDeveloperMode).toBe(true)
   })
 
   it('keeps unified coding rules off by default and persists toggles', async () => {
@@ -273,5 +410,63 @@ describe('ChatSettingsStore', () => {
     expect(store.current().knowledgeBase).toEqual({ path: '/notes', write: false, kind: 'markdown' })
     await store.update({ userBrowser: false })
     expect((await new ChatSettingsStore(file, () => {}).load()).knowledgeBase).toEqual({ path: '/notes', write: false, kind: 'markdown' })
+  })
+
+  it('persists per-agent default models, preserves other agents on patch, and clears one with null', async () => {
+    const store = new ChatSettingsStore(file, () => {})
+    expect((await store.load()).agentDefaultModels).toEqual({})
+    await store.update({ agentDefaultModels: { codex: { model: 'gpt-6.3-astra', effort: 'high' } } })
+    await store.update({ agentDefaultModels: { claude: { model: 'opus' } } })
+    expect((await new ChatSettingsStore(file, () => {}).load()).agentDefaultModels).toEqual({
+      codex: { model: 'gpt-6.3-astra', effort: 'high' },
+      claude: { model: 'opus' }
+    })
+    await store.update({ agentDefaultModels: { codex: null } })
+    expect((await new ChatSettingsStore(file, () => {}).load()).agentDefaultModels).toEqual({
+      claude: { model: 'opus' }
+    })
+  })
+
+  it('keeps known agentDefaultModels and preserves unknown agent entries across disk read/write round-trips', async () => {
+    const rawUnknown = { model: 'future-1', effort: 'ultra', futureOption: true }
+    writeFileSync(file, JSON.stringify({
+      version: 1,
+      promptSuggestions: true,
+      agentDefaultModels: {
+        claude: { model: 'opus', effort: 'max' },
+        codex: { model: '' },
+        'agent-from-later': rawUnknown,
+        __proto__: { model: 'ignored' }
+      }
+    }))
+    const store = new ChatSettingsStore(file, (settings) => changes.push(settings))
+    const loaded = await store.load()
+    // Valid known entry survives both unknown agent key and another corrupted known entry.
+    expect(loaded.agentDefaultModels).toEqual({ claude: { model: 'opus', effort: 'max' } })
+
+    // Unrelated update must not strip unknown agent entries from disk while keeping runtime/broadcast known-only.
+    await store.update({ promptSuggestions: false })
+    expect(store.current().agentDefaultModels).toEqual({ claude: { model: 'opus', effort: 'max' } })
+    expect(changes.at(-1)?.agentDefaultModels).toEqual({ claude: { model: 'opus', effort: 'max' } })
+    expect(JSON.parse(readFileSync(file, 'utf8')).agentDefaultModels).toEqual({
+      claude: { model: 'opus', effort: 'max' },
+      'agent-from-later': rawUnknown
+    })
+
+    // Updating another known agent and clearing claude still preserves the unknown agent entry on disk.
+    await store.update({ agentDefaultModels: { codex: { model: 'gpt-6.3-astra', effort: 'high' } } })
+    await store.update({ agentDefaultModels: { claude: null, codex: null } })
+    expect(store.current().agentDefaultModels).toEqual({})
+    expect(JSON.parse(readFileSync(file, 'utf8')).agentDefaultModels).toEqual({
+      'agent-from-later': rawUnknown
+    })
+
+    // Reloading into a fresh store and saving again still preserves the unknown entry verbatim.
+    const reopened = new ChatSettingsStore(file, () => {})
+    expect((await reopened.load()).agentDefaultModels).toEqual({})
+    await reopened.update({ userBrowser: false })
+    expect(JSON.parse(readFileSync(file, 'utf8')).agentDefaultModels).toEqual({
+      'agent-from-later': rawUnknown
+    })
   })
 })

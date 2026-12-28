@@ -3,14 +3,15 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, readFileSync, readdirSync
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Transcript, TranscriptSummary } from './agent-transcripts'
 import { AttachmentStore } from './attachment-store'
 import { ConversationService, type ConversationEvent } from './conversation-service'
 import { ConversationStore } from './conversation-store'
 import { fakeChatDaemon } from './fake-chat-agent'
+import * as workspaces from './git-workspaces'
 import { ProjectRegistry } from './project-registry'
-import { SessionImports } from './session-imports'
+import { SessionImports, scratchRoots } from './session-imports'
 import { TaskStore } from './task-store'
 
 const SESSION = '0b6c1f9e-6a7d-4d0e-9f43-2a51c3e1b001'
@@ -89,6 +90,30 @@ describe('SessionImports', () => {
     store.close()
     tasks.close()
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('discovers recent sources without probing projects until the user opens the list', async () => {
+    const probe = vi.spyOn(workspaces, 'projectGroupPaths')
+    try {
+      summaries = [summary(SESSION), summary('gone', { cwd: path.join(root, 'missing') })]
+      expect(await imports.discover()).toEqual(['claude'])
+      expect(probe).not.toHaveBeenCalled()
+      expect(await imports.list()).toContainEqual(expect.objectContaining({ sessionId: 'gone', problem: 'missing-cwd' }))
+      expect(probe).toHaveBeenCalledTimes(1)
+      now += 31 * 24 * 60 * 60 * 1000
+      expect(await imports.discover()).toEqual([])
+    } finally {
+      probe.mockRestore()
+    }
+  })
+
+  it('lists every session run within given folders, whatever its age, under the nearest one', async () => {
+    now = 100 * 24 * 60 * 60 * 1000
+    const inner = path.join(project, 'trees', 'fix')
+    mkdirSync(inner, { recursive: true })
+    summaries = [summary('old', { modifiedAt: 1 }), summary('inner', { cwd: inner, modifiedAt: 2 }), summary('elsewhere', { cwd: root, modifiedAt: now })]
+    const listed = await imports.listWithin(new Map([[project, project], [inner, '/other']]))
+    expect(listed.map((session) => [session.sessionId, session.projectGroupPath])).toEqual([['inner', '/other'], ['old', project]])
   })
 
   it('lists sessions active in the last 30 days, including older conversations recently used', async () => {
@@ -367,4 +392,21 @@ describe('SessionImports', () => {
     expect(events.filter((event) => event.type === 'importedItems').at(-1)).toMatchObject({ replaceStage: stage.id })
   })
 
+})
+
+describe('scratch folders', () => {
+  // HarmonyOS PC sets TMPDIR to the user's home: treating it as scratch hides every project there.
+  it('does not call a temp folder scratch when the home sits inside it', () => {
+    expect(scratchRoots('/storage/Users/currentUser', '/storage/Users/currentUser', '/storage/Users/currentUser/.antumi'))
+      .toEqual(['/tmp', '/private/tmp'])
+  })
+
+  it('keeps an ordinary temp folder apart from the home', () => {
+    expect(scratchRoots('/var/folders/x/T', '/Users/me', '/Users/me/.antumi'))
+      .toEqual(['/var/folders/x/T', '/tmp', '/private/tmp'])
+  })
+
+  it('lists a root once even when the temp folder is that root', () => {
+    expect(scratchRoots('/tmp', '/Users/me', '/Users/me/.antumi')).toEqual(['/tmp', '/private/tmp'])
+  })
 })

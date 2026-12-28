@@ -1,10 +1,11 @@
 import { useEffect, useId, useState } from 'react'
-import { applicableWriteback, EMPTY_WRITEBACK, NO_WRITEBACK_OPTIONS, translatedText, WRITEBACK_STAGES, type SourceWritebackConfig, type WritebackLane, type WritebackOptions, type WritebackPerson, type WritebackRuleHints, type WritebackStage, type WritebackType } from '@antumi/protocol'
-import { perform, useCore } from '../core-store'
-import { getLocale, t } from '../i18n'
+import { applicableWriteback, EMPTY_WRITEBACK, NO_WRITEBACK_OPTIONS, WRITEBACK_STAGES, type SourceWritebackConfig, type WritebackLane, type WritebackOptions, type WritebackPerson, type WritebackRuleHints, type WritebackStage, type WritebackType } from '@antumi/protocol'
+import { useCore, usePerform } from '../core-store'
+import { t, translated } from '../i18n'
 import { ChatPicker } from './ChatPicker'
 import { rebaseWritebackDraft, type WritebackDraft } from '../source-writeback-draft'
 import { ChevronRightIcon, CloseIcon, ListIcon } from './icons'
+import { joinSemicolons } from '../text-punctuation'
 
 const CUSTOM = '\u0000custom'
 
@@ -26,8 +27,8 @@ function StageFields({ rules, hints, comments, onChange }: { rules: Rules; hints
   const statusField = (stage: WritebackStage, label: string) => {
     const hint = hints?.[stage]
     if (hint === false) return null
-    const stageHint = hint ? translatedText(hint, getLocale()) : undefined
-    const presets = (hint?.presets ?? []).map((preset) => ({ value: preset.value, label: translatedText(preset, getLocale()).label }))
+    const stageHint = hint ? translated(hint) : undefined
+    const presets = (hint?.presets ?? []).map((preset) => ({ value: preset.value, label: translated(preset).label }))
     const custom = hint?.custom ?? true
     const value = rules[stage].status
     const known = presets.some((preset) => preset.value === value)
@@ -80,6 +81,7 @@ export function SourceWritebackSettings({ provider, instance, config, hints, com
   provider: string; instance: string; config: SourceWritebackConfig | undefined; hints?: WritebackRuleHints | undefined; comments?: boolean | undefined
   lanes?: readonly WritebackLane[] | undefined; options?: WritebackOptions | undefined; types?: readonly LaneType[] | undefined
 }) {
+  const perform = usePerform()
   const id = useId()
   const supported = useCore((state) => state.rpc?.features.includes('source-writeback-per-type') ?? false)
   const questions = useCore((state) => state.rpc?.features.includes('source-tracker-questions') ?? false)
@@ -106,7 +108,7 @@ export function SourceWritebackSettings({ provider, instance, config, hints, com
   const typeOf = (typeId: string) => types.find((type) => type.id === typeId)
   const typeLabel = (lane: Pick<WritebackLane, 'typeId' | 'scopeId' | 'name'>) => {
     const type = typeOf(lane.typeId)
-    const name = type ? translatedText(type, getLocale()).label : lane.name || lane.typeId
+    const name = type ? translated(type).label : lane.name || lane.typeId
     return lane.scopeId ? `${name} · ${lane.scopeId}` : name
   }
   const entries: Pick<WritebackLane, 'typeId' | 'scopeId' | 'name'>[] = types.map((type) => ({ typeId: type.id, name: type.label }))
@@ -122,7 +124,7 @@ export function SourceWritebackSettings({ provider, instance, config, hints, com
       const rule = rules[stage]
       return [rule.status ? `${t(`SourceWriteback.trigger.${stage}`)} → ${rule.status}` : '', 'comment' in rule && rule.comment ? `${t(`SourceWriteback.trigger.${stage}`)} · ${t('SourceWriteback.planComment')}` : ''].filter(Boolean)
     })
-    return details.join('；') || t('SourceWriteback.noActions')
+    return joinSemicolons(details) || t('SourceWriteback.noActions')
   }
   return <section className="auto-investigation-settings source-writeback-settings">
     <h3 className="source-settings-title"><ListIcon />{t('SourceWriteback.rules')}</h3>
@@ -134,6 +136,7 @@ export function SourceWritebackSettings({ provider, instance, config, hints, com
           const key = laneKey(entry)
           const lane = draft.lanes.find((each) => laneKey(each) === key)
           const type = typeOf(entry.typeId)
+          const laneHints = type?.rules ?? hints
           const label = typeLabel(entry)
           const blank: WritebackLane = { ...entry, mode: 'on', ...rulesOf({ ...entry, mode: 'on' }) }
           const copies = draft.lanes.filter((each) => each.mode === 'on' && laneKey(each) !== key)
@@ -158,8 +161,8 @@ export function SourceWritebackSettings({ provider, instance, config, hints, com
                     if (from) setLane(key, { ...lane, ...rulesOf(from) })
                   }} />
                 </label>}
-                <StageFields rules={rulesOf(lane)} hints={type?.rules ?? hints} comments={comments} onChange={(rules) => setLane(key, { ...lane, ...rules })} />
-                <p className="settings-field-hint">{t('SourceWriteback.namesHint')}</p>
+                <StageFields rules={rulesOf(lane)} hints={laneHints} comments={comments} onChange={(rules) => setLane(key, { ...lane, ...rules })} />
+                {allowsCustomStatus(laneHints) && <p className="settings-field-hint">{t('SourceWriteback.namesHint')}</p>}
               </>}
             </div>
           </details>
@@ -221,6 +224,17 @@ function Responders({ people, onChange }: { people: readonly WritebackPerson[]; 
     </div>}
     <p className="settings-field-hint">{t('SourceWriteback.respondersHint')}</p>
   </div>
+}
+
+// Whether any active writeback stage in this lane can take a user-typed status
+// name. A plugin whose stages are all disabled or fixed presets gets no
+// "type the status name" hint under its fields.
+export function allowsCustomStatus(hints: WritebackRuleHints | undefined): boolean {
+  return WRITEBACK_STAGES.some((stage) => {
+    const hint = hints?.[stage]
+    if (hint === false) return false
+    return (hint?.custom ?? true) || !(hint?.presets?.length)
+  })
 }
 
 // Stages whose saved name is none of the presets, so they open on the text box.

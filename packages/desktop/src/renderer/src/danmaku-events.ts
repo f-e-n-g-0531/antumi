@@ -6,7 +6,7 @@ import {
 import { doingText, memberProgress } from './squad-progress'
 import { agentLabel } from './labels'
 import type { DanmakuScope } from './danmaku-preferences'
-import type { Section } from './core-store'
+import type { Section } from './window-store'
 
 export type DanmakuJumpTarget =
   | { kind: 'task'; id: string }
@@ -112,7 +112,7 @@ function conversationState(conv: Conversation): DanmakuActivity['state'] | null 
   if (conv.sessionId && turn === 'awaiting') return 'awaiting'
   if (conv.sessionId && (turn === 'running' || conv.starting)) return 'running'
   if (conv.lastTurn?.state === 'failed') return 'failed'
-  if (conv.lastTurn?.state === 'completed') return 'completed'
+  if (conv.lastTurn?.state === 'completed') return conv.lastTurn.quiet ? null : 'completed'
   return null
 }
 

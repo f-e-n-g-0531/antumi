@@ -1,4 +1,5 @@
-import type { ChatItem, ToolCall, TurnEnd, UsageLimit } from './chat'
+import type { ChatItem, Question, RunNote, ToolCall, TurnEnd, UsageLimit } from './chat'
+import { scheduledRunIn } from './message-notes'
 import { resourceKey, say, sayIfKnown } from './words'
 
 // The chat's words, as the Android app puts them (packages/mobile/src/chat-text.ts and
@@ -15,6 +16,7 @@ const TOOL_NAMES: Record<string, string> = {
 
 // Antumi's own tools, by the name after its MCP server.
 const ANTUMI_TOOLS: Record<string, string> = {
+  ask_user: 'ask_user', wake_me: 'wake_me', wake_cancel: 'wake_cancel', conversation_link: 'conversation_link', antumi_propose: 'propose',
   show_preview: 'preview', browser_bookmarks: 'find_bookmarks', user_todo_list: 'list_todos', user_todo_add: 'add_todo', user_todo_check: 'check_todo',
   history_list: 'view_records', history_read: 'read_records', terminal_run: 'run_in_terminal', terminal_read: 'read_terminal', terminal_stop: 'stop_terminal',
   browser_navigate: 'browser_navigate', browser_snapshot: 'browser_snapshot', browser_screenshot: 'browser_screenshot', browser_click: 'browser_click',
@@ -25,7 +27,7 @@ const ANTUMI_TOOLS: Record<string, string> = {
 
 const MCP_TOOL = /^mcp__(.+?)__(.+)$/
 
-function antumiToolName(name: string): string | null {
+export function antumiToolName(name: string): string | null {
   if (name.startsWith('mcp__antumi__')) return name.slice('mcp__antumi__'.length)
   if (name.startsWith('antumi.')) return name.slice('antumi.'.length)
   return null
@@ -122,6 +124,21 @@ export function formatTokens(count: number): string {
   return `${(count / 1000000).toFixed(1)}M`
 }
 
+// How full the context is, as the chat's title says it: by share of the window, or only the tokens
+// where the agent reports no window; tinted as it nears full, at the desktop's thresholds.
+export interface ContextUse {
+  text: string
+  // quiet, warning or danger
+  tone: string
+}
+
+export function contextUse(used: number | null, window: number | null): ContextUse | null {
+  if (used === null) return null
+  if (window === null || window <= 0) return { text: say('context_use_value', formatTokens(used)), tone: 'quiet' }
+  const ratio = Math.min(1, used / window)
+  return { text: say('context_use_value', `${Math.round(ratio * 100)}%`), tone: ratio < 0.6 ? 'quiet' : ratio < 0.85 ? 'warning' : 'danger' }
+}
+
 export function workedFor(durationMs: number): string {
   const seconds = Math.max(1, Math.round(durationMs / 1000))
   if (seconds < 60) return say('duration_seconds', seconds)
@@ -163,6 +180,7 @@ export function turnText(turn: TurnEnd, now: number): string {
 }
 
 export function usageLimitText(limit: UsageLimit, now: number): string {
+  if (limit.rateLimited) return limit.resetsAt === null ? say('workbuddy_rate_limited') : say('workbuddy_rate_limited_until', clock(limit.resetsAt, now))
   if (limit.status === 'retrying') return say('usage_limit_resuming')
   if (limit.status === 'continued') return limit.continuedAt === null ? say('usage_limit_resumed') : say('usage_limit_resumed_at', clock(limit.continuedAt, now))
   if (limit.status === 'waiting' && limit.autoContinue && limit.continueAt !== null) return say('usage_limit_auto_at', clock(limit.continueAt, now))
@@ -182,6 +200,51 @@ export function resolutionText(resolution: string | null): string {
   return resolution === 'answered' ? say('resolution_answered') : say('resolution_cancelled')
 }
 
+// Who sent a message the user did not: a wake-up the agent booked itself, or a scheduled run; ''
+// for the user's own.
+export function runLabel(text: string): string {
+  const run = scheduledRunIn(text)
+  if (run === null) return ''
+  if (run.wake) return say('agent_wake')
+  return run.routine !== null ? say('routine_run_of', run.routine) : say('scheduled_run')
+}
+
+export interface QuestionLine {
+  text: string
+  // How it ended, beside the text; '' where the text says it.
+  ended: string
+}
+
+// What a question or a proposal asks, and how it ended: a proposal's line says it in one.
+export function questionLine(question: Question): QuestionLine {
+  const open = question.resolution === null
+  const proposal = question.proposal
+  if (proposal === null) {
+    let ended = resolutionText(question.resolution)
+    if (!open && question.resolution !== 'answered') {
+      if (question.closed === 'dismissed') ended = say('question_dismissed')
+      else if (question.closed === 'superseded') ended = say('question_replaced')
+      else if (question.closed === 'closed') ended = say('question_not_needed')
+      else if (question.async) ended = say('answered_otherwise')
+    }
+    return { text: question.questions.length > 0 ? question.questions[0].question : '', ended: ended }
+  }
+  if (open) return { text: say('proposal_waiting', proposal.name), ended: resolutionText(null) }
+  if (proposal.outcome === 'created') return { text: say('proposal_created', proposal.detail), ended: '' }
+  if (proposal.outcome === 'failed') return { text: say('proposal_failed', proposal.name, proposal.detail), ended: '' }
+  if (proposal.outcome === 'said') return { text: say('proposal_said', proposal.name, proposal.detail), ended: '' }
+  if (question.closed === 'dismissed') return { text: say('proposal_declined', proposal.name), ended: '' }
+  return { text: question.closed === 'superseded' ? say('proposal_replaced', proposal.name) : say('proposal_closed', proposal.name), ended: '' }
+}
+
+// How a routine's run came out and when, as its notice in the agent's home conversation says it.
+export function runNoteText(note: RunNote, now: number): string {
+  const time = clock(note.at, now)
+  if (note.outcome === 'completed') return say('run_note_completed', time)
+  if (note.outcome === 'failed') return say('run_note_failed', time)
+  return note.outcome === 'interrupted' ? say('run_note_interrupted', time) : say('run_note_not_started', time)
+}
+
 const PLAN_TOOLS = ['ExitPlanMode', 'plan', 'cursor/create_plan']
 
 export function isPlanApproval(item: ChatItem): boolean {
@@ -195,4 +258,9 @@ export const CONTEXT_COMPACTED = '对话上下文已压缩'
 // A mode the agent names that Antumi has no name for shows as the agent says it.
 export function modeName(agent: string, mode: string): string {
   return sayIfKnown(`mode_${resourceKey(agent)}_${resourceKey(mode)}`) ?? mode
+}
+
+// What the mode lets the agent do, as its descriptor says; null for a mode without one.
+export function modeDescription(agent: string, mode: string): string | null {
+  return sayIfKnown(`mode_desc_${resourceKey(agent)}_${resourceKey(mode)}`)
 }

@@ -1,19 +1,25 @@
 import { isHelper, shortTaskId, type AgentProfile, type Conversation, type Discussion, type Task } from '@antumi/protocol'
+import type { HostKey } from '../../shared/backend-location'
 
 // ⌘K: one box for what the user moves between. "all" shows the best of each kind at once, so a few
 // letters and Enter are enough; a kind on its own shows more of it.
-export const SEARCH_CATEGORIES = ['all', 'conversations', 'tasks', 'agents', 'files'] as const
+export const SEARCH_CATEGORIES = ['all', 'conversations', 'tasks', 'agents', 'files', 'commands'] as const
 export type SearchCategory = (typeof SEARCH_CATEGORIES)[number]
 export type SearchKind = Exclude<SearchCategory, 'all'>
 
 // A group chat is found among the conversations, as the sidebar lists it; `discussion` opens its page.
-export type SearchEntry = { kind: SearchKind; id: string; title: string; detail: string | null; at: number; score: number; discussion?: true }
+// A plugin's command is found among the commands; `command` names it, `id` is only the row's key.
+// `host`: the computer it is on, for what the list holds of several.
+export type SearchEntry = { kind: SearchKind; id: string; title: string; detail: string | null; at: number; score: number; host?: HostKey; discussion?: true; command?: { pluginId: string; id: string } }
 export type SearchSection = { kind: SearchKind; entries: SearchEntry[] }
 
 const PER_KIND_IN_ALL = 5
 const PER_KIND = 50
 const RECENT = 8
-const KIND_ORDER: readonly SearchKind[] = ['conversations', 'tasks', 'agents', 'files']
+const KIND_ORDER: readonly SearchKind[] = ['conversations', 'tasks', 'agents', 'files', 'commands']
+
+// Commands appear only where some plugin lists one.
+export const searchCategories = (commands: boolean): readonly SearchCategory[] => SEARCH_CATEGORIES.filter((category) => commands || category !== 'commands')
 
 function escaped(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -86,8 +92,11 @@ export function recentEntries(conversations: readonly Conversation[], tasks: rea
     .map((discussion) => ({ kind: 'conversations' as const, id: discussion.id, title: discussion.title, detail: projectOf.conversation(discussion), at: discussion.updatedAt, score: 0, discussion: true as const }))
   const working = tasks.filter((task) => task.status !== 'done' && task.status !== 'abandoned')
     .map((task) => ({ kind: 'tasks' as const, id: task.id, title: task.title, detail: projectOf.task(task), at: task.updatedAt, score: 0 }))
-  return [...open, ...groups, ...working].sort((a, b) => b.at - a.at).slice(0, RECENT)
+  return latest([...open, ...groups, ...working])
 }
+
+// The last touched of what several computers each touched last.
+export const latest = (entries: readonly SearchEntry[]): SearchEntry[] => entries.toSorted((a, b) => b.at - a.at).slice(0, RECENT)
 
 // The entries of each kind, best first and then newest; in "all" a few of each, the kind with the
 // best match first, so Enter opens what was most likely meant.
@@ -98,4 +107,13 @@ export function searchSections(entries: readonly SearchEntry[], category: Search
     return found.length > 0 ? [{ kind, entries: found.slice(0, limit) }] : []
   })
   return sections.sort((a, b) => (b.entries[0]?.score ?? 0) - (a.entries[0]?.score ?? 0))
+}
+
+// A plugin's commands by title or by the plugin's name; with nothing typed, all of them in a
+// category of their own, and none among everything else.
+export function commandEntries(commands: readonly { pluginId: string; plugin: string; id: string; title: string }[], query: string): SearchEntry[] {
+  return commands.flatMap((command, index) => {
+    const score = query.trim() ? Math.max(matchScore(command.title, query), matchScore(command.plugin, query) - 0.5) : 1
+    return score > 0 ? [{ kind: 'commands' as const, id: `${command.pluginId}/${command.id}`, title: command.title, detail: command.plugin, at: -index, score, command: { pluginId: command.pluginId, id: command.id } }] : []
+  })
 }

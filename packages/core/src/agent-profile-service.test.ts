@@ -3,12 +3,15 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { CredentialStore } from './credential-store'
 import { ModelProviderStore } from './model-providers'
-import { agentUpdateMessage, delegationWritingMessage, rpcSchemas, ModelProvider, withoutDelegationWritingNote, withoutMessageNotes, type AgentKind, type AgentProfile, type AgentUsage } from '@antumi/protocol'
+import { agentCallOpen, handedOutItems, MAX_AGENT_CALL_FOLLOW_UPS, agentUpdateMessage, delegationWritingMessage, rpcSchemas, ModelProvider, withoutDelegationWritingNote, withoutMessageNotes, type AgentKind, type AgentProfile, type AgentUsage } from '@antumi/protocol'
 import { AgentProfileService, readyAgents, type ReadyAgent } from './agent-profile-service'
+import { BACKGROUND_WAIT_MS } from './background-work'
 import { AgentProfileStore } from './agent-profile-store'
+import { WorkNotes } from './work-notes'
+import { memoriesIn, memoryFixture, REMEMBERED } from './memory-fixtures'
 import { AgentMemoryStore } from './agent-memory-store'
 import { TaskStore } from './task-store'
 import { ConversationStore } from './conversation-store'
@@ -18,6 +21,7 @@ import { AttachmentStore } from './attachment-store'
 import { fakeChatDaemon } from './fake-chat-agent'
 import { STEER_TIMING } from './chat-host'
 import { antigravity } from './agents/antigravity/antigravity-adapter'
+import { codex } from './agents/codex/codex-adapter'
 
 describe('reusable agent roles and delegated work', () => {
   let root: string
@@ -69,6 +73,7 @@ describe('reusable agent roles and delegated work', () => {
     profiles = new AgentProfileService(store, chats, { profile: () => {}, deleted, call: () => delivery?.tick() }, undefined, undefined,
       { ready: () => ready, disabled: () => disabled, usage: () => usage })
     bindDelivery()
+    conversations.onModeChange((id) => profiles.callerModeChanged(id))
     chats.setSquadGuard((conversation, byUser) => profiles.guard(conversation, byUser))
     chats.setCallCleanup((id) => profiles.cancelForParent(id))
     chats.setCapacity({ maxConcurrentAgents: 20, agentConcurrency: { claude: 6 } }, () => { profiles.tick(); delivery?.tick() })
@@ -85,7 +90,7 @@ describe('reusable agent roles and delegated work', () => {
     await delivery.close(); await profiles.close(); projects.close(); conversations.close(); tasks.close()
     rmSync(root, { recursive: true, force: true })
   })
-  it('deletes an archived profile and its memory while preserving the chat snapshot and releasing the name', async () => {
+  it.each(['active', 'archived'])('deletes an %s profile and its memory while preserving the chat snapshot and releasing the name', async (status) => {
     const caller = profiles.save({ name: 'Lead', agent: 'claude', callableProfiles: [reviewer.id] })
     const chat = await chats.create('claude', [], false, { deferStart: true, profile: reviewer })
     const memories = new AgentMemoryStore(path.join(root, 'antumi.db'))
@@ -93,10 +98,10 @@ describe('reusable agent roles and delegated work', () => {
       memories.add({ profileId: reviewer.id, project: null, text: 'Verify the evidence', origin: 'user', status: 'active', source: null })
       memories.setEnabled(reviewer.id, false)
       memories.dismiss(reviewer.id, 'Old proposal')
+      memories.addHistory({ profileId: reviewer.id, kind: 'change', origin: 'user', source: null, changes: [], undoes: null, cleared: 0 })
       memories.saveNote({ conversationId: chat.id, providerSessionId: null, epoch: 0, builtAt: Date.now(), note: 'Old note' })
 
-      expect(() => profiles.delete(reviewer.id, () => [])).toThrow(expect.objectContaining({ reason: 'profile-delete-active' }))
-      profiles.archive(reviewer.id, true)
+      if (status === 'archived') profiles.archive(reviewer.id, true)
       expect(profiles.deleteCheck(reviewer.id, () => [])).toEqual([])
       expect(profiles.delete(reviewer.id, () => [])).toEqual([])
       expect(profiles.delete(reviewer.id, () => [])).toEqual([])
@@ -107,6 +112,7 @@ describe('reusable agent roles and delegated work', () => {
       expect(memories.list(reviewer.id)).toEqual([])
       expect(memories.settings(reviewer.id).enabled).toBe(true)
       expect(memories.dismissed(reviewer.id)).toEqual([])
+      expect(memories.history(reviewer.id, 10)).toEqual([])
       expect(memories.note(chat.id)).toBeNull()
       expect(profiles.save({ name: 'reviewer', agent: 'claude' }).id).not.toBe(reviewer.id)
     } finally {
@@ -116,7 +122,6 @@ describe('reusable agent roles and delegated work', () => {
 
   it('rechecks named dependencies on delete and keeps an open delegation intact', async () => {
     const delegation = await profiles.dispatch(parentId, reviewer.id, 'Review the patch')
-    profiles.archive(reviewer.id, true)
     const routine = { kind: 'routine' as const, name: 'Daily review' }
     expect(profiles.deleteCheck(reviewer.id, () => [])).toContainEqual({ kind: 'delegation', name: 'Review the patch' })
     expect(profiles.delete(reviewer.id, () => [routine])).toContainEqual(routine)
@@ -322,6 +327,20 @@ describe('reusable agent roles and delegated work', () => {
     // Named by its agent kind, a saved agent is refused with how to name the ones it may call.
     await expect(profiles.dispatch(parentId, { agent: 'claude' }, 'Wrongly named')).rejects.toMatchObject({ reason: 'agent-call-forbidden', message: expect.stringContaining(`「Developer」（只传 profileId ${developer.id}）`) })
   })
+  it('answers for the agent taking a conversation over, not the one without Antumi\'s tools it still names', () => {
+    expect(profiles.delegates(parentId)).toBe(true)
+    expect(profiles.delegates(parentId, 'penguin')).toBe(false)
+    conversations.update(parentId, { agent: 'penguin' })
+    expect(profiles.delegates(parentId)).toBe(false)
+    expect(profiles.delegates(parentId, 'claude')).toBe(true)
+  })
+  it('tells an agent of its delegation tools as it takes over from one without them', async () => {
+    chats.setDelegationAvailable((id, agent) => profiles.delegates(id, agent))
+    await chats.stop(parentId)
+    conversations.update(parentId, { agent: 'penguin' })
+    await chats.handoff(parentId, 'claude', 'go on', true)
+    expect(daemon.spawns.at(-1)?.args.join(' ')).toContain('antumi_agent_dispatch')
+  })
   it('lets a routine\'s run delegate only as an agent the user lets delegate with nobody watching, as it is saved now', async () => {
     const paths = chats.get(parentId).projectPaths
     const run = async (profile?: AgentProfile) => (await chats.create('claude', paths, true, profile ? { profile } : {}, { id: crypto.randomUUID(), title: 'Nightly' })).id
@@ -371,7 +390,7 @@ describe('reusable agent roles and delegated work', () => {
   it('calls a ready agent without a profile, read-only unless asked, never from a profile caller', async () => {
     ready = [{ agent: 'claude', modelProvider: null }]
     expect(profiles.targets(parentId)).toEqual([
-      { profileId: reviewer.id, name: 'Reviewer', description: '', agent: 'claude', capability: 'readOnly', readOnly: true, quota: { state: 'unknown', window: null, stale: false } },
+      { profileId: reviewer.id, name: 'Reviewer', description: '', agent: 'claude', capability: 'readOnly', readOnly: true, quota: { state: 'unknown', window: null, stale: false }, model: null, modelProvider: null },
       { profileId: null, name: 'Claude Code', description: '', agent: 'claude', capability: null, readOnly: true, quota: { state: 'unknown', window: null, stale: false }, modelProvider: null }
     ])
     const call = await profiles.dispatch(parentId, { agent: 'claude' }, 'Look into the failure', 'direct-1')
@@ -389,6 +408,54 @@ describe('reusable agent roles and delegated work', () => {
     expect(profiles.targets(parentId).filter((target) => target.profileId === null)).toEqual([])
     await expect(profiles.dispatch(parentId, { agent: 'claude' }, 'Not allowed')).rejects.toMatchObject({ reason: 'agent-call-forbidden' })
   })
+
+  it('applies configured agent default models to direct delegations and preserves explicit model overrides', async () => {
+    ready = [{ agent: 'claude', modelProvider: null }]
+    chats.setAgentDefaultModels({ claude: { model: 'sonnet', effort: 'high' } })
+    const call = await profiles.dispatch(parentId, { agent: 'claude' }, 'Inspect the logs', 'default-model-1')
+    await waitFor(() => store.call(call.id).state === 'running')
+    expect(daemon.spawns.at(-1)?.args).toEqual(expect.arrayContaining(['--model', 'sonnet', '--effort', 'high']))
+    await profiles.cancelForParent(parentId)
+
+    const overridden = await profiles.dispatch(parentId, { agent: 'claude', model: 'haiku' }, 'Quick check', 'default-model-2')
+    await waitFor(() => store.call(overridden.id).state === 'running')
+    const args = daemon.spawns.at(-1)?.args ?? []
+    expect(args).toEqual(expect.arrayContaining(['--model', 'haiku']))
+    expect(args).not.toContain('--effort')
+    await profiles.cancelForParent(parentId)
+  })
+  it('passes a single delegation’s speed to its Codex conversation and rejects other targets', async () => {
+    // The real catalog spawns Codex, which a CI runner does not have.
+    const probe = vi.spyOn(codex, 'catalog').mockResolvedValue({ models: [
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', description: null, efforts: [], isDefault: true, serviceTiers: [{ id: 'priority', name: 'Fast', description: '' }] }
+    ] })
+    onTestFinished(() => probe.mockRestore())
+    ready = [{ agent: 'codex', modelProvider: null }, { agent: 'gemini', modelProvider: null }]
+    const developer = profiles.save({ name: 'Sol', agent: 'codex', model: 'gpt-6.2-sol', capability: 'develop' })
+    await expect(profiles.dispatch(parentId, { agent: 'gemini' }, 'Review', undefined, 'shared', undefined, undefined, undefined, 'priority'))
+      .rejects.toMatchObject({ reason: 'invalid-params' })
+    await expect(profiles.dispatch(parentId, { agent: 'codex', modelProvider: 'custom' }, 'Review', undefined, 'shared', undefined, undefined, undefined, 'priority'))
+      .rejects.toMatchObject({ reason: 'invalid-params' })
+
+    await chats.send(parentId, 'Delegate')
+    const call = await profiles.dispatch(parentId, developer.id, 'Implement', 'fast-call', 'shared', undefined, undefined, undefined, 'priority')
+    expect(store.call(call.id).serviceTier).toBe('priority')
+    await expect(profiles.dispatch(parentId, developer.id, 'Implement', 'fast-call', 'shared', undefined, undefined, undefined, 'default'))
+      .rejects.toMatchObject({ reason: 'invalid-params' })
+
+    const child = `pipe-${daemon.spawns.length + 1}`
+    complete(chats.get(parentId).sessionId!, 'Delegated')
+    const sentMethod = (method: string) => daemon.written(child).find((frame) => typeof frame === 'object' && frame !== null && Reflect.get(frame, 'method') === method)
+    await waitFor(() => Boolean(sentMethod('initialize')))
+    daemon.emit(child, { id: 'antumi-init', result: {} })
+    await waitFor(() => Boolean(sentMethod('thread/start')))
+    expect(sentMethod('thread/start')).toMatchObject({ params: { model: 'gpt-6.2-sol', serviceTier: 'priority' } })
+    daemon.emit(child, { id: 'antumi-thread', result: { thread: { id: 'member-thread' }, model: 'gpt-6.2-sol', serviceTier: 'priority' } })
+    daemon.emit(child, { id: 'antumi-models', result: { data: [{ id: 'gpt-6.2-sol', serviceTiers: [{ id: 'priority', name: 'Fast', description: '' }] }] } })
+    await waitFor(() => store.call(call.id).state === 'running')
+    await profiles.cancelForParent(parentId)
+  })
+
   it('calls an agent with no read-only mode to read by its instructions', async () => {
     ready = [{ agent: 'gemini', modelProvider: null }]
     expect(profiles.targets(parentId).at(-1)).toMatchObject({ profileId: null, name: 'Gemini CLI', readOnly: true })
@@ -432,6 +499,60 @@ describe('reusable agent roles and delegated work', () => {
     profiles.archive(caller.id, true)
     expect(() => profiles.draftTargets(caller.id)).toThrow(expect.objectContaining({ reason: 'profile-archived' }))
   })
+  it('starts both chats and delegated Codex agents with the provider WebSocket setting', async () => {
+    const credentials = new CredentialStore(path.join(root, 'credentials.json'))
+    await credentials.load()
+    const providers = new ModelProviderStore(path.join(root, 'model-providers.json'), credentials)
+    await providers.load()
+    chats.setModelProviders(providers)
+    const provider = await providers.save({
+      id: null, name: 'Gateway', preset: 'custom', agents: ['codex'], apiKey: 'fixture',
+      anthropic: null, openai: { responsesUrl: 'https://example.org/v1', chatUrl: null }, codexWebSocket: true,
+      models: [{ id: 'plain', label: null, contextWindow: null, maxOutput: null, efforts: [] }],
+      defaultModel: 'plain', smallModel: 'plain'
+    })
+    const checkLaunch = async (session: string) => {
+      const sent = (method: string) => daemon.written(session).some((frame) => JSON.stringify(frame).includes(`"method":"${method}"`))
+      await waitFor(() => sent('initialize'))
+      expect(daemon.spawns.at(-1)?.args.join(' ')).toContain('supports_websockets=true')
+      daemon.emit(session, { id: 'antumi-init', result: {} })
+      await waitFor(() => sent('thread/start'))
+      daemon.emit(session, { id: 'antumi-thread', result: { thread: { id: session }, model: 'plain' } })
+    }
+    const chat = `pipe-${daemon.spawns.length + 1}`
+    const starting = chats.create('codex', [], false, { modelProvider: provider.id })
+    await checkLaunch(chat)
+    await starting
+    ready = [{ agent: 'codex', modelProvider: provider.id }]
+    await chats.send(parentId, 'Delegate')
+    const child = `pipe-${daemon.spawns.length + 1}`
+    const call = await profiles.dispatch(parentId, { agent: 'codex', modelProvider: provider.id }, 'Review')
+    complete(chats.get(parentId).sessionId!, 'Delegated')
+    await checkLaunch(child)
+    await waitFor(() => store.call(call.id).state === 'running')
+    await profiles.cancelForParent(parentId)
+  })
+
+  it('checks a provider delegation speed against the selected model before queuing it', async () => {
+    const credentials = new CredentialStore(path.join(root, 'credentials.json'))
+    await credentials.load()
+    const providers = new ModelProviderStore(path.join(root, 'model-providers.json'), credentials)
+    await providers.load()
+    chats.setModelProviders(providers)
+    const provider = await providers.save({
+      id: null, name: 'Gateway', preset: 'custom', agents: ['codex'], apiKey: 'fixture',
+      anthropic: null, openai: { responsesUrl: 'https://example.org/v1/responses', chatUrl: null },
+      models: ['alias', 'plain'].map((id) => ({ id, label: null, contextWindow: null, maxOutput: null, efforts: [], fast: id === 'alias' })),
+      defaultModel: 'alias', smallModel: 'plain'
+    })
+    ready = [{ agent: 'codex', modelProvider: provider.id }]
+    await chats.send(parentId, 'Delegate')
+    const dispatch = (model: string) => profiles.dispatch(parentId, { agent: 'codex', model, capability: 'develop' },
+      'Implement', undefined, 'shared', undefined, undefined, undefined, 'priority')
+    await expect(dispatch('plain')).rejects.toMatchObject({ reason: 'chat-option-invalid' })
+    expect(await dispatch('alias')).toMatchObject({ serviceTier: 'priority', profile: { model: 'alias', modelProvider: provider.id } })
+  })
+
   it('honors a direct delegation provider instead of its default native quota', async () => {
     const credentials = new CredentialStore(path.join(root, 'credentials.json'))
     await credentials.load()
@@ -669,6 +790,39 @@ describe('reusable agent roles and delegated work', () => {
   })
   describe('a member asking its caller', () => {
     const questionsBack = () => chats.chatPage(parentId).items.filter((item) => item.kind === 'user' && item.id.startsWith('u:agent-question:')).map((item) => item.id)
+
+    it('lets a shared developer hand its question back between turns and resume after the answer', async () => {
+      const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+      const other = await chats.create('claude', chats.get(parentId).projectPaths, false, { deferStart: true })
+      await chats.send(parentId, 'Delegate a small change')
+      const call = await profiles.dispatch(parentId, developer.id, 'Change the theme color')
+      complete(chats.get(parentId).sessionId!, 'Delegated')
+      await waitFor(() => store.call(call.id).state === 'running')
+      await chats.stop(parentId)
+      const child = chats.get(call.conversationId)
+      await profiles.ask(child.id, 'Blue or green?', ['Blue', 'Green'])
+
+      await expect(chats.continue(parentId)).rejects.toMatchObject({ reason: 'agent-call-writing' })
+      complete(child.sessionId!, 'Asked the caller')
+      await expect.poll(questionsBack, { timeout: 2000 }).toEqual([`u:agent-question:${call.id}#1`])
+      await waitFor(() => store.call(call.id).questions?.[0]?.delivered === true)
+      expect(store.call(call.id).state).toBe('awaiting')
+      const repo = chats.get(parentId).projectPaths[0]!
+      const parentSession = chats.get(parentId).sessionId!
+      expect(sent(parentSession).at(-1)).toContain(delegationWritingMessage([`Developer 在 ${repo}`], ''))
+      await expect(chats.continue(other.id)).rejects.toMatchObject({ reason: 'agent-call-writing' })
+
+      await profiles.reply(parentId, call.id, 'Blue', 'caller')
+      await waitFor(() => store.call(call.id).waiting === 'parent')
+      expect(store.call(call.id).state).toBe('queued')
+      complete(parentSession, 'Answered the question')
+      await waitFor(() => store.call(call.id).state === 'running')
+      expect(sent(chats.get(child.id).sessionId!).at(-1)).toContain('回答：Blue')
+      complete(chats.get(child.id).sessionId!, 'Set the color')
+      await waitFor(() => store.call(call.id).delivered)
+      expect(store.call(call.id).state).toBe('completed')
+    })
+
     const asking = async () => {
       await chats.send(parentId, 'Get the module reviewed')
       const call = await profiles.dispatch(parentId, reviewer.id, 'Review the module')
@@ -1119,6 +1273,34 @@ describe('reusable agent roles and delegated work', () => {
     await expect(profiles.dispatch(parentId, developer.id, 'Start a module', 'module', 'shared', ['other-module'])).rejects.toEqual(invalid)
     await profiles.cancelForParent(parentId)
   })
+  it('skips unrelated parents with only finished delegations when starting a writer', async () => {
+    const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const other = await chats.create('claude', [], false, { permissionMode: 'ask' })
+    await profiles.dispatch(other.id, developer.id, 'Previous edit')
+    await profiles.cancelForParent(other.id)
+    // Nothing left to advance or deliver there, so any lookup of it comes from the writer check.
+    expect(store.calls(other.id).every((call) => !agentCallOpen(call) && call.delivered)).toBe(true)
+
+    const get = vi.spyOn(chats, 'get')
+    onTestFinished(() => get.mockRestore())
+    const writer = await profiles.dispatch(parentId, developer.id, 'Next edit')
+    await waitFor(() => store.call(writer.id).state === 'running')
+    expect(get).not.toHaveBeenCalledWith(other.id)
+  })
+
+  it('walks only callers with an open call or an undelivered result', async () => {
+    const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const done = await chats.create('claude', [], false, { permissionMode: 'ask' })
+    await profiles.dispatch(done.id, developer.id, 'Finished edit')
+    await profiles.cancelForParent(done.id)
+    const call = await profiles.dispatch(parentId, developer.id, 'Open edit')
+    expect(store.pendingParents()).toEqual([parentId])
+    store.patchCall(call.id, { state: 'completed', delivered: false })
+    expect(store.pendingParents()).toEqual([parentId])
+    store.patchCall(call.id, { delivered: true })
+    expect(store.pendingParents()).toEqual([])
+  })
+
   it('serializes writers across conversations sharing a directory while readers run together', async () => {
     const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
     const other = await chats.create('claude', chats.get(parentId).projectPaths, false, { permissionMode: 'ask' })
@@ -1138,6 +1320,105 @@ describe('reusable agent roles and delegated work', () => {
     profiles.tick()
     await waitFor(() => store.call(second.id).state === 'running')
     expect(chats.list(false, false, true).some((conversation) => conversation.id === second.conversationId)).toBe(true)
+  })
+
+  it('surfaces waiting directories when another conversation edits an overlapping project and resumes automatically on release', async () => {
+    const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const projectA = path.join(root, 'project-a')
+    const projectB = path.join(root, 'project-b')
+    const projectC = path.join(root, 'project-c')
+    mkdirSync(projectA); mkdirSync(projectB); mkdirSync(projectC)
+
+    await delivery.close()
+    delivery = new DelegationDeliveryService(path.join(root, 'antumi.db'), chats, (id) => chats.refreshDelegation(id))
+    delivery.register(profiles.deliverySource())
+    delivery.register(profiles.questionSource())
+    chats.setDelegationDelivery(delivery)
+
+    const multi = await chats.create('claude', [projectA, projectB], false, { permissionMode: 'ask' })
+    const other = await chats.create('claude', [projectB, projectC], false, { permissionMode: 'ask' })
+
+    const writer = await profiles.dispatch(other.id, developer.id, 'Edit project B')
+    await waitFor(() => store.call(writer.id).state === 'running')
+
+    const first = await profiles.dispatch(multi.id, reviewer.id, 'Analyze project A')
+    await waitFor(() => store.call(first.id).state === 'running')
+    complete(chats.get(first.conversationId).sessionId!, 'Project A analysis done')
+    await waitFor(() => store.call(first.id).state === 'completed')
+
+    // Held conservatively because multi has write access to project B; only overlapping project B is reported.
+    await expect.poll(() => chats.get(multi.id).delegationWaiting).toEqual({
+      callIds: [first.id],
+      reason: 'agent-call-writing',
+      writers: [{ name: 'Developer', roots: [projectB] }]
+    })
+    expect(store.call(first.id).delivered).toBe(false)
+
+    // Releasing project B automatically delivers the result and clears the waiting notice.
+    complete(chats.get(writer.conversationId).sessionId!, 'Finished project B')
+    await waitFor(() => store.call(first.id).delivered)
+    expect(chats.get(multi.id).delegationWaiting).toBeNull()
+    expect(chats.messages(multi.id).some((message) => message.text.includes('Project A analysis done'))).toBe(true)
+  })
+
+  it('does not block delivery on reference-only or fenced read-only overlap with another conversation writer', async () => {
+    const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const projectA = path.join(root, 'project-ref-a')
+    const projectB = path.join(root, 'project-ref-b')
+    mkdirSync(projectA); mkdirSync(projectB)
+
+    const other = await chats.create('claude', [projectB], false, { permissionMode: 'ask' })
+    const writer = await profiles.dispatch(other.id, developer.id, 'Edit project B')
+    await waitFor(() => store.call(writer.id).state === 'running')
+
+    // Parent mounts project B only as a read-only reference project: no writable overlap.
+    const withRef = await chats.create('claude', [projectA, projectB], false, { permissionMode: 'ask', referencePaths: [projectB] })
+    const refCall = await profiles.dispatch(withRef.id, reviewer.id, 'Inspect project A')
+    await waitFor(() => store.call(refCall.id).state === 'running')
+    complete(chats.get(refCall.conversationId).sessionId!, 'Ref parent result')
+    await waitFor(() => store.call(refCall.id).delivered)
+
+    // Fenced read-only (plan mode) parent is not blocked, but still receives the writing note
+    // in case the user approves the plan and editing starts within the same turn.
+    const fenced = await chats.create('claude', [projectA, projectB], false, { permissionMode: 'plan' })
+    const fencedCall = await profiles.dispatch(fenced.id, reviewer.id, 'Plan project A')
+    await waitFor(() => store.call(fencedCall.id).state === 'running')
+    complete(chats.get(fencedCall.conversationId).sessionId!, 'Plan parent result')
+    await waitFor(() => store.call(fencedCall.id).delivered)
+    const fencedDelivered = sent(chats.get(fenced.id).sessionId!).at(-1) ?? ''
+    expect(fencedDelivered.startsWith(delegationWritingMessage([`Developer 在 ${projectB}`], ''))).toBe(true)
+    expect(fencedDelivered).toContain('Plan parent result')
+
+    await profiles.cancelForParent(other.id)
+  })
+
+  it('marks the caller\'s own shared developer as own in delegationWaiting while holding sibling results', async () => {
+    const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const repo = chats.get(parentId).projectPaths[0]!
+
+    await delivery.close()
+    delivery = new DelegationDeliveryService(path.join(root, 'antumi.db'), chats, (id) => chats.refreshDelegation(id))
+    delivery.register(profiles.deliverySource())
+    delivery.register(profiles.questionSource())
+    chats.setDelegationDelivery(delivery)
+
+    const writer = await profiles.dispatch(parentId, developer.id, 'Edit the whole project')
+    const reader = await profiles.dispatch(parentId, reviewer.id, 'Review the module')
+    await waitFor(() => store.call(writer.id).state === 'running' && store.call(reader.id).state === 'running')
+
+    complete(chats.get(reader.conversationId).sessionId!, 'Looks good')
+    await waitFor(() => store.call(reader.id).state === 'completed')
+
+    await expect.poll(() => chats.get(parentId).delegationWaiting).toEqual({
+      callIds: [reader.id],
+      reason: 'agent-call-writing',
+      writers: [{ name: 'Developer', roots: [repo], own: true }]
+    })
+    expect(store.call(reader.id).delivered).toBe(false)
+
+    complete(chats.get(writer.conversationId).sessionId!, 'Edited')
+    await waitFor(() => store.call(reader.id).delivered && store.call(writer.id).delivered)
+    expect(chats.get(parentId).delegationWaiting).toBeNull()
   })
 
   it('starts a developing member once the caller\'s turn ends, leaving the dev server it runs alone', async () => {
@@ -1228,9 +1509,63 @@ describe('reusable agent roles and delegated work', () => {
     const child = chats.get(call.conversationId)
     background(child.sessionId!, 'bg-child', 'pnpm preview')
     complete(child.sessionId!, 'The preview is up on port 4173')
+    // Its agent would wake when the command ends: the call waits for that, until the cap runs out.
+    await profiles.reconcile()
+    expect(store.call(call.id).state).toBe('running')
+    expect(chats.get(child.id).sessionId).not.toBeNull()
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + BACKGROUND_WAIT_MS)
+    await profiles.reconcile()
+    vi.restoreAllMocks()
     await waitFor(() => store.call(call.id).delivered)
     expect(store.call(call.id).state).toBe('completed')
-    expect(store.call(call.id).result).toMatch(/^The preview is up on port 4173\n\n.*pnpm preview/)
+    expect(store.call(call.id).result).toMatch(/^The preview is up on port 4173\n\n（等后台工作超过 30 分钟.*pnpm preview/)
+    expect(chats.get(child.id).sessionId).toBeNull()
+  })
+
+  it('reads a member\'s result from the turn its background work wakes', async () => {
+    const call = await profiles.dispatch(parentId, reviewer.id, 'Run the slow tests')
+    await waitFor(() => store.call(call.id).state === 'running')
+    const child = chats.get(call.conversationId)
+    const session = child.sessionId!
+    background(session, 'bg-tests', 'pnpm test:slow')
+    complete(session, 'Tests started in the background')
+    await profiles.reconcile()
+    expect(store.call(call.id).state).toBe('running')
+    daemon.emit(session, { type: 'system', subtype: 'task_notification', task_id: 'task-bg-tests', tool_use_id: 'bg-tests', status: 'completed', summary: 'done' })
+    await profiles.reconcile()
+    expect(store.call(call.id).state).toBe('running')
+    daemon.emit(session, { type: 'system', subtype: 'init', session_id: session })
+    complete(session, 'All 40 slow tests pass')
+    await waitFor(() => store.call(call.id).state === 'completed')
+    expect(store.call(call.id).result).toBe('All 40 slow tests pass')
+    expect(chats.get(child.id).sessionId).toBeNull()
+  })
+
+  it('reads the turn it ended on when the user stopped the background work it waited on', async () => {
+    const call = await profiles.dispatch(parentId, reviewer.id, 'Run the slow tests')
+    await waitFor(() => store.call(call.id).state === 'running')
+    const child = chats.get(call.conversationId)
+    background(child.sessionId!, 'bg-tests', 'pnpm test:slow')
+    complete(child.sessionId!, 'Tests started in the background')
+    await profiles.reconcile()
+    expect(store.call(call.id).state).toBe('running')
+    await chats.stopBackground(child.id, 't:bg-tests')
+    daemon.emit(child.sessionId!, { type: 'system', subtype: 'task_notification', task_id: 'task-bg-tests', tool_use_id: 'bg-tests', status: 'stopped', summary: 'stopped' })
+    await waitFor(() => store.call(call.id).state === 'completed')
+    expect(store.call(call.id).result).toMatch(/^Tests started in the background\n\n（用户停止了成员的后台命令，它不会再跑完：.+）$/)
+  })
+
+  it('cancels a member waiting on its background work at once', async () => {
+    const call = await profiles.dispatch(parentId, reviewer.id, 'Run the slow tests')
+    await waitFor(() => store.call(call.id).state === 'running')
+    const child = chats.get(call.conversationId)
+    background(child.sessionId!, 'bg-tests', 'pnpm test:slow')
+    complete(child.sessionId!, 'Tests started in the background')
+    await profiles.reconcile()
+    expect(store.call(call.id).state).toBe('running')
+    await profiles.cancel(parentId, call.id)
+    expect(store.call(call.id).state).toBe('cancelled')
     expect(chats.get(child.id).sessionId).toBeNull()
   })
 
@@ -1324,6 +1659,7 @@ describe('reusable agent roles and delegated work', () => {
       expect(laid.dir.startsWith(path.join(root, 'worktrees'))).toBe(true)
       expect(git(laid.dir, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(laid.branch)
       expect(chats.get(first.conversationId).projectPaths).toEqual([laid.dir])
+      expect(chats.get(first.conversationId).title).toBe('Rename the module')
       expect(store.call(second.id).worktree!.dir).not.toBe(laid.dir)
       expect(firstMessage(first.conversationId)).toContain(`分支 \`${laid.branch}\``)
       // Neither member edits the caller's checkout: the caller goes on, and nothing reads as writing.
@@ -1392,7 +1728,7 @@ describe('reusable agent roles and delegated work', () => {
       const call = await profiles.dispatch(parentId, developer.id, 'Edit', 'e', 'worktree')
       await waitFor(() => store.call(call.id).state === 'running')
       expect(profiles.callOpen(call.id)).toBe(true)
-      expect(profiles.worktreeCalls()).toEqual([{ dir: store.call(call.id).worktree!.dir, id: call.id, parentId, conversationId: call.conversationId, open: true }])
+      expect(profiles.worktreeCalls()).toEqual([{ dir: store.call(call.id).worktree!.dir, id: call.id, parentId, conversationId: call.conversationId, open: true, endedAt: expect.any(Number) }])
       await expect(profiles.confirmCallClosed(call.id)).rejects.toMatchObject({ reason: 'delegation-open' })
       await profiles.cancel(parentId, call.id)
       expect(store.call(call.id)).toMatchObject({ state: 'cancelled', worktree: { outcome: { commits: 0, changes: 0 } } })
@@ -1502,6 +1838,400 @@ describe('reusable agent roles and delegated work', () => {
       profiles.tick()
       await waitFor(() => store.call(call.id).state === 'failed')
       expect(store.call(call.id).error).toContain('未提交')
+    })
+  })
+  describe('naming a member\'s conversation', () => {
+    const work = '## Review `invoice` totals\n\nCheck the tax.'
+    const generate = vi.fn<(conversation: unknown, prompt: string) => Promise<string>>()
+    beforeEach(() => {
+      generate.mockReset().mockResolvedValue('Invoice totals: tax applied twice')
+      chats.setTitleNaming('latest'); chats.setTitleGenerator(generate)
+      chats.setHandedText((conversation, eventKey) => profiles.handedText(conversation, eventKey))
+    })
+
+    it('goes by its work from the start, and is named by that work, then by what it is asked for later', async () => {
+      const call = await profiles.dispatch(parentId, reviewer.id, work)
+      await waitFor(() => store.call(call.id).state === 'running')
+      expect(chats.get(call.conversationId)).toMatchObject({ title: 'Review invoice totals', titleLocked: false })
+      complete(chats.get(call.conversationId).sessionId!, 'The tax is applied twice')
+      await waitFor(() => chats.get(call.conversationId).title === 'Invoice totals: tax applied twice')
+      const first = generate.mock.calls.find(([, prompt]) => prompt.includes('The tax is applied twice'))?.[1]
+      expect(first).toContain(JSON.stringify({ role: 'user', text: work }))
+      expect(first).not.toContain('委派')
+      await waitFor(() => store.call(call.id).delivered)
+      complete(chats.get(parentId).sessionId!, 'noted')
+      await waitFor(() => chats.get(call.conversationId).sessionId === null)
+      await profiles.steer(parentId, call.id, 'Check the discounts too')
+      await waitFor(() => store.call(call.id).state === 'running')
+      complete(chats.get(call.conversationId).sessionId!, 'Discounts are fine')
+      await waitFor(() => generate.mock.calls.some(([, prompt]) => prompt.includes('Discounts are fine')))
+      expect(generate.mock.calls.find(([, prompt]) => prompt.includes('Discounts are fine'))?.[1]).toContain(JSON.stringify({ role: 'user', text: 'Check the discounts too' }))
+    })
+
+    it('keeps the name the user gave it, and the agent\'s where the work names nothing', async () => {
+      const call = await profiles.dispatch(parentId, reviewer.id, work)
+      await waitFor(() => store.call(call.id).state === 'running')
+      chats.rename(call.conversationId, 'Mine')
+      complete(chats.get(call.conversationId).sessionId!, 'Done')
+      await waitFor(() => store.call(call.id).delivered)
+      expect(chats.get(call.conversationId)).toMatchObject({ title: 'Mine', titleLocked: true })
+      const unnamed = await profiles.dispatch(parentId, reviewer.id, '```')
+      complete(chats.get(parentId).sessionId!, 'noted')
+      await waitFor(() => store.call(unnamed.id).state === 'running')
+      expect(chats.get(unnamed.conversationId).title).toBe('Reviewer')
+    })
+  })
+  describe('asking a done member for more', () => {
+    const session = (conversationId: string) => chats.get(conversationId).sessionId!
+    // Hands work out and sees it done, its result back with the caller and that turn over.
+    const finished = async (profileId: string, instruction: string, ...rest: [ref?: string, workspace?: 'shared' | 'worktree', scope?: string[], picked?: 'ask' | 'acceptEdits']) => {
+      const call = await profiles.dispatch(parentId, profileId, instruction, ...rest)
+      await waitFor(() => store.call(call.id).state === 'running')
+      complete(session(call.conversationId), `done: ${instruction}`)
+      await waitFor(() => store.call(call.id).delivered)
+      complete(session(parentId), 'noted')
+      await waitFor(() => chats.get(call.conversationId).sessionId === null)
+      return call
+    }
+    const running = (id: string) => waitFor(() => store.call(id).state === 'running')
+    const results = () => chats.messages(parentId).filter((message) => message.role === 'user' && message.eventKey.includes('agent-result:'))
+
+    it('goes on in its own conversation with what is asked now, and hands its result back once more', async () => {
+      const call = await finished(reviewer.id, 'Review the reminder change')
+      expect(await profiles.steer(parentId, call.id, '  再看一下时区  ')).toBe(1)
+      expect(store.call(call.id)).toMatchObject({ state: 'queued', attempt: 1, delivered: false, result: null, endedAt: null, followUps: [{ text: '再看一下时区', attempt: 1 }] })
+      await running(call.id)
+      const told = sent(session(call.conversationId)).at(-1) ?? ''
+      expect(told).toContain('提出后续要求：\n再看一下时区')
+      expect(told).toContain('这次只读')
+      expect(told).toContain('Review the reminder change')
+      expect(told).not.toContain('你之前的工作')
+      // Asked twice before it is back, the second goes into its turn as ever.
+      expect(await profiles.steer(parentId, call.id, '也看夏令时')).toBeNull()
+      complete(session(call.conversationId), 'Time zones are fine')
+      await waitFor(() => store.call(call.id).delivered)
+      expect(store.call(call.id)).toMatchObject({ state: 'completed', result: 'Time zones are fine', attempt: 1 })
+      await waitFor(() => results().length === 2)
+      expect(results()[1]?.text).toContain('"followUp":{"number":1,"asked":"再看一下时区"')
+      complete(session(parentId), 'noted')
+      profiles.tick(); delivery.tick()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(results()).toHaveLength(2)
+    })
+
+    it('takes it from the user by the same rules, and tells the member and the caller whose words they are', async () => {
+      const call = await finished(reviewer.id, 'Review the reminder change')
+      expect(await profiles.steer(parentId, call.id, ' 再看一下时区 ', 'user')).toBe(1)
+      expect(store.call(call.id).followUps).toMatchObject([{ text: '再看一下时区', attempt: 1, by: 'user' }])
+      await running(call.id)
+      expect(sent(session(call.conversationId)).at(-1)).toContain('用户现在对同一件事提出后续要求：\n再看一下时区')
+      // At work again, it is written to in its own conversation, never asked for more from outside.
+      await expect(profiles.steer(parentId, call.id, '也看夏令时', 'user')).rejects.toMatchObject({ reason: 'agent-call-follow-up-open' })
+      complete(session(call.conversationId), 'Time zones are fine')
+      await waitFor(() => results().length === 2)
+      expect(results()[1]?.text).toContain('"askedBy":"用户')
+      complete(session(parentId), 'noted')
+      profiles.tick(); delivery.tick()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(results()).toHaveLength(2)
+      profiles.archive(reviewer.id, true)
+      await expect(profiles.steer(parentId, call.id, '再看', 'user')).rejects.toMatchObject({ reason: 'agent-call-follow-up-not-callable' })
+    })
+
+    it('keeps the goes, questions and interruptions of one ask apart from the next', async () => {
+      const call = await finished(reviewer.id, 'Review it')
+      store.patchCall(call.id, { attempt: 3, redirects: 1 })
+      await profiles.steer(parentId, call.id, '再看测试')
+      await running(call.id)
+      expect(store.call(call.id)).toMatchObject({ attempt: 4, redirects: 0 })
+      await profiles.ask(call.conversationId, '哪个目录？')
+      complete(session(call.conversationId), 'waiting')
+      await profiles.cancel(parentId, call.id)
+      // Stopped short, it is taken up again on what it was last asked, with all its goes left.
+      await expect(profiles.steer(parentId, call.id, '继续')).rejects.toMatchObject({ reason: 'agent-call-follow-up-stopped', message: expect.stringContaining('antumi_agent_resume') })
+      await profiles.resume(parentId, call.id)
+      await running(call.id)
+      const told = sent(session(call.conversationId)).at(-1) ?? ''
+      expect(told).toContain('你之前的工作被取消了')
+      expect(told).toContain('提出后续要求：\n再看测试')
+      complete(session(call.conversationId), 'Tests reviewed')
+      await waitFor(() => store.call(call.id).state === 'completed')
+    })
+
+    it('waits for the caller to have the result, and refuses past the limit, an agent put away or a conversation gone', async () => {
+      await chats.send(parentId, 'Working')
+      const call = await profiles.dispatch(parentId, reviewer.id, 'Review it')
+      await running(call.id)
+      complete(session(call.conversationId), 'reviewed')
+      await waitFor(() => store.call(call.id).state === 'completed')
+      await expect(profiles.steer(parentId, call.id, '再看')).rejects.toMatchObject({ reason: 'agent-call-follow-up-undelivered' })
+      expect(store.call(call.id).result).toBe('reviewed')
+      // Seen through its status tool, it may be asked.
+      await profiles.read(parentId)
+      profiles.archive(reviewer.id, true)
+      await expect(profiles.steer(parentId, call.id, '再看')).rejects.toMatchObject({ reason: 'agent-call-follow-up-not-callable' })
+      profiles.archive(reviewer.id, false)
+      disabled = ['claude']
+      await expect(profiles.steer(parentId, call.id, '再看')).rejects.toMatchObject({ reason: 'agent-call-follow-up-not-callable' })
+      disabled = []
+      const followUps = Array.from({ length: MAX_AGENT_CALL_FOLLOW_UPS }, (_each, index) => ({ text: 'x', at: 1, attempt: index + 1 }))
+      store.patchCall(call.id, { followUps })
+      await expect(profiles.steer(parentId, call.id, '再看')).rejects.toMatchObject({ reason: 'agent-call-follow-up-limit' })
+      store.patchCall(call.id, { followUps: [] })
+      conversations.setArchived(call.conversationId, true)
+      await expect(profiles.steer(parentId, call.id, '再看')).rejects.toMatchObject({ reason: 'agent-call-follow-up-member-gone' })
+      expect(store.call(call.id)).toMatchObject({ state: 'completed', attempt: 0 })
+    })
+
+    it('goes on with an agent called as it is, while the caller may still call it', async () => {
+      ready = [{ agent: 'claude', modelProvider: null }]
+      const call = await profiles.dispatch(parentId, { agent: 'claude' }, 'Look around')
+      await running(call.id)
+      complete(session(call.conversationId), 'looked')
+      await waitFor(() => store.call(call.id).delivered)
+      complete(session(parentId), 'noted')
+      expect(await profiles.steer(parentId, call.id, '再看一处')).toBe(1)
+      await running(call.id)
+      complete(session(call.conversationId), 'looked again')
+      await waitFor(() => store.call(call.id).delivered)
+      ready = []
+      await expect(profiles.steer(parentId, call.id, '再看一处')).rejects.toMatchObject({ reason: 'agent-call-follow-up-not-callable' })
+    })
+
+    it('weighs its mode anew: the user\'s on its agent, the one named within the caller\'s, or the caller\'s', async () => {
+      const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+      conversations.setChatOptions(parentId, { permissionMode: 'acceptEdits' })
+      const call = await finished(developer.id, 'Build it', undefined, 'shared', undefined, 'acceptEdits')
+      expect(store.call(call.id)).toMatchObject({ permissionMode: 'acceptEdits', modeSource: 'picked', pickedMode: 'acceptEdits' })
+      const again = async () => {
+        await profiles.steer(parentId, call.id, '再改')
+        await running(call.id)
+        const { permissionMode, modeSource } = store.call(call.id)
+        expect(chats.get(call.conversationId).chatOptions?.permissionMode).toBe(permissionMode)
+        complete(session(call.conversationId), 'done')
+        await waitFor(() => store.call(call.id).delivered)
+        complete(session(parentId), 'noted')
+        return [permissionMode, modeSource]
+      }
+      // The caller narrower now narrows what it named; wide again, the one it named holds.
+      conversations.setChatOptions(parentId, { permissionMode: 'ask' })
+      expect(await again()).toEqual(['ask', 'picked'])
+      conversations.setChatOptions(parentId, { permissionMode: 'acceptEdits' })
+      expect(await again()).toEqual(['acceptEdits', 'picked'])
+      profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop', permissions: { mode: 'ask' } }, developer.id)
+      expect(await again()).toEqual(['ask', 'agent'])
+      // An agent the user has only read now edits no more, nor does any for a caller that only reads.
+      profiles.save({ name: 'Developer', agent: 'claude', capability: 'readOnly' }, developer.id)
+      await expect(profiles.steer(parentId, call.id, '再改')).rejects.toMatchObject({ reason: 'agent-call-follow-up-agent-reads' })
+      profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' }, developer.id)
+      conversations.setChatOptions(parentId, { permissionMode: 'plan' })
+      await expect(profiles.steer(parentId, call.id, '再改')).rejects.toMatchObject({ reason: 'agent-call-follow-up-read-only' })
+    })
+
+    it('takes back the directories it had, waiting for whoever edits them now', async () => {
+      const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+      const repo = chats.get(parentId).projectPaths[0]!
+      for (const dir of ['sim', 'host']) mkdirSync(path.join(repo, dir))
+      const call = await finished(developer.id, 'Extend the simulation', undefined, 'shared', ['sim'])
+      const writer = await profiles.dispatch(parentId, developer.id, 'Rework the bench', undefined, 'shared', ['sim/tb'])
+      const apart = await profiles.dispatch(parentId, developer.id, 'Change the host tool', undefined, 'shared', ['host'])
+      await running(writer.id); await running(apart.id)
+      await profiles.steer(parentId, call.id, '补上测试')
+      await waitFor(() => store.call(call.id).waiting === 'writer')
+      expect(store.call(call.id)).toMatchObject({ state: 'queued', scope: [path.join(repo, 'sim')] })
+      complete(session(writer.conversationId), 'reworked')
+      await running(call.id)
+      expect(store.call(apart.id).state).toBe('running')
+      expect(sent(session(call.conversationId)).at(-1)).toContain('你只能修改这些目录里的文件：sim。')
+      await profiles.cancelForParent(parentId)
+    })
+
+    it('waits for the caller\'s turn where it edits the caller\'s directories', async () => {
+      const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+      const call = await finished(developer.id, 'Build it')
+      await chats.send(parentId, '再补上测试')
+      await profiles.steer(parentId, call.id, '补上测试')
+      await waitFor(() => store.call(call.id).waiting === 'parent')
+      complete(session(parentId), 'asked')
+      await running(call.id)
+      await profiles.cancel(parentId, call.id)
+    })
+
+    it('hands the result back once when core restarts meanwhile', async () => {
+      const call = await finished(reviewer.id, 'Review it')
+      await profiles.steer(parentId, call.id, '再看测试')
+      await running(call.id)
+      await delivery.close(); await profiles.close()
+      store = new AgentProfileStore(path.join(root, 'antumi.db'))
+      profiles = new AgentProfileService(store, chats, { profile: () => {}, call: () => delivery?.tick() }, undefined, undefined, { ready: () => ready, disabled: () => disabled, usage: () => usage })
+      bindDelivery()
+      await profiles.reconcile()
+      expect(store.call(call.id)).toMatchObject({ state: 'running', attempt: 1 })
+      expect(sent(session(call.conversationId)).filter((text) => text.includes('再看测试'))).toHaveLength(1)
+      complete(session(call.conversationId), 'Tests are fine')
+      await waitFor(() => store.call(call.id).delivered)
+      await waitFor(() => results().length === 2)
+      complete(session(parentId), 'noted')
+      profiles.tick(); delivery.tick()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(results()).toHaveLength(2)
+      expect(store.call(call.id)).toMatchObject({ state: 'completed', result: 'Tests are fine' })
+    })
+
+    it('is named to its caller once while lately done, and not once its conversation is put away', async () => {
+      const notes = new WorkNotes(path.join(root, 'antumi.db'), (id) => handedOutItems({ calls: profiles.calls(id), recent: profiles.recentlyDone(id) }))
+      onTestFinished(() => notes.close())
+      chats.setWorkNotes(notes)
+      const call = await finished(reviewer.id, 'Review it')
+      const naming = () => daemon.writes.filter((write) => JSON.stringify(write).includes(`Reviewer：Review it（callId ${call.id}）`)).length
+      expect(profiles.recentlyDone(parentId).map((each) => each.id)).toEqual([call.id])
+      expect(naming()).toBe(1)
+      await chats.send(parentId, '还有别的吗')
+      complete(session(parentId), 'no')
+      expect(naming()).toBe(1)
+      conversations.setArchived(call.conversationId, true)
+      expect(profiles.recentlyDone(parentId)).toEqual([])
+    })
+
+    describe('in a worktree of its own', () => {
+      let repo: string
+      let developer: AgentProfile
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+      const commit = (dir: string, file: string) => { writeFileSync(path.join(dir, file), file); git(dir, 'add', file); git(dir, 'commit', '-q', '-m', file) }
+      const built = async () => {
+        const call = await profiles.dispatch(parentId, developer.id, 'Build it', undefined, 'worktree')
+        await running(call.id)
+        const laid = store.call(call.id).worktree!
+        commit(laid.dir, 'feature.txt')
+        complete(session(call.conversationId), 'built')
+        await waitFor(() => store.call(call.id).delivered)
+        complete(session(parentId), 'noted')
+        return { call, laid }
+      }
+      beforeEach(async () => {
+        repo = path.join(root, 'repo'); mkdirSync(repo)
+        git(repo, 'init', '-q', '-b', 'main'); commit(repo, 'a.txt')
+        profiles.setWorkspaces({ root: path.join(root, 'worktrees'), setup: null })
+        developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+        parentId = (await chats.create('claude', [repo], false, { permissionMode: 'ask' })).id
+      })
+
+      it('goes on in the same one while its work is not merged, and has it read again at the end', async () => {
+        const { call, laid } = await built()
+        expect(store.call(call.id).worktree?.outcome).toMatchObject({ commits: 1 })
+        // The caller's own commits since change nothing of that.
+        commit(repo, 'b.txt')
+        await profiles.steer(parentId, call.id, '补上测试')
+        await running(call.id)
+        expect(store.call(call.id).worktree).toEqual(laid)
+        expect(sent(session(call.conversationId)).at(-1)).toContain(`分支 \`${laid.branch}\``)
+        commit(laid.dir, 'test.txt')
+        complete(session(call.conversationId), 'tested')
+        await waitFor(() => store.call(call.id).delivered)
+        expect(store.call(call.id)).toMatchObject({ state: 'completed', worktree: { outcome: { commits: 2, changes: 0 } } })
+      })
+
+      it.each(['merge', 'squash'])('is refused once its work is in the caller\'s branch by a %s', async (how) => {
+        const { call, laid } = await built()
+        commit(repo, 'b.txt')
+        if (how === 'merge') git(repo, 'merge', '-q', '--no-edit', laid.branch)
+        else { git(repo, 'merge', '-q', '--squash', laid.branch); git(repo, 'commit', '-q', '-m', 'squashed') }
+        await expect(profiles.steer(parentId, call.id, '补上测试')).rejects.toMatchObject({ reason: 'agent-call-follow-up-worktree-merged' })
+      })
+
+      it('is refused once its worktree is gone, or out on another branch', async () => {
+        const { call, laid } = await built()
+        git(laid.dir, 'switch', '-q', '-c', 'elsewhere')
+        await expect(profiles.steer(parentId, call.id, '补上测试')).rejects.toMatchObject({ reason: 'agent-call-follow-up-worktree-unclear' })
+        git(repo, 'worktree', 'remove', '--force', laid.dir)
+        await expect(profiles.steer(parentId, call.id, '补上测试')).rejects.toMatchObject({ reason: 'agent-call-follow-up-worktree-gone' })
+        expect(store.call(call.id).state).toBe('completed')
+      })
+    })
+  })
+  describe('members on their caller\'s mode', () => {
+    const developer = () => profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
+    const caller = async (mode: string) => (await chats.create('claude', chats.get(parentId).projectPaths, true, { permissionMode: mode })).id
+
+    it('follow the caller as the user switches its mode, wider and narrower, at once where the member runs', async () => {
+      const id = await caller('ask')
+      const call = await profiles.dispatch(id, developer().id, 'Implement it')
+      expect(call).toMatchObject({ permissionMode: 'ask', modeSource: 'caller' })
+      await waitFor(() => store.call(call.id).state === 'running')
+      await chats.setOption(id, 'permissionMode', 'acceptEdits')
+      await waitFor(() => store.call(call.id).permissionMode === 'acceptEdits')
+      await waitFor(() => chats.get(call.conversationId).chatOptions?.permissionMode === 'acceptEdits')
+      expect(daemon.written(chats.get(call.conversationId).sessionId!).some((frame) => JSON.stringify(frame).includes('"mode":"acceptEdits"'))).toBe(true)
+      // A caller that goes to plan for a while leaves its members as they work.
+      conversations.setChatOptions(id, { permissionMode: 'plan' })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(store.call(call.id).permissionMode).toBe('acceptEdits')
+      conversations.setChatOptions(id, { permissionMode: 'bypass' })
+      await waitFor(() => store.call(call.id).permissionMode === 'bypass')
+      expect(chats.allowsBypass(call.conversationId)).toBe(true)
+      conversations.setChatOptions(id, { permissionMode: 'ask' })
+      await waitFor(() => store.call(call.id).permissionMode === 'ask')
+      await waitFor(() => chats.get(call.conversationId).chatOptions?.permissionMode === 'ask')
+      // Taking back leave to bypass narrows what bypass gives.
+      conversations.setChatOptions(id, { permissionMode: 'bypass' })
+      await waitFor(() => store.call(call.id).permissionMode === 'bypass')
+      conversations.setChatOptions(id, { allowBypass: false })
+      await waitFor(() => store.call(call.id).permissionMode === 'acceptEdits')
+    })
+
+    it('leave a member on its agent\'s mode, the one its caller named, or a fence where they are', async () => {
+      const id = await caller('acceptEdits')
+      const held = profiles.save({ name: 'Held', agent: 'claude', capability: 'develop', permissions: { mode: 'ask' } })
+      const agent = await profiles.dispatch(id, held.id, 'Held', 'held')
+      const picked = await profiles.dispatch(id, developer().id, 'Picked', 'picked', 'shared', undefined, 'ask')
+      const reader = await profiles.dispatch(id, reviewer.id, 'Read', 'read')
+      expect(agent.modeSource).toBe('agent')
+      expect(picked.modeSource).toBe('picked')
+      expect(reader).toMatchObject({ modeSource: 'caller', readOnlyByInstruction: true, permissionMode: 'acceptEdits' })
+      const planning = await caller('plan')
+      const fenced = await profiles.dispatch(planning, reviewer.id, 'Fenced')
+      expect(fenced.modeSource).toBe('fenced')
+      conversations.setChatOptions(id, { permissionMode: 'bypass' })
+      conversations.setChatOptions(planning, { permissionMode: 'bypass', allowBypass: true })
+      // One that reads by its instructions runs in its caller's mode, so follows it.
+      await waitFor(() => store.call(reader.id).permissionMode === 'bypass')
+      await profiles.followCallers()
+      expect(store.call(agent.id).permissionMode).toBe('ask')
+      expect(store.call(picked.id).permissionMode).toBe('ask')
+      expect(store.call(fenced.id).permissionMode).toBe('ask')
+    })
+
+    it('takes the caller\'s mode as it is now when a call goes on', async () => {
+      const id = await caller('ask')
+      const call = await profiles.dispatch(id, reviewer.id, 'Review it')
+      await waitFor(() => store.call(call.id).state === 'running')
+      complete(chats.get(call.conversationId).sessionId!, 'broke', true)
+      await waitFor(() => store.call(call.id).delivered)
+      // Ended, it follows nothing until it goes on; its agent is stopped.
+      conversations.setChatOptions(id, { permissionMode: 'acceptEdits' })
+      await waitFor(() => chats.get(call.conversationId).sessionId === null)
+      expect(store.call(call.id).permissionMode).toBe('ask')
+      await profiles.resume(id, call.id)
+      await waitFor(() => store.call(call.id).state === 'running')
+      expect(store.call(call.id).permissionMode).toBe('acceptEdits')
+      expect(chats.get(call.conversationId).chatOptions?.permissionMode).toBe('acceptEdits')
+    })
+
+    it('brings open members of a core that did not follow in line once it starts', async () => {
+      const id = await caller('ask')
+      const legacy = await profiles.dispatch(id, developer().id, 'Implement it')
+      await waitFor(() => store.call(legacy.id).state === 'running')
+      // As a core before modeSource left it, its caller switched since.
+      const { modeSource: _source, ...older } = store.call(legacy.id)
+      store.saveCall({ ...older })
+      conversations.onModeChange(() => {})
+      conversations.setChatOptions(id, { permissionMode: 'acceptEdits' })
+      conversations.onModeChange((changed) => profiles.callerModeChanged(changed))
+      expect(store.call(legacy.id)).toMatchObject({ permissionMode: 'ask' })
+      expect(store.call(legacy.id).modeSource).toBeUndefined()
+      await profiles.followCallers()
+      expect(store.call(legacy.id)).toMatchObject({ permissionMode: 'acceptEdits', modeSource: 'caller' })
+      await waitFor(() => chats.get(legacy.conversationId).chatOptions?.permissionMode === 'acceptEdits')
     })
   })
   describe('going on with a call that stopped short', () => {
@@ -1686,6 +2416,35 @@ describe('reusable agent roles and delegated work', () => {
       expect(store.call(call.id)).toMatchObject({ state: 'completed', result: 'Reviewed the module and the migration' })
     })
 
+    it('gives a member what the memory store has on its work and on what its caller adds, and nothing beneath an outsider\'s conversation', async () => {
+      let outsider = false
+      const store2 = memoryFixture({ conversation: (id) => ({ ...chats.get(id), ...(outsider && id === parentId ? { autoInvestigationId: 'a' } : {}) }) })
+      profiles.setMemory(store2.additions)
+      const call = await profiles.dispatch(parentId, reviewer.id, 'Review the module')
+      await waitFor(() => store.call(call.id).state === 'running')
+      await profiles.steer(parentId, call.id, 'Look at the tests too')
+      expect(store2.asked()).toEqual(['Review the module', 'Look at the tests too'])
+      expect(memoriesIn(chats.chatPage(call.conversationId).items)).toEqual([[REMEMBERED], [REMEMBERED]])
+      await profiles.redirect(parentId, call.id, 'Now the docs')
+      await waitFor(() => store.call(call.id).state === 'running')
+      expect(store2.asked().at(-1)).toBe('Now the docs\n\nReview the module')
+      outsider = true
+      const other = await profiles.dispatch(parentId, reviewer.id, 'Review again')
+      await waitFor(() => store.call(other.id).state === 'running')
+      expect(memoriesIn(chats.chatPage(other.conversationId).items)).toEqual([[]])
+      expect(store2.asked()).toHaveLength(3)
+      expect(store2.remember).not.toHaveBeenCalled()
+    })
+
+    it('dispatches all the same when the memory store fails', async () => {
+      const broken = memoryFixture({ conversation: (id) => chats.get(id) })
+      broken.recall.mockRejectedValue(new Error('down'))
+      profiles.setMemory(broken.additions)
+      const call = await profiles.dispatch(parentId, reviewer.id, 'Review the module')
+      await waitFor(() => store.call(call.id).state === 'running')
+      expect(memoriesIn(chats.chatPage(call.conversationId).items)).toEqual([[]])
+    })
+
     it('takes the caller passing a word on to its own member at work, and to no other', async () => {
       const developer = profiles.save({ name: 'Developer', agent: 'claude', capability: 'develop' })
       await chats.send(parentId, 'Working')
@@ -1704,7 +2463,6 @@ describe('reusable agent roles and delegated work', () => {
       complete(child.sessionId!, 'Built, generated files untouched')
       await waitFor(() => store.call(queued.id).delivered)
       expect(store.call(queued.id)).toMatchObject({ state: 'completed', result: 'Built, generated files untouched', attempt: 0 })
-      await expect(profiles.steer(parentId, queued.id, 'One more thing')).rejects.toMatchObject({ reason: 'agent-call-managed' })
     })
 
     it('refuses a message for a call that was cancelled, writing nothing to its agent', async () => {

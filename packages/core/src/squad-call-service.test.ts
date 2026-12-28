@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -132,6 +132,55 @@ describe('a chat invoking a team', () => {
     expect(repos.filter((entry) => !entry.reference).every((entry) => entry.worktreePath && entry.worktreePath !== entry.path)).toBe(true)
     expect(repos.find((entry) => entry.path === reference)).toMatchObject({ reference: true, worktreePath: null, branch: null })
   })
+  it('restricts a team call to the selected writable projects from the calling conversation', async () => {
+    const other = path.join(root, 'other'); mkdirSync(other)
+    git(other, 'init', '-q'); writeFileSync(path.join(other, 'other.txt'), 'other'); commit(other)
+    const outside = path.join(root, 'outside'); mkdirSync(outside)
+    git(outside, 'init', '-q'); writeFileSync(path.join(outside, 'out.txt'), 'out'); commit(outside)
+    const plain = path.join(root, 'plain'); mkdirSync(plain)
+    const reference = path.join(root, 'reference'); mkdirSync(reference)
+    const parent = await chats.create('claude', [repo, other, plain, reference], false, { permissionMode: 'ask', referencePaths: [reference] })
+
+    // Selecting only the second project creates one worktree and places it at position 0 (the task's primary project).
+    const call = await calls.dispatch(parent.id, squad.id, 'Deploy control', 'only-other', [], undefined, [`${other}${path.sep}`, other])
+    expect(call.sources.filter((source) => !source.reference).map((source) => source.path)).toEqual([other])
+    // Repeating the same ref with equivalent paths (or omitting projects) is idempotent, while different explicit projects are rejected.
+    expect((await calls.dispatch(parent.id, squad.id, 'Deploy control', 'only-other', [], undefined, [other])).id).toBe(call.id)
+    expect((await calls.dispatch(parent.id, squad.id, 'Deploy control', 'only-other')).id).toBe(call.id)
+    await expect(calls.dispatch(parent.id, squad.id, 'Deploy control', 'only-other', [], undefined, [repo])).rejects.toMatchObject({ reason: 'invalid-params' })
+
+    // A path through a symlink names the same project, for a retry as for a new call.
+    const link = path.join(root, 'link'); symlinkSync(other, link, 'junction')
+    expect((await calls.dispatch(parent.id, squad.id, 'Deploy control', 'only-other', [], undefined, [link])).id).toBe(call.id)
+
+    // Multi-project selection deduplicates in order and makes the first selected project primary.
+    const ordered = await calls.dispatch(parent.id, squad.id, 'Cross repo', 'ordered', [], undefined, [link, repo, other])
+    expect(ordered.sources.filter((source) => !source.reference).map((source) => source.path)).toEqual([other, repo])
+    expect(taskService.get(ordered.taskId).repos.filter((entry) => !entry.reference).map((entry) => entry.path)).toEqual([other, repo])
+
+    await waitFor(() => store.get(call.id).state === 'running')
+    const repos = taskService.get(call.taskId).repos
+    expect(repos.filter((entry) => !entry.reference).map((entry) => entry.path)).toEqual([other])
+    expect(repos[0]?.path).toBe(other)
+    expect(repos[0]?.worktreePath).toBeTruthy()
+    expect(repos.find((entry) => entry.path === reference)).toMatchObject({ reference: true, worktreePath: null })
+
+    // Projects outside the conversation, read-only references (even when also listed in projectPaths), and non-Git projects are rejected without creating tasks.
+    await expect(calls.dispatch(parent.id, squad.id, 'Escape', 'outside', [], undefined, [outside])).rejects.toMatchObject({ reason: 'squad-call-project', message: expect.stringContaining(`可选：${repo}、${other}`) })
+    await expect(calls.dispatch(parent.id, squad.id, 'Write ref', 'ref-proj', [], undefined, [reference])).rejects.toMatchObject({ reason: 'squad-call-project' })
+    await expect(calls.dispatch(parent.id, squad.id, 'Non git', 'plain-proj', [], undefined, [plain])).rejects.toMatchObject({ reason: 'worktree-not-git' })
+    expect(tasks.list()).toHaveLength(2)
+  })
+  it('keeps omitted-projects ref retries idempotent after the conversation changes projects', async () => {
+    const other = path.join(root, 'other'); mkdirSync(other)
+    git(other, 'init', '-q'); writeFileSync(path.join(other, 'other.txt'), 'other'); commit(other)
+    const call = await dispatch()
+    await chats.setAdditionalProjects(parentId, [other])
+    expect((await dispatch()).id).toBe(call.id)
+    await expect(calls.dispatch(parentId, squad.id, 'Implement feature and verify', 'feature-1', [], undefined, [other])).rejects.toMatchObject({ reason: 'invalid-params' })
+    await chats.setAdditionalProjects(parentId, [])
+    expect((await dispatch()).id).toBe(call.id)
+  })
   it('does not silently change a queued call to a newer source commit', async () => {
     chats.setCapacity({ maxConcurrentAgents: 1 }, () => calls.tick())
     const call = await dispatch()
@@ -200,6 +249,8 @@ describe('a chat invoking a team', () => {
     expect(squads.runs(call.taskId)[0]?.permissionMode).toBe('ask')
     expect(chats.get(leader.id).workspaceReadOnly).toBe(true)
 
+    expect(squads.runs(call.taskId)[0]?.canGrantBypass).toBeUndefined()
+    await expect(squads.grantBypass(squads.runs(call.taskId)[0]!.id)).rejects.toMatchObject({ reason: 'squad-managed' })
     await squads.setPermissionMode(squads.runs(call.taskId)[0]!.id, 'acceptEdits')
     calls.tick()
     await calls.reconcile()
@@ -248,6 +299,21 @@ describe('a chat invoking a team', () => {
     daemon.emit(developer.sessionId!, { type: 'result', subtype: 'success', is_error: false, result: 'done', terminal_reason: 'completed', duration_ms: 5 })
     await waitFor(() => !calls.ownerWaits(parentId))
     await waitFor(() => JSON.stringify(told.at(-1)?.waiting) === '[]')
+  })
+  it('names a member the leader added when it waits on the user', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    const leader = chats.get(squads.runs(call.taskId)[0]!.leaderConversationId!)
+    const added = await squads.addMember(leader.id, squad.members[1]!.id, 'Developer 2')
+    await squads.dispatch(leader.id, added.id, 'Implement the feature', 'develop')
+    daemon.emit(leader.sessionId!, { type: 'result', subtype: 'success', is_error: false, result: 'delegated', terminal_reason: 'completed', duration_ms: 5 })
+    await waitFor(() => squads.runs(call.taskId)[0]?.works[0]?.state === 'running')
+    const developer = chats.get(squads.runs(call.taskId)[0]!.works[0]!.conversationId!)
+    daemon.emit(developer.sessionId!, { type: 'control_request', request_id: 'ask-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf build' }, tool_use_id: 'toolu_ask-1' } })
+    await waitFor(() => calls.ownerWaits(parentId))
+    expect(teamCallsWaitingOnUser(calls.list(parentId)).map(({ conversationId, member }) => [conversationId, member.name])).toEqual([[developer.id, 'Developer 2']])
+    // The team as it was called is what a new run starts from.
+    expect(store.get(call.id).squad.members.map((member) => member.name)).not.toContain('Developer 2')
   })
 
   it('propagates newly authorized bypass mode from the calling conversation to a running team, its leader included', async () => {
@@ -387,6 +453,119 @@ describe('a chat invoking a team', () => {
     git(repo, 'merge', '--ff-only', store.get(call.id).outcomes[0]!.outcome.head!)
     expect(readFileSync(path.join(repo, 'result.txt'), 'utf8')).toBe('implemented')
     expect(taskService.get(task.id).status).toBe('review')
+    await squads.complete(task.id)
+    await calls.reconcile()
+    expect(store.get(call.id)).toMatchObject({ completed: true, version: 1 })
+    expect(calls.deliverySource().pending(parentId)).toEqual([])
+  })
+  it('reports manual completion after continuing a reviewed team, without replaying the old result', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    const run = squads.runs(call.taskId)[0]!
+    const leader = run.leaderConversationId!
+    await squads.finish(leader, 'First delivery')
+    daemon.emit(chats.get(leader).sessionId!, { type: 'result', subtype: 'success', is_error: false, result: 'done', terminal_reason: 'completed', duration_ms: 5 })
+    await waitFor(() => store.get(call.id).state === 'review')
+    calls.list(parentId, true)
+    await squads.resume(call.taskId)
+    await waitFor(() => store.get(call.id).state !== 'review')
+    await squads.complete(call.taskId)
+    expect(taskService.get(call.taskId).status).toBe('done')
+    await calls.reconcile()
+    expect(calls.deliverySource().pending(parentId)).toMatchObject([{ version: 2, body: { state: 'completed', result: '用户已将团队任务标为完成。', outcomes: [] } }])
+    expect(told.some((entry) => entry.state === 'cancelled')).toBe(false)
+    calls.list(parentId, true)
+    await calls.reconcile()
+    expect(calls.deliverySource().pending(parentId)).toEqual([])
+  })
+  // Its leader hands the version in and ends its turn; the caller has read it.
+  const handBack = async (call: SquadCall, summary: string, version: number) => {
+    const leader = squads.runs(call.taskId)[0]!.leaderConversationId!
+    await squads.finish(leader, summary)
+    daemon.emit(chats.get(leader).sessionId!, { type: 'result', subtype: 'success', is_error: false, result: 'done', terminal_reason: 'completed', duration_ms: 5 })
+    await waitFor(() => store.get(call.id).state === 'review' && store.get(call.id).version === version)
+    return leader
+  }
+  const said = (id: string) => chats.messages(id).filter((message) => message.role === 'user').map((message) => message.text)
+  it('has the same leader go on with a follow-up after a hand-back, and hands the next version back', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    const run = squads.runs(call.taskId)[0]!
+    const leader = await handBack(call, 'First delivery', 1)
+    await expect(calls.message(parentId, call.id, 'Add tests')).rejects.toMatchObject({ reason: 'squad-call-message-undelivered' })
+    calls.list(parentId, true)
+    const states = told.length
+    expect(await calls.message(parentId, call.id, 'Add tests')).toMatchObject({ id: call.id, taskId: call.taskId, state: 'running' })
+    expect(told.slice(states).some((entry) => entry.state === 'awaiting')).toBe(false)
+    expect(squads.runs(call.taskId)).toHaveLength(1)
+    expect(squads.runs(call.taskId)[0]).toMatchObject({ id: run.id, state: 'running', summary: null, leaderConversationId: leader })
+    expect(tasks.list()).toHaveLength(1)
+    expect(taskService.get(call.taskId).status).toBe('running')
+    expect(said(leader).at(-1)).toContain('Add tests')
+    await handBack(call, 'Second delivery', 2)
+    expect(calls.deliverySource().pending(parentId)).toMatchObject([{ version: 2, body: { result: expect.stringContaining('Second delivery') } }])
+  })
+  it('takes a follow-up on a team whose work the user has accepted', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    const leader = await handBack(call, 'First delivery', 1)
+    calls.list(parentId, true)
+    await squads.complete(call.taskId)
+    await calls.reconcile()
+    expect(store.get(call.id).completed).toBe(true)
+    expect(calls.recentlyDone(parentId).map((entry) => entry.id)).toEqual([call.id])
+    await calls.message(parentId, call.id, 'One more thing')
+    expect(taskService.get(call.taskId).status).toBe('running')
+    expect(store.get(call.id)).toMatchObject({ state: 'running' })
+    expect(store.get(call.id).completed).toBeUndefined()
+    expect(calls.recentlyDone(parentId)).toEqual([])
+    expect(said(leader).at(-1)).toContain('One more thing')
+  })
+  it('queues a follow-up behind the leader\'s turn, which is not handed in before the leader has read it', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    const leader = squads.runs(call.taskId)[0]!.leaderConversationId!
+    const before = said(leader).length
+    await calls.message(parentId, call.id, 'Mind the dark theme')
+    expect(said(leader)).toHaveLength(before)
+    await expect(squads.finish(leader, 'Too early')).rejects.toMatchObject({ reason: 'squad-message-waiting' })
+    daemon.emit(chats.get(leader).sessionId!, { type: 'result', subtype: 'success', is_error: false, result: 'done', terminal_reason: 'completed', duration_ms: 5 })
+    await waitFor(() => said(leader).length > before)
+    expect(said(leader).at(-1)).toContain('Mind the dark theme')
+    await handBack(call, 'With the theme', 1)
+    expect(store.get(call.id).result).toContain('With the theme')
+  })
+  it('goes on no wider than the caller is now, and not for a caller that may not call the team', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    await handBack(call, 'First delivery', 1)
+    calls.list(parentId, true)
+    const stranger = await chats.create('claude', [repo], false, { permissionMode: 'auto' })
+    await expect(calls.message(stranger.id, call.id, 'Mine now')).rejects.toMatchObject({ reason: 'squad-call-forbidden' })
+    exhausted = true
+    await expect(calls.message(parentId, call.id, 'Go on')).rejects.toMatchObject({ reason: 'agent-quota-exhausted' })
+    exhausted = false
+    await chats.setOption(parentId, 'permissionMode', 'plan')
+    await expect(calls.message(parentId, call.id, 'Go on')).rejects.toMatchObject({ reason: 'squad-call-forbidden' })
+    expect(store.get(call.id).state).toBe('review')
+    await chats.setOption(parentId, 'permissionMode', 'ask')
+    await calls.message(parentId, call.id, 'Go on')
+    expect(squads.runs(call.taskId)[0]).toMatchObject({ state: 'running', permissionMode: 'ask' })
+    expect(store.get(call.id).permissionMode).toBe('ask')
+  })
+  it('refuses a follow-up on a team that was cancelled or has not started', async () => {
+    chats.setCapacity({ maxConcurrentAgents: 1 }, () => calls.tick())
+    const call = await dispatch()
+    await expect(calls.message(parentId, call.id, 'More')).rejects.toMatchObject({ reason: 'squad-call-message-not-started' })
+    await calls.cancel(parentId, call.id)
+    await expect(calls.message(parentId, call.id, 'More')).rejects.toMatchObject({ reason: 'squad-call-message-cancelled' })
+  })
+  it('still reports cancellation when the user cancels a team task', async () => {
+    const call = await dispatch()
+    await waitFor(() => store.get(call.id).state === 'running')
+    await taskService.cancel(call.taskId, 'stop')
+    await calls.reconcile()
+    expect(calls.deliverySource().pending(parentId)).toMatchObject([{ body: { state: 'cancelled' } }])
   })
   it('keeps the team task alive when the source conversation is archived or deleted', async () => {
     const call = await dispatch()

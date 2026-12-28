@@ -177,21 +177,30 @@ export function SelectionComment({ conversationId, container, region, sourceOf, 
     }
   }, [draft, container, comment])
 
-  const bounds = container.current?.closest('.side-panel, .chat-view')?.getBoundingClientRect()
+  const panel = container.current?.closest('.side-panel, .chat-view')
+  useEffect(() => {
+    if (!draft || !panel || hidden) return
+    const observer = new ResizeObserver(() => setMoved((count) => count + 1))
+    observer.observe(panel)
+    return () => observer.disconnect()
+  }, [draft, panel, hidden])
+
+  const bounds = panel?.getBoundingClientRect()
   const passage = draft?.range.getBoundingClientRect()
-  const place = draft && passage ? placeCommentBox({
+  const place = draft && passage && (!bounds || bounds.width > 0) ? placeCommentBox({
     passage,
     anchorX: draft.x,
     panel: bounds ? { left: bounds.left, right: bounds.right } : null,
     viewport: { width: window.innerWidth, height: window.innerHeight }
   }) : null
-  useOccludesBrowser(Boolean(draft && place && !hidden))
+  // A box confined to its chat or inspector cannot cover the browser beside it.
+  useOccludesBrowser(Boolean(place && !panel && !hidden))
   return (
     <>
       {draft && place && !hidden && createPortal(
         <div
           className="selection-comment-box"
-          style={{ left: place.left, top: place.top }}
+          style={place}
           role="dialog"
           data-non-modal=""
           data-quote-chord={reply ? '' : undefined}
@@ -217,8 +226,16 @@ export function SelectionComment({ conversationId, container, region, sourceOf, 
               }
             }}
           />
-          {reply ? <button type="button" className="selection-quote-action" onMouseDown={(event) => event.preventDefault()} onClick={() => add(draft)}>
-            {t('SelectionComment.quote')} <kbd>{mac ? '⌘L' : 'Ctrl+L'}</kbd>
+          {reply ? <button type="button" className="selection-quote-action"
+            aria-label={t('SelectionComment.quote')}
+            aria-keyshortcuts={mac ? 'Meta+L' : 'Control+L'}
+            data-tooltip={t('SelectionComment.quote')}
+            data-tooltip-side="top-end"
+            onMouseDown={(event) => event.preventDefault()} onClick={() => add(draft)}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M3 5h8v8q0 6-8 7v-3q5-1 5-5H3zm11 0h8v8q0 6-8 7v-3q5-1 5-5h-5z" />
+            </svg>
+            <kbd>{mac ? '⌘L' : 'Ctrl+L'}</kbd>
           </button> : <button type="button" className="selection-comment-save" aria-label={t('SelectionComment.addQuote')} data-tooltip={t('SelectionComment.addQuoteEnter')} data-tooltip-side="top-end" onMouseDown={(event) => event.preventDefault()} onClick={() => add(draft)}>
             ↵
           </button>}

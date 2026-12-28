@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Task } from '@antumi/protocol'
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { visibleConversationIds } from '../core-store'
 import { mergeDesktopPetUnseen, type CompanionSummary } from '../pet-companion-state'
@@ -12,6 +11,9 @@ import { PetEventToast } from './PetEventToast'
 import { PetHud } from './PetHud'
 import { PetSettings } from './PetSettings'
 import { PetStatusBadge } from './PetStatusBadge'
+import { hostKeys, removeHost } from '../hosts'
+import { renderToStaticMarkup } from '../test-host'
+import { BOX, byId, chat, connected, HERE } from '../test-two-hosts'
 
 const baseSummary = (patch: Partial<CompanionSummary> = {}): CompanionSummary => ({
   state: 'idle',
@@ -71,6 +73,32 @@ describe('PetStatusBadge', () => {
     expect(html).toContain('data-tone="running"')
     expect(html).toContain('×3')
     expect(html).not.toContain('data-animated="true"')
+  })
+})
+
+describe('The pet with several computers', () => {
+  it('says which computer what it lists and tells is on, where it is not this one', () => {
+    const here = chat(1, 'Here')
+    const there = chat(2, 'There')
+    connected(HERE, { conversations: byId(here) })
+    connected(BOX, { conversations: byId(there) })
+    const row = ({ id, title }: typeof here) => ({
+      conversationId: id, title, target: { kind: 'conversation' as const, id }, agent: 'claude' as const, agentName: 'Claude Code', profileId: null, projectPath: '/code/app', projectName: 'app',
+      isTask: false, isSquad: false, squadName: null, state: 'idle' as const, activityText: null, toolName: null, pendingCount: 0, updatedAt: 1, unread: false
+    })
+    const ignore = () => {}
+    const hud = (of: typeof here) => renderToStaticMarkup(createElement(PetHud, {
+      summary: baseSummary({ sessions: [row(of)] }), mode: 'in-app', dnd: false, miniEdge: null, onOpenTarget: ignore, onOpenPermission: ignore,
+      onOpenMain: ignore, onNewConversation: ignore, onToggleDnd: ignore, onToggleMini: ignore, onOpenSettings: ignore, onClose: ignore
+    }))
+    const toast = ({ id, title }: typeof here) => renderToStaticMarkup(createElement(PetEventToast, {
+      event: { id: 'e', dedupeKey: 'e', kind: 'completed', title, body: 'Done', target: { kind: 'conversation', id }, conversationId: id, createdAt: 1 }, onOpen: ignore, onDismiss: ignore
+    }))
+    for (const drawn of [hud, toast]) {
+      expect(drawn(there)).toContain('<span class="host-mark-name">box</span>')
+      expect(drawn(here)).not.toContain('host-mark')
+    }
+    for (const host of hostKeys()) if (host !== HERE) removeHost(host)
   })
 })
 
@@ -151,6 +179,54 @@ describe('PetHud', () => {
     expect(html).toContain('No active Agent work right now')
     expect(html).toContain('Do not disturb')
     expect(html).not.toContain('Open Antumi')
+  })
+
+  it('shows failure count pill and a dismiss button on failed session rows', () => {
+    const summary = baseSummary({
+      state: 'failed',
+      mood: 'failed',
+      failedCount: 1,
+      sessions: [
+        {
+          conversationId: 'c-fail',
+          title: 'WorkBuddy 临时对话',
+          target: { kind: 'conversation', id: 'c-fail' },
+          agent: 'workbuddy',
+          agentName: 'WorkBuddy',
+          profileId: null,
+          projectPath: null,
+          projectName: null,
+          isTask: false,
+          isSquad: false,
+          squadName: null,
+          state: 'failed',
+          activityText: null,
+          toolName: null,
+          pendingCount: 0,
+          updatedAt: 100,
+          unread: false,
+          failureKeys: ['crash:c-fail:100:1']
+        }
+      ]
+    })
+    const html = renderToStaticMarkup(createElement(PetHud, {
+      summary,
+      mode: 'in-app',
+      dnd: false,
+      miniEdge: null,
+      onOpenTarget: () => {},
+      onDismissFailure: () => {},
+      onOpenPermission: () => {},
+      onOpenMain: () => {},
+      onNewConversation: () => {},
+      onToggleDnd: () => {},
+      onOpenSettings: () => {},
+      onClose: () => {}
+    }))
+    expect(html).toContain('1 异常')
+    expect(html).toContain('执行失败')
+    expect(html).toContain('class="pet-hud-row-dismiss"')
+    expect(html).toContain('aria-label="忽略「WorkBuddy 临时对话」的异常提醒"')
   })
 })
 
@@ -245,9 +321,27 @@ describe('desktop pet appearance isolation', () => {
 })
 
 describe('pet companion CSS and visible conversation guards', () => {
-  it('explicitly constrains dismiss icon SVG dimensions in pet-stage.css', () => {
-    const css = readFileSync(fileURLToPath(new URL('./pet-stage.css', import.meta.url)), 'utf8')
-    expect(css).toMatch(/\.pet-bubble-dismiss\s+svg\s*\{[^}]*width:\s*14px[^}]*height:\s*14px/)
+  it('keeps the sticky approval footer anchored to the scrolling pet body', () => {
+    const css = readFileSync(fileURLToPath(new URL('./pet-companion.css', import.meta.url)), 'utf8')
+    expect(css).toMatch(/\.pet-permission-body :is\(\.chat-intervention, \.chat-request\):has\(\.chat-approve-footer\)\s*\{[^}]*overflow:\s*visible/)
+    expect(css).toMatch(/\.pet-permission-body \.chat-approve-footer\s*\{[^}]*bottom:\s*0;/)
+    expect(css).toMatch(/\.pet-permission-body:has\(\.chat-approve-footer\)\s*\{[^}]*scroll-padding-bottom:\s*[1-9]/)
+  })
+
+  it('leaves room for a choice between the tabs and the footer in a short pet overlay', () => {
+    const css = readFileSync(fileURLToPath(new URL('./pet-companion.css', import.meta.url)), 'utf8')
+    const compact = css.match(/@container style\(--pet-overlay-max-height < \d+px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? ''
+    expect(compact).toContain('.chat-intervention-tab')
+    expect(compact).toContain('.chat-approve-footer')
+    expect(compact).toMatch(/\.chat-approve-option\s*\{[^}]*min-height:/)
+    expect(compact).toContain('scroll-padding-bottom:')
+  })
+
+  it('explicitly constrains dismiss icon SVG dimensions in pet CSS', () => {
+    const stageCss = readFileSync(fileURLToPath(new URL('./pet-stage.css', import.meta.url)), 'utf8')
+    expect(stageCss).toMatch(/\.pet-bubble-dismiss\s+svg\s*\{[^}]*width:\s*14px[^}]*height:\s*14px/)
+    const companionCss = readFileSync(fileURLToPath(new URL('./pet-companion.css', import.meta.url)), 'utf8')
+    expect(companionCss).toMatch(/\.pet-hud-row-dismiss\s+svg\s*\{[^}]*width:\s*12px[^}]*height:\s*12px/)
   })
 
   const conv = (id: string) => ({
@@ -263,6 +357,7 @@ describe('pet companion CSS and visible conversation guards', () => {
     tasks: {},
     conversations: { c1: conv('c1'), c2: conv('c2'), m1: conv('m1') },
     settingsOpen: false,
+    marketOpen: false,
     worktreesOpen: false,
     routinesOpen: false,
     overviewOpen: false,
@@ -281,39 +376,41 @@ describe('pet companion CSS and visible conversation guards', () => {
     }
   }
 
+  const visible = (s: Parameters<typeof visibleConversationIds>[0] & Parameters<typeof visibleConversationIds>[1], panes?: readonly string[]) => [...visibleConversationIds(s, s, panes)]
+
   it('tracks visible conversations across single chat, split panes, task chat, and modal views', () => {
-    expect([...visibleConversationIds(base)]).toEqual(['c1'])
+    expect(visible(base)).toEqual(['c1'])
     usePreferences.setState({ ...DEFAULT_PREFERENCES, splitPanes: ['c1', 'c2'] }, true)
-    expect([...visibleConversationIds(base)].sort()).toEqual(['c1', 'c2'])
-    expect([...visibleConversationIds({ ...base, settingsOpen: true })]).toEqual([])
-    expect([...visibleConversationIds(taskState)]).toEqual(['c1'])
+    expect(visible(base).sort()).toEqual(['c1', 'c2'])
+    expect(visible({ ...base, settingsOpen: true })).toEqual([])
+    expect(visible(taskState)).toEqual(['c1'])
   })
 
   it('uses explicit split panes instead of saved preferences, including an empty override', () => {
     usePreferences.setState({ splitPanes: ['c1', 'm1'] })
-    expect([...visibleConversationIds(base, ['c1', 'c2'])].sort()).toEqual(['c1', 'c2'])
-    expect([...visibleConversationIds(base, [])]).toEqual(['c1'])
-    expect([...visibleConversationIds(base)].sort()).toEqual(['c1', 'm1'])
+    expect(visible(base, ['c1', 'c2']).sort()).toEqual(['c1', 'c2'])
+    expect(visible(base, [])).toEqual(['c1'])
+    expect(visible(base).sort()).toEqual(['c1', 'm1'])
   })
 
   it('shows only an inspected squad member and never falls back to the hidden leader while loading', () => {
-    expect([...visibleConversationIds({ ...taskState, taskMemberConversationId: 'm1' })]).toEqual(['m1'])
-    expect([...visibleConversationIds({ ...taskState, taskMemberConversationId: 'loading' })]).toEqual([])
+    expect(visible({ ...taskState, taskMemberConversationId: 'm1' })).toEqual(['m1'])
+    expect(visible({ ...taskState, taskMemberConversationId: 'loading' })).toEqual([])
     const ownedState = {
       ...taskState,
       tasks: { t1: { ...taskState.tasks.t1, conversationId: null } },
       conversations: { ...base.conversations, c1: { ...conv('c1'), taskId: 't1' } }
     }
-    expect([...visibleConversationIds(ownedState)]).toEqual(['c1'])
-    expect([...visibleConversationIds({ ...ownedState, taskMemberConversationId: 'm1' })]).toEqual(['m1'])
-    expect([...visibleConversationIds({ ...ownedState, taskMemberConversationId: 'loading' })]).toEqual([])
+    expect(visible(ownedState)).toEqual(['c1'])
+    expect(visible({ ...ownedState, taskMemberConversationId: 'm1' })).toEqual(['m1'])
+    expect(visible({ ...ownedState, taskMemberConversationId: 'loading' })).toEqual([])
   })
 
   it('limits draft hiding to conversations after switching to task chat', () => {
-    expect([...visibleConversationIds({ ...base, conversationDraft: true }, ['c1', 'c2'])]).toEqual([])
-    expect([...visibleConversationIds({ ...taskState, conversationDraft: true })]).toEqual(['c1'])
-    for (const pane of ['settingsOpen', 'worktreesOpen', 'routinesOpen', 'overviewOpen', 'inboxOpen'] as const) {
-      expect([...visibleConversationIds({ ...taskState, conversationDraft: true, [pane]: true })]).toEqual([])
+    expect(visible({ ...base, conversationDraft: true }, ['c1', 'c2'])).toEqual([])
+    expect(visible({ ...taskState, conversationDraft: true })).toEqual(['c1'])
+    for (const pane of ['settingsOpen', 'marketOpen', 'worktreesOpen', 'routinesOpen', 'overviewOpen', 'inboxOpen'] as const) {
+      expect(visible({ ...taskState, conversationDraft: true, [pane]: true })).toEqual([])
     }
   })
 })

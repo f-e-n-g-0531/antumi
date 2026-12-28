@@ -1,13 +1,15 @@
+import { useHostKey } from '../host-scope'
 import { AgentCalls } from './AgentCalls'
 import { useAgentCalls, useAgentCallsSupported } from '../agent-calls'
 import { t } from '../i18n'
 import { HelperPanel } from './HelperPanel'
-import { useHelper, useHelperSupported } from '../helper-conversations'
+import { useHelper, useHelperSupported, withHelperTab } from '../helper-conversations'
 import { GitInspector } from './GitInspector'
 import { useEffect, useState, type ReactNode } from 'react'
 import { openTodoCount, type Conversation, type FolderChanges } from '@antumi/protocol'
 import { pathShortener, usePlans } from '../chat-state'
-import { clearInspectorFile, refreshConversationRuleSnapshots, setConversationInspectorOpen, setConversationInspectorTab, showConversationPlan, showInspectorFile, useCodingRulesEnabled, useConversationRuleSnapshots, useCore } from '../core-store'
+import { refreshConversationRuleSnapshots, useCodingRulesEnabled, useConversationRuleSnapshots, useCore } from '../core-store'
+import { clearInspectorFile, setConversationInspectorOpen, setConversationInspectorTab, showConversationPlan, showInspectorFile, useWindow } from '../window-store'
 import { createDiffFileNavigation, flattenInspectorChanges } from '../diff-file-navigation'
 import { changedFileIndex } from '../inspector-file'
 import { usePreferences } from '../preferences'
@@ -49,6 +51,7 @@ export function useFolderChanges(id: string | null, updatedAt: number, refreshCo
 }
 
 function ChangeList({ changes, onOpen }: { changes: FolderChanges[] | null; onOpen: (project: string, file: string) => void }) {
+  const host = useHostKey()
   if (changes === null) return <p className="inspector-empty muted">{t('ConversationInspector.loadingChanges')}</p>
   const repos = changes.filter((folder) => folder.head !== null || folder.files.length > 0)
   if (repos.length === 0) return <p className="inspector-empty muted">{t('ConversationInspector.thisConversationSProjectIsNotInA')}</p>
@@ -56,7 +59,7 @@ function ChangeList({ changes, onOpen }: { changes: FolderChanges[] | null; onOp
     <div className="branch-status inspector-repos">
       <ProjectGroups items={repos}>
         {(folder, primary) => (
-          <section key={folder.path} className="branch-status-project inspector-repo" data-primary={primary || undefined} aria-label={projectName(folder.path)}>
+          <section key={folder.path} className="branch-status-project inspector-repo" data-primary={primary || undefined} aria-label={projectName(host, folder.path)}>
             <ProjectRow path={folder.path} branch={folder.branch} />
             {folder.commits === null
               ? <p className="inspector-row-empty">{t('ConversationInspector.noStartingCommitWasRecordedForThisConversation')}</p>
@@ -87,8 +90,8 @@ export function ConversationInspector({ conversation, widthRatio, onWidthRatioCh
   const conversationId = conversation.id
   const gitRevision = useCore((state) => state.gitRevision)
   const rpc = useCore((state) => state.rpc)
-  const wanted = useCore((state) => state.conversationInspectorTab)
-  const selectedPlan = useCore((state) => state.conversationPlan)
+  const wanted = useWindow((state) => state.conversationInspectorTab)
+  const selectedPlan = useWindow((state) => state.conversationPlan)
   const plans = usePlans(conversation.id)
   const todosShown = useTodosShown()
   const todos = useConversationTodos(todosShown ? conversation.id : null)
@@ -97,13 +100,13 @@ export function ConversationInspector({ conversation, widthRatio, onWidthRatioCh
   const rulesSummary = summarizeConversationRules(ruleSnapshots, Boolean(conversation.codingRulesDisabled))
   const sourceUpdates = useSourceUpdateSummary(conversation.source ? { kind: 'conversation', id: conversation.id } : null)
   const writeback = useSourceWriteback(conversation.source && !conversation.taskId ? { kind: 'conversation', id: conversation.id } : null)
-  const tabs: InspectorTab[] = [...(helper ? ['helper' as const] : []), ...(calls?.length ? ['delegation' as const] : []),...(conversation.projectPaths.length > 0 ? GIT_TABS : []), ...(sourceUpdates || writeback ? ['source' as const] : []), ...(plans.length > 0 ? ['plan' as const] : []), ...(todosShown ? ['todos' as const] : []), ...(codingRulesEnabled && rulesSummary.visible ? ['rules' as const] : []), ...(wire ? ['wire' as const] : [])]
+  const tabs = withHelperTab([...(calls?.length ? ['delegation' as const] : []),...(conversation.projectPaths.length > 0 ? GIT_TABS : []), ...(sourceUpdates || writeback ? ['source' as const] : []), ...(plans.length > 0 ? ['plan' as const] : []), ...(todosShown ? ['todos' as const] : []), ...(codingRulesEnabled && rulesSummary.visible ? ['rules' as const] : []), ...(wire ? ['wire' as const] : [])], helperSupported, helper)
   const tab = tabs.includes(wanted) ? wanted : (tabs[0] ?? 'changes')
   const [refreshCount, setRefreshCount] = useState(0)
   const [gitMaximized, setGitMaximized] = useState(false)
   useEffect(() => { setGitMaximized(false) }, [wanted, conversation.id])
 
-  const selected = useCore((state) => state.inspectorFile?.kind === 'conversation' && state.inspectorFile.id === conversation.id ? state.inspectorFile : null)
+  const selected = useWindow((state) => state.inspectorFile?.kind === 'conversation' && state.inspectorFile.id === conversation.id ? state.inspectorFile : null)
   const changedFilesView = usePreferences((state) => state.changedFilesView)
   const changes = useFolderChanges(conversation.id, conversation.updatedAt, refreshCount)
   const heads = useProjectHeads({ kind: 'conversation', id: conversation.id }, conversation.updatedAt, refreshCount)

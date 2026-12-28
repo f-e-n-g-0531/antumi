@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { AGENT_KINDS, type Conversation, type StageRuleSnapshot } from '@antumi/protocol'
-import { openCodingRulesSettings, useCodingRulesEnabled, useConversationRuleSnapshots } from '../core-store'
+import { useCodingRulesEnabled, useConversationRuleSnapshots, useHostKey } from '../core-store'
+import { openHostSettings } from '../front-host'
 import { deliveryLabel, precedenceLabel, scopeLabel, skipReasonLabel } from '../coding-rules-presentation'
 import { showChatFile } from '../file-actions'
 import { t } from '../i18n'
 import { agentLabel, chatDayAndTime, dayAndTime } from '../labels'
 import './coding-rules.css'
+import { ChatPicker } from './ChatPicker'
 
 function stageAgentName(agent: string): string {
   const known = AGENT_KINDS.find((each) => each === agent)
@@ -15,6 +17,7 @@ function stageAgentName(agent: string): string {
 // Layer 3 Inspector panel showing frozen per-stage rule snapshots, unmatched reasons, and
 // discovered read-only native rule files (AGENTS.md / CLAUDE.md / etc.).
 export function RulesInspector({ conversation }: { conversation: Conversation }) {
+  const host = useHostKey()
   const enabled = useCodingRulesEnabled()
   const snapshots = useConversationRuleSnapshots(enabled ? conversation.id : null)
   const stages = snapshots?.stages ?? []
@@ -31,7 +34,7 @@ export function RulesInspector({ conversation }: { conversation: Conversation })
     ?? null
 
   const openNativeProjectFile = (filePath: string) => {
-    void showChatFile(
+    void showChatFile(host, 
       { conversationId: conversation.id, roots: conversation.projectPaths },
       { path: filePath, line: null }
     )
@@ -41,26 +44,18 @@ export function RulesInspector({ conversation }: { conversation: Conversation })
     <div className="rules-inspector">
       <div className="rules-inspector-head">
         {stages.length > 1 ? (
-          <label className="rules-inspector-stage-picker">
+          <div className="rules-inspector-stage-picker">
             <span className="muted">{t('CodingRules.inspectorStage')}</span>
-            <select
-              className="input"
-              value={activeStage?.stageId ?? ''}
-              onChange={(event) => setPickedStageId(event.target.value || null)}
-            >
-              {[...stages].reverse().map((stage, index) => (
-                <option key={stage.stageId} value={stage.stageId}>
-                  #{stages.length - index} · {stageAgentName(stage.agent)} · {chatDayAndTime(stage.builtAt)}
-                </option>
-              ))}
-            </select>
-          </label>
+            <ChatPicker label={t('CodingRules.inspectorStage')} value={activeStage?.stageId ?? ''} placeholder="" size="large" placement="below"
+              options={[...stages].reverse().map((stage, index) => ({ value: stage.stageId, label: `#${stages.length - index} · ${stageAgentName(stage.agent)} · ${chatDayAndTime(stage.builtAt)}` }))}
+              onChange={(value) => setPickedStageId(value || null)} />
+          </div>
         ) : (
           <span className="muted">
             {activeStage ? `${stageAgentName(activeStage.agent)} · ${dayAndTime(activeStage.builtAt)}` : t('CodingRules.title')}
           </span>
         )}
-        <button type="button" className="link-button" onClick={openCodingRulesSettings}>
+        <button type="button" className="link-button" onClick={() => openHostSettings(host, 'coding-rules')}>
           {t('CodingRules.inspectorManage')}
         </button>
       </div>

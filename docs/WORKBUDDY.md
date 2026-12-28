@@ -25,9 +25,9 @@ WorkBuddy 桌面应用的安装包里带着一份 CodeBuddy 命令行（`@genie/
 设置 → 账号 里添加 WorkBuddy 账号，或在账号上点「在浏览器里登录」。做法照 WorkBuddy 自己的插件接口（设备码）：
 
 1. Antumi 向 WorkBuddy 要一个登录状态（`POST /v2/plugin/auth/state`），拿到登录页地址，界面上给出「打开登录页」和「复制登录链接」。
-2. 用户在浏览器里登录（国内版 copilot.tencent.com，国际版 workbuddy.ai），Antumi 同时每秒问一次令牌（`GET /v2/plugin/auth/token`）和账号（`/v2/plugin/login/account`），最多等 5 分钟。
+2. 用户在浏览器里登录（国内版 www.workbuddy.cn，国际版 www.workbuddy.ai；登录、续期、账号、余额和签到都发到这个站，和 WorkBuddy 应用一致），Antumi 同时每秒问一次令牌（`GET /v2/plugin/auth/token`）和账号（`/v2/plugin/login/account`），最多等 5 分钟。
 3. 拿到的访问令牌、刷新令牌、过期时间、用户 ID、域和企业 ID 一起存进这个账号的凭据（和 API Key 一样不进账号文件、不回传给界面），删除账号时一起删。
-4. 续期（`POST /v2/plugin/auth/token/refresh`）：令牌用到剩 10 天、或签发满一天就换一次，启动对话前、读余额前和每 30 分钟的后台检查都会做；每个刷新令牌只用一次，换到的新令牌马上存下，同时有几处要用时只发一次请求。续期失败就继续用手上的令牌，原因显示在账号上。WorkBuddy 拒绝刷新令牌、访问令牌也已过期时，账号变成未登录并提示重新登录，自动换号也不再选它。
+4. 续期（`POST /v2/plugin/auth/token/refresh`）：令牌用到剩 10 天、或签发满一天就换一次，启动对话前、读余额前和每 30 分钟的后台检查都会做；每个刷新令牌只用一次，换到的新令牌马上存下，同时有几处要用时只发一次请求。续期失败就继续用手上的令牌，原因显示在账号上。WorkBuddy 拒绝刷新令牌、访问令牌也已过期时，账号变成未登录并提示重新登录，自动换号也不再选它。读余额时访问令牌还没到期就被拒（401）的，马上续期一次，用新令牌再读。同一次登录只成功强制续期一次，临时故障可在 30 秒后重试；刷新令牌也被拒时，同样变成未登录。0.23.3 及以前国内版账号是在 copilot.tencent.com（CodeBuddy 的站）登录的，这样拿到的令牌对话和读余额都会被拒，升级后第一次读余额就会显示「登录已失效」，在浏览器里重新登录一次即可。
 
 **对话也走这个登录。** 账号启动命令行时，Antumi 把访问令牌作为 `CODEBUDDY_AUTH_TOKEN` 交给它，不给 Key，并通过 `CODEBUDDY_CUSTOM_HEADERS` 带上 `X-IDE-Type: WorkBuddy`、`X-IDE-Name`、`X-IDE-Version`、`X-Domain`、`X-User-Id`（和企业账号的 `X-Enterprise-Id`、`X-Tenant-Id`），这样请求按这个 WorkBuddy 账号计费。
 
@@ -37,13 +37,21 @@ WorkBuddy 桌面应用的安装包里带着一份 CodeBuddy 命令行（`@genie/
 
 命令行在 `session/new` 的每个模型里带着它的积分倍率（`_meta.credits`，如 `x0.29 credits`）和最大上下文（`_meta.maxInputTokens`）。Antumi 把它们读成模型的费用倍率和上下文窗口，在模型选择里显示成「1M · x0.29」。倍率是命令行自己给的原话，不是 Antumi 算的；`x0.00` 表示不扣积分的模型。
 
+每个模型的思考强度也在它的 `_meta.effortOptions` 里，Antumi 用它在模型选择、团队成员和智能体里列出没切换过的模型的强度。切换到这个模型后，列表换成命令行当时给的选项，通常多一个默认的「On」（`enabled`），所以切换前后可能不完全一样。
+
 ## 余额、自动换号和每日签到
 
-余额和签到走 WorkBuddy 登录后的私有接口（`/billing/meter/get-user-resource-summary` 读余额，`/v2/billing/meter/daily-checkin` 签到；国内版发到 copilot.tencent.com，国际版发到 workbuddy.ai），只有浏览器登录或手填了令牌的账号才有，只有 API Key 的账号读不到余额。
+余额和签到走 WorkBuddy 登录后的私有接口（`/billing/meter/get-user-resource-summary` 读余额，`/v2/billing/meter/daily-checkin` 签到；国内版发到 www.workbuddy.cn，国际版发到 www.workbuddy.ai），只有浏览器登录或手填了令牌的账号才有，只有 API Key 的账号读不到余额。
 
-- **余额。** 每隔一段时间读一次，把各积分包的本期总量、剩余、已用加起来，显示成「本月已用 N%」的用量条，跟其他智能体的额度一样。服务端把容量发成字符串（如 `"438.88"`），只有剩余量没有总量的积分包显示剩余、不显示百分比。回答里认不出积分包时，失败信息会写出回答里有哪些字段名（不含值），不会当成零余额。接口不给重置时间，所以不显示。
-- **自动换号。** 设置 → 账号 里「额度用完自动换号」开着时，一轮因为积分用完而失败，Antumi 换到另一个已登录的账号，让这个会话接着跑；读到余额用到 100% 的账号也会被跳过。手动指定了账号的会话停在这个账号上等待。积分用完是按命令行自己的报错原文认的（2.176.0 代码里的额度类分类）：`exceeded your current quota`、`insufficient_quota`、`credit balance is too low`、`billing_hard_limit_reached`、`quota exhausted` / `quota exceeded`、`no available credits` / `insufficient credits`、`credits exhausted`、`额度已用尽` / `额度用尽` / `额度不足`。限流（`rate limit`、`too many requests`、`请求限流`）、模型过载和 `capacity exceeded` 不算，它们几秒就恢复，换账号也解决不了。
-- **每日签到。** 只对国内版的账号，默认关闭。打开后 core 每隔十分钟看一次：当天的签到活动在进行且还没签，就签一次；一天只签一次，天数按上海时间算。令牌过期会提示一次，之后不再重试，直到重新登录或填新的令牌。
+- **余额。** 设置 → 账号会显示这个账号全部积分的余额，包括 0：套餐自己的积分，加上套餐奖励、加购的积分包和平台奖励这些额外积分。余额汇总没把每种额外积分都算上时，Antumi 再读付费和免费两个积分包列表（`get-user-resource-paid-packages`、`get-user-resource-free-packages`，按 WorkBuddy 应用 5.11.3 的积分包代号分国内版和国际版），把汇总里没有的额外积分加上。汇总没有 `ResourceId`，每个积分包代号一行、合计它名下所有包，所以按代号和积分分组（`CreditGroups` 的 `Kind`：套餐赠送、购买、平台奖励）去重：汇总里带了数的代号不再从列表加；分组总量超出它名下各代号行的合计时，这个分组下的代号也都不再加，正好等于时只排除那几行的代号。过了到期时间的不算；按切片发放的（`CapacityType` 4）只算当天那片，没有切片就不算；每个包的剩余不超过它的总量。两个列表有一个读不到（包括回答里没有 `Accounts`，空列表是 `"Accounts": []`；以及读满 10 页 2000 个仍没读完），就只用汇总里的数。
+- **已用百分比。** 积分总量大于 0 时还会显示「本月已用 N%」，按全部积分算，只给剩余量、不给总量的积分包也算在内，所以套餐积分用完但还有额外积分时不会到 100%。还剩积分时最多显示 99.9%，不会因四舍五入算成用完。额度换号和例程挑选会参考这个百分比；只给剩余量的积分包剩余为 0 时算作用完。回答里认不出积分包时，失败信息会列出字段名（不含值）。接口不给重置时间。
+- **自动换号。** 设置 → 账号 里「额度用完自动换号」开着时，普通会话因积分用完而失败，Antumi 会换到另一个已登录的账号续跑。读到余额用到 100% 的账号也会被跳过。手动指定了账号的会话停在这个账号上等待。团队成员的工作在任务的团队面板里重试，或在成员会话里移交给别的 Agent 接着做。积分用完只认 WorkBuddy 自己的说法：`Credits exhausted`、`额度已用尽`，或者它的错误码 14018（按完整值认，`14018abc` 不算）。命令行把服务的错误码放在报错的 `data.code` 里，Antumi 把它接在报错后面，显示成「（错误码 14018）」。下面这些不算积分用完：
+  - 只有 `Quota exceeded:` 这个标题：命令行（2.176、2.189）在别的失败前面也会加它。
+  - `insufficient_quota`、`额度不足` 这类：可能是模型上游自己的额度，不是这个账号的积分。
+- **使用频率限制。** WorkBuddy 可能用 `Quota exceeded: 429` 作为限流报错的标题。正文明确说明频率受限时，Antumi 会保留原文，显示服务返回的重置时间（如果有），积分自动换号不受这类报错触发。单独的 `too many requests`、模型过载和 `capacity exceeded` 仍按普通失败展示。
+- **免费模型。** 积分倍率 `x0.00` 的模型不单独放行。据 Magpie 的 WorkBuddy 插件记录，账号积分全部用完时 WorkBuddy 也会拒绝它们，回错误码 14018；只是套餐积分用完、还有额外积分时它照常服务，这种情况现在不会算作用完。
+- **每日签到。** 只对国内版的账号，默认关闭。打开或填新令牌后马上看一次，之后按到期时间排下一次（规则同 TRAE，见 docs/TRAE.md）：当天的签到活动在进行且还没签，就签一次；一天只签一次，天数按上海时间算。令牌过期会提示一次，之后不再重试，直到重新登录或填新的令牌。
+- **签到状态。** 设置 → 账号会查询国内版账号当天的签到状态，日期按上海时间算。点击「签到」直接领取，成功后会刷新余额。查询失败和签到失败分别提示，有 HTTP 状态码或服务错误码时会一并显示。
 
 ## 图片生成
 
@@ -66,7 +74,7 @@ WorkBuddy 的对话里还有 `workbuddy_video`：不带参数先列出这个账�
 
 WorkBuddy 的专家是「人设 + 方法论 + 工具链」，技能是工具能力，在命令行里都以**插件**的形式存在。WorkBuddy 桌面应用自带两个插件市场（它的 `product.json` 里的 `builtInMarketplaces`），都是公开下载、不用登录：团队市场 `cb_teams_marketplace`（29 个，如 document-skills、ppt-implement、data、finance、sheetagent）和官方市场 `codebuddy-plugins-official`（209 个可装）。
 
-- **在哪装：** 设置 → 账号，WorkBuddy 账号下面有「WorkBuddy 插件」。点「浏览插件市场」才下载两个市场（团队市场约 4 MB，官方市场约 16 MB），之后可以搜索、只看已安装、一个个安装或卸载；安装前会确认，写明作者。
+- **在哪装：** 设置 → 技能，在「WorkBuddy 插件」页签里（装了 WorkBuddy 的命令行后出现，不需要先登录账号；「设置 → 账号」的 WorkBuddy 分组里也有「管理插件」）。点「浏览插件市场」才下载两个市场（团队市场约 4 MB，官方市场约 16 MB），之后可以搜索、只看已安装、一个个安装或卸载；安装前会确认，写明作者。
 - **装在哪：** `~/.antumi/workbuddy-plugins/`，用 CodeBuddy 命令行自己的 `plugin marketplace add` / `plugin install` / `plugin uninstall`，配置目录指向这里。所有 WorkBuddy 账号共用这一份，不和 CodeBuddy 的插件混。
 - **怎么生效：** 每次 WorkBuddy 对话启动时，把已安装插件的目录用 `--plugin-dir` 交给命令行，新开的对话才会用上。锁定的对话不加载任何插件。只加载在这个目录里、确实存在的插件目录，经链接指到外面的会被忽略。
 - **命令行的退出码不可信：** 它安装或卸载失败时也返回 0，所以 Antumi 是读它留下的文件来判断成没成功，失败时把它的原话显示出来。

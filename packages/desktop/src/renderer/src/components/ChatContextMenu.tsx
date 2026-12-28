@@ -1,8 +1,10 @@
 import { t, tr } from '../i18n'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from 'react'
 import { canHaveHelper, LANGUAGE_NAMES, type Conversation, type ResolvedFile } from '@antumi/protocol'
-import { handToHelper } from '../helper-conversations'
-import { useCore, useTranslateSupported } from '../core-store'
+import { handToHelper, openHelper } from '../helper-conversations'
+import { useShortcutLabel } from '../keyboard-shortcuts'
+import { useCore, useTranslateSupported, useHostKey } from '../core-store'
+import { useHostPreferences } from '../host-preferences'
 import { usePreferences } from '../preferences'
 import { translate, translationKey, useTranslations } from '../translation'
 import { canRevealFile } from '../desktop-bridge'
@@ -11,14 +13,18 @@ import { linkTarget, type FileReference } from '../file-links'
 import { copyRegionText } from './ChatCopyRegion'
 import { ContextMenu, MenuItem, menuPoint, type MenuPoint } from './ContextMenu'
 import { FileMenuItems } from './FileMenu'
-import { CodeIcon, CopyIcon, DocumentIcon, FolderIcon, LinkIcon, RefreshIcon, SparkIcon, TranslateIcon } from './icons'
+import { CodeIcon, CopyIcon, DocumentIcon, FolderIcon, LinkIcon, RefreshIcon, SparkIcon, SpeakerIcon, StopIcon, TranslateIcon } from './icons'
+import { PluginCommandMenuItems } from './PluginCommandMenuItems'
 import { Spinner } from './Spinner'
+import { coreOf } from '../hosts'
+import { useCanReadAloud } from '../read-aloud/read-aloud-readiness'
+import { readAloud, stopReading, useReading } from '../read-aloud/read-aloud-player'
 
 export const ChatFilesContext = createContext<ChatFileScope | null>(null)
 export function useChatFiles(): ChatFileScope | null { return useContext(ChatFilesContext) }
 
 // `translating`: the selection, once the user asked for it in their language; the menu then shows that.
-type Menu = { at: MenuPoint; selection: string; text: string; code: string | null; href: string | null; reference: FileReference | null; file: ResolvedFile | null; resolving: boolean; error: string | null; translating?: string }
+type Menu = { at: MenuPoint; messageId: string | null; selection: string; text: string; code: string | null; href: string | null; reference: FileReference | null; file: ResolvedFile | null; resolving: boolean; error: string | null; translating?: string }
 
 export function selectedChatText(root: HTMLElement): string {
   const selection = document.getSelection()
@@ -27,9 +33,12 @@ export function selectedChatText(root: HTMLElement): string {
 }
 
 export function useChatContextMenu(list: RefObject<HTMLDivElement | null>, scope: ChatFileScope) {
+  const host = useHostKey()
   const parent = useCore((state) => state.conversations[scope.conversationId])
   const [menu, setMenu] = useState<Menu | null>(null)
   const translateSupported = useTranslateSupported()
+  const readable = useCanReadAloud(usePreferences((preferences) => preferences.readAloud))
+  const reading = useReading((state) => state.reading !== null)
   const sequence = useRef(0)
   const close = useCallback(() => { sequence.current++; setMenu(null) }, [])
   useEffect(() => { close(); return () => { sequence.current++ } }, [scope.conversationId, close])
@@ -40,14 +49,14 @@ export function useChatContextMenu(list: RefObject<HTMLDivElement | null>, scope
     const href = target.closest<HTMLAnchorElement>('a[href]')?.getAttribute('href') ?? null
     const code = target.closest('.chat-code pre')
     const state: Menu = {
-      at, selection: selectedChatText(list.current), text: copyRegionText(target, list.current) ?? '',
+      at, messageId: target.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null, selection: target.closest('.chat-plugin-card') ? '' : selectedChatText(list.current), text: copyRegionText(target, list.current) ?? '',
       code: code?.textContent?.replace(/\n$/, '') ?? null,
       href: href && ['web', 'app'].includes(linkTarget(href)?.kind ?? '') ? href : null,
-      reference, file: null, resolving: reference !== null && filePreviewSupported(), error: null
+      reference, file: null, resolving: reference !== null && filePreviewSupported(host), error: null
     }
     const current = ++sequence.current
     setMenu(state)
-    const rpc = useCore.getState().rpc
+    const rpc = coreOf(host).getState().rpc
     if (reference && state.resolving && rpc) void rpc.call('files.resolve', { conversationId: scope.conversationId, path: reference.path }).then((file) => {
       if (sequence.current === current) setMenu({ ...state, file, resolving: false, error: file ? null : t('ChatContextMenu.fileNotFound') })
     }, () => { if (sequence.current === current) setMenu({ ...state, resolving: false, error: t('ChatContextMenu.cannotAccessFile') }) })
@@ -75,15 +84,18 @@ export function useChatContextMenu(list: RefObject<HTMLDivElement | null>, scope
     : <ContextMenu at={menu.at} scrollBoundary={list.current} label={t('ChatContextMenu.chatContent')} onClose={close}>
     <HandToHelperItem parent={parent} selection={menu.selection} inspector={scope.inspector} onClose={close} />
     {menu.selection.trim() && translateSupported && <MenuItem label={t('ChatContextMenu.translate')} icon={<TranslateIcon />} onSelect={() => setMenu({ ...menu, translating: menu.selection.trim() })} />}
+    {menu.selection.trim() && readable && <MenuItem label={t('ReadAloud.readSelection')} icon={<SpeakerIcon />} onSelect={() => { close(); void readAloud({ key: 'selection', conversationId: scope.conversationId, markdown: menu.selection }) }} />}
+    {reading && <MenuItem label={t('ReadAloud.stop')} icon={<StopIcon />} onSelect={() => { close(); stopReading() }} />}
     {menu.selection && <MenuItem label={t('ChatContextMenu.copySelection')} icon={<CopyIcon />} onSelect={() => copy(menu.selection)} />}
     {menu.text && <MenuItem label={t('ChatContextMenu.copyContent')} icon={<DocumentIcon />} onSelect={() => copy(menu.text)} />}
     {menu.code !== null && <MenuItem label={t('ChatContextMenu.copyCode')} icon={<CodeIcon />} onSelect={() => copy(menu.code ?? '')} />}
     {menu.href && <MenuItem label={t('ChatContextMenu.copyLink')} icon={<LinkIcon />} onSelect={() => copy(menu.href ?? '')} />}
     {menu.file && <FileMenuItems scope={scope} file={menu.file} line={menu.reference?.line} onClose={close} />}
-    {menu.reference && !filePreviewSupported() && canRevealFile() && <MenuItem label={t('ChatContextMenu.showInFileManager')} icon={<FolderIcon />} onSelect={() => { close(); if (menu.reference) void showChatFile(scope, menu.reference) }} />}
+    {menu.reference && !filePreviewSupported(host) && canRevealFile(host) && <MenuItem label={t('ChatContextMenu.showInFileManager')} icon={<FolderIcon />} onSelect={() => { close(); if (menu.reference) void showChatFile(host, scope, menu.reference) }} />}
     {menu.resolving && <div className="menu-label" role="status">{t('ChatContextMenu.findingFile')}</div>}
     {menu.error && <div className="menu-label" role="status">{menu.error}</div>}
     {!menu.selection && !menu.text && menu.code === null && !menu.reference && !menu.href && <MenuItem label={t('ChatContextMenu.nothingToCopy')} disabled onSelect={close} />}
+    {menu.messageId && <PluginCommandMenuItems place="message" target={{ kind: 'message', id: menu.messageId, conversationId: scope.conversationId }} onClose={close} />}
   </ContextMenu>)
   return { onContextMenu, onKeyDown, onPointerDown, menu: content, open: menu !== null }
 }
@@ -91,19 +103,20 @@ export function useChatContextMenu(list: RefObject<HTMLDivElement | null>, scope
 // A passage the user selected, put into their language by the conversation's agent's small model,
 // where the menu was: kept by its text, so the same words are not asked for twice.
 export function SelectionTranslation({ conversationId, text, onClose }: { conversationId: string; text: string; onClose: () => void }) {
+  const host = useHostKey()
   const to = usePreferences((preferences) => preferences.translateTo)
   const agent = useCore((state) => state.conversations[conversationId]?.agent)
-  const model = usePreferences((preferences) => (agent ? preferences.quickModels[agent] : undefined)) ?? ''
+  const model = useHostPreferences((preferences) => (agent ? preferences.quickModels[agent] : undefined)) ?? ''
   const key = translationKey(conversationId, `selection:${text}`, to, model)
   const result = useTranslations((state) => state.results[key])
-  useEffect(() => { void translate(conversationId, key, text, to, model) }, [conversationId, key, text, to, model])
+  useEffect(() => { void translate(host, conversationId, key, text, to, model) }, [host, conversationId, key, text, to, model])
   return <>
     <div className="menu-label">{tr('ChatContextMenu.translateTo', { value1: LANGUAGE_NAMES[to], value2: result?.state === 'done' && result.model ? t('ChatContextMenu.translatedBy', { value1: result.model }) : '' })}</div>
     <div className="selection-translation" role="status" data-failed={result?.state === 'failed' || undefined}>
       {result?.state === 'done' ? result.text : result?.state === 'failed' ? result.error : <>{tr('ChatContextMenu.translating', { value1: <Spinner /> })}</>}
     </div>
     {result?.state === 'done' && <MenuItem label={t('ChatContextMenu.copyTranslation')} icon={<CopyIcon />} onSelect={() => { onClose(); void copyFileText(result.text) }} />}
-    {result?.state === 'failed' && <MenuItem label={t('ChatContextMenu.retry')} icon={<RefreshIcon />} onSelect={() => void translate(conversationId, key, text, to, model)} />}
+    {result?.state === 'failed' && <MenuItem label={t('ChatContextMenu.retry')} icon={<RefreshIcon />} onSelect={() => void translate(host, conversationId, key, text, to, model)} />}
   </>
 }
 
@@ -114,6 +127,9 @@ export function HandToHelperItem({ parent, selection, inspector, onClose }: {
   onClose: () => void
 }) {
   const supported = useCore((state) => state.rpc?.features.includes('conversation-helper') ?? false)
-  if (!selection.trim() || !supported || !parent || !canHaveHelper(parent)) return null
-  return <MenuItem label={t('ChatContextMenu.askHelper')} icon={<SparkIcon />} onSelect={() => { document.getSelection()?.removeAllRanges(); onClose(); void handToHelper(parent, selection, inspector) }} />
+  const keys = useShortcutLabel('toggle-helper')
+  if (!supported || !parent || !canHaveHelper(parent)) return null
+  // With nothing selected, the helper opens empty, to ask it anything about the conversation.
+  if (!selection.trim()) return <MenuItem label={t('ChatContextMenu.openHelper')} hint={keys || undefined} icon={<SparkIcon />} onSelect={() => { onClose(); openHelper(parent, inspector) }} />
+  return <MenuItem label={t('ChatContextMenu.askHelper')} icon={<SparkIcon />} onSelect={() => { document.getSelection()?.removeAllRanges(); onClose(); handToHelper(parent, selection, inspector) }} />
 }

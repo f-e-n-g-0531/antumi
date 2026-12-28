@@ -12,6 +12,8 @@ import { setPreference } from '../preferences'
 import { formatBadgeLabel } from './PetDetailModal'
 import { CommunityPetThumb } from './PetThumbnail'
 import { RefreshIcon, SearchIcon } from './icons'
+import { useHostKey } from '../core-store'
+import { ChatPicker } from './ChatPicker'
 
 const KINDS: Array<{ value: string; label: () => string }> = [
   { value: '', label: () => t('Pet.communityKindAll') },
@@ -53,6 +55,7 @@ export function PetCommunityBrowser({
   ecosystemSupported: boolean
   onPreview: (entry: PetCommunityEntry) => void
 }) {
+  const host = useHostKey()
   const [queryInput, setQueryInput] = useState('')
   const [query, setQuery] = useState('')
   const [composing, setComposing] = useState(false)
@@ -83,7 +86,7 @@ export function PetCommunityBrowser({
     else setLoading(true)
     setError(null)
     try {
-      const result = await searchCommunityPets({
+      const result = await searchCommunityPets(host, {
         ...(query ? { query } : {}),
         ...(kind ? { kind } : {}),
         ...(vibe ? { vibe } : {}),
@@ -112,7 +115,7 @@ export function PetCommunityBrowser({
         setLoadingMore(false)
       }
     }
-  }, [ecosystemSupported, query, kind, vibe, sort])
+  }, [ecosystemSupported, query, kind, vibe, sort, host])
 
   useEffect(() => {
     if (ecosystemSupported) void loadPage(0, false, false)
@@ -127,7 +130,7 @@ export function PetCommunityBrowser({
       return
     }
     try {
-      const result = await installCommunityPet(entry.slug, entry, 'rename')
+      const result = await installCommunityPet(host, entry.slug, entry, 'rename')
       if (isLatestPetSelectionIntent(token)) setPreference('petStyle', result.pet.id)
     } catch (caught) {
       if (caught instanceof RpcError && caught.reason === 'pet-cancelled') return
@@ -177,30 +180,12 @@ export function PetCommunityBrowser({
           />
         </label>
 
-        <select
-          className="pet-community-select"
-          value={sort}
-          aria-label={t('Pet.communitySortPopular')}
-          onChange={(event) => setSort(SORTS.find((item) => item.value === event.target.value)?.value ?? 'popular')}
-        >
-          {SORTS.map((item) => (
-            <option key={item.value} value={item.value}>{item.label()}</option>
-          ))}
-        </select>
+        <ChatPicker label={t('Pet.communitySortPopular')} value={sort} placeholder="" size="large" placement="below"
+          options={SORTS.map((item) => ({ value: item.value, label: item.label() }))}
+          onChange={(value) => setSort(SORTS.find((item) => item.value === value)?.value ?? 'popular')} />
 
-        <select
-          className="pet-community-select"
-          value={vibe}
-          aria-label={t('Pet.communityVibeAll')}
-          onChange={(event) => setVibe(event.target.value)}
-        >
-          <option value="">{t('Pet.communityVibeAll')}</option>
-          {vibeOptions.map((item) => (
-            <option key={item} value={item}>
-              {facets?.vibes[item] ? `${item} (${facets.vibes[item]})` : item}
-            </option>
-          ))}
-        </select>
+        <ChatPicker label={t('Pet.communityVibeAll')} value={vibe} placeholder="" size="large" placement="below" onChange={setVibe}
+          options={[{ value: '', label: t('Pet.communityVibeAll') }, ...vibeOptions.map((item) => ({ value: item, label: facets?.vibes[item] ? `${item} (${facets.vibes[item]})` : item }))]} />
 
         <button
           type="button"
@@ -302,7 +287,7 @@ export function PetCommunityBrowser({
                       <button
                         type="button"
                         className="button ghost"
-                        onClick={() => { nextPetSelectionIntent(); void cancelPet(download.id).catch(() => {}) }}
+                        onClick={() => { nextPetSelectionIntent(); void cancelPet(host, download.id).catch(() => {}) }}
                       >
                         {t('Pet.cancelDownload')}
                       </button>

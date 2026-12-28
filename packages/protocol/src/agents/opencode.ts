@@ -13,7 +13,7 @@ export const opencode: AgentDescriptor = {
       bypass: { label: 'Allow everything', description: 'No approval prompts, whatever your OpenCode rules say' }
     },
     environment: { role: 'Runs with `opencode acp` in chat. Other Agents can be used without it.', install: 'npm install -g @opencode/cli', signIn: 'Run opencode auth login in a terminal to add a model provider', outdated: { status: 'Requires OpenCode ≥2.0', hint: ', version 2.0 or later' } },
-    usageWhere: "Check with your model provider"
+    usageWhere: 'Check OpenCode Go quota in OpenCode Console (opencode.ai/console), or with your model provider'
   } },
   label: 'OpenCode',
   cli: 'opencode',
@@ -26,16 +26,17 @@ export const opencode: AgentDescriptor = {
     bypass: { label: '全部放行', description: '什么都不问，不管你的 OpenCode 权限配置' }
   },
   startModes: ['ask', 'acceptEdits', 'plan', 'readOnly'],
+  partialStageCatalog: true,
   defaultStartMode: 'ask',
   discussionMode: 'readOnly',
   readOnlyMode: 'readOnly',
   // managedSteer: from 2.3, through its steering extension; an earlier release takes none.
-  capabilities: { unattended: true, bypass: true, autoMode: false, pathMentions: false, optionsWhileBusy: false, skills: true, userMcp: true, modelProviders: ['openai-chat', 'openai-responses', 'anthropic'], accounts: false, managedSteer: true, turnMetrics: { tps: true } },
+  capabilities: { isolatedHistory: 'agent', unattended: true, bypass: true, autoMode: false, pathMentions: false, optionsWhileBusy: false, skills: true, userMcp: true, modelProviders: ['openai-chat', 'openai-responses', 'anthropic'], accounts: false, managedSteer: true, turnMetrics: { tps: true } },
   environment: {
     role: '聊天界面以 `opencode acp` 运行它；没装也可以使用其他 Agent。',
     install: 'npm install -g @opencode/cli',
     signIn: '在终端里运行 opencode auth login 添加模型服务商',
     outdated: { status: '需要 OpenCode ≥2.0', hint: '，并使用 2.0 以上版本' }
   },
-  usageWhere: '在所用模型服务商处查看'
+  usageWhere: 'OpenCode Go 订阅额度可在 OpenCode Console 查看，其他模型请在所用服务商处查看'
 }

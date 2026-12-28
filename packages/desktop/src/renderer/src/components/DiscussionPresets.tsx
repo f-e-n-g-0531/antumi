@@ -9,19 +9,21 @@ import {
   type DiscussionFormat,
   type DiscussionPreset
 } from '@antumi/protocol'
+import { discussionModeBlocked } from '../discussion-member-mode'
 import { discussionPresetCopySeed } from '../configuration-copy'
 import { askConfirm } from '../confirm-dialog'
 import {
-  dismissError,
-  openDiscussionDraftPreset,
   useCore,
   useDiscussionFormatsSupported,
+  useDiscussionFreeSupported,
   useDiscussionModelProvidersSupported,
   useDiscussionProfilesSupported,
-  useDiscussionRequirementsSupported
+  useDiscussionRequirementsSupported,
+  useHostKey
 } from '../core-store'
+import { dismissError, openDiscussionDraftPreset, useWindow } from '../window-store'
 import { timeAgo } from '../conversation-state'
-import { defaultRounds, DISCUSSION_FORMATS } from '../discussion-formats'
+import { availableFormats, defaultRounds, DISCUSSION_FORMATS } from '../discussion-formats'
 import { debateStances } from '../discussion-requirements'
 import {
   defaultMemberName,
@@ -35,8 +37,9 @@ import { t, tr } from '../i18n'
 import { useInstalledAgents } from '../installed-agents'
 import { reasonText } from '../labels'
 import { matchesListSearch, searchNeedle } from '../list-search'
-import { usePreferences } from '../preferences'
+import { useHostPreferences } from '../host-preferences'
 import { AgentsPageHeader } from './AgentsPageHeader'
+import { EditorAway, useHostAway, useKeepsInView, useLastReached } from './HostAway'
 import { effortLabel } from './ChatOptionsBar'
 import { ChatPicker } from './ChatPicker'
 import { SupportActions } from './ContactAuthor'
@@ -110,13 +113,17 @@ export function PresetEditor({
   onCancel: () => void
   onSaved: (saved: DiscussionPreset) => void
 }) {
-  const installed = useInstalledAgents()
-  const formatsSupported = useDiscussionFormatsSupported()
-  const providersSupported = useDiscussionModelProvidersSupported()
-  const requirementsSupported = useDiscussionRequirementsSupported()
-  const profilesSupported = useDiscussionProfilesSupported()
+  const host = useHostKey()
+  const away = useHostAway() !== null
+  useKeepsInView()
+  const installed = useLastReached(useInstalledAgents())
+  const formatsSupported = useLastReached(useDiscussionFormatsSupported())
+  const providersSupported = useLastReached(useDiscussionModelProvidersSupported())
+  const requirementsSupported = useLastReached(useDiscussionRequirementsSupported())
+  const profilesSupported = useLastReached(useDiscussionProfilesSupported())
   const profiles = useCore((state) => state.agentProfiles)
-  const available: readonly DiscussionFormat[] = formatsSupported ? ['roundtable', 'review', 'research'] : ['roundtable']
+  const freeSupported = useLastReached(useDiscussionFreeSupported())
+  const available = availableFormats({ formats: formatsSupported, free: freeSupported })
 
   const baseline = preset ?? seed
   const initialDraft = baseline
@@ -134,7 +141,7 @@ export function PresetEditor({
     : null
 
   const defaultProvider = (agent: AgentKind) => {
-    const picked = usePreferences.getState().defaultProviders[agent]
+    const picked = useHostPreferences.of(host).getState().defaultProviders[agent]
     return providersSupported && picked ? picked : undefined
   }
 
@@ -227,12 +234,18 @@ export function PresetEditor({
   }
 
   const save = async () => {
-    if (saving.current) return
+    if (away || saving.current) return
     const parsedName = DiscussionPresetName.safeParse(name)
     if (!parsedName.success) {
       setServerError(false)
       setError(t('DiscussionPresets.nameRequired'))
       nameInput.current?.focus()
+      return
+    }
+    const blockedMode = joining.findIndex((member) => discussionModeBlocked(member.agent, member.permissionMode))
+    if (blockedMode >= 0) {
+      setServerError(false)
+      setError(t('DiscussionDraft.memberPermissionBlocked', { name: names[blockedMode] ?? '' }))
       return
     }
     const parsed = DiscussionPresetFields.safeParse({
@@ -266,13 +279,13 @@ export function PresetEditor({
     onBusyChange?.(true)
     setError(null)
     setServerError(false)
-    const saved = await saveDiscussionPreset(parsed.data, preset?.id)
+    const saved = await saveDiscussionPreset(host, parsed.data, preset?.id)
     saving.current = false
     if (!form.current) return
     setBusy(false)
     onBusyChange?.(false)
     if (!saved) {
-      const failure = useCore.getState().error
+      const failure = useWindow.getState().error
       dismissError()
       setServerError(true)
       setError(failure ?? t('DiscussionPresets.checkConfig'))
@@ -296,6 +309,7 @@ export function PresetEditor({
         void save()
       }}
     >
+      <EditorAway />
       <p className="squad-block-hint muted">{t('DiscussionPresets.savedNote')}</p>
       <fieldset className="squad-fields" disabled={busy}>
         <label className="squad-field" htmlFor={nameId}>
@@ -346,7 +360,7 @@ export function PresetEditor({
               order={{ count: members.length, onMove: (to) => moveMember(index, to) }}
               onChange={(next) => updateMember(index, next)}
               onRemove={() => removeMember(index)}
-              onChair={() => setChair(index)}
+              onChair={format === 'free' ? undefined : () => setChair(index)}
             />
           ))}
         </ul>
@@ -418,7 +432,7 @@ export function PresetEditor({
         <button type="button" className="button ghost" disabled={busy} onClick={onCancel}>
           {t('ChatCommandSettings.cancel')}
         </button>
-        <button className="button primary" type="submit" disabled={busy}>
+        <button className="button primary" type="submit" disabled={busy || away}>
           {busy ? t('SourceSettingsSection.saving') : t('FileEditor.save')}
         </button>
       </footer>
@@ -435,6 +449,7 @@ export function presetEditorHeaderBack(
 }
 
 export function DiscussionPresetsView({ editorBusy, onBusyChange }: { editorBusy: boolean; onBusyChange: (busy: boolean) => void }) {
+  const host = useHostKey()
   const presets = useCore((state) => state.discussionPresets)
   const [view, setView] = useState<'list' | 'editor'>('list')
   const [editingPreset, setEditingPreset] = useState<DiscussionPreset | null>(null)
@@ -488,7 +503,7 @@ export function DiscussionPresetsView({ editorBusy, onBusyChange }: { editorBusy
       danger: true
     })) return
     setBusyId(preset.id)
-    await deleteDiscussionPreset(preset.id)
+    await deleteDiscussionPreset(host, preset.id)
     setBusyId((current) => (current === preset.id ? null : current))
   }
 
@@ -509,6 +524,7 @@ export function DiscussionPresetsView({ editorBusy, onBusyChange }: { editorBusy
     >
       <AgentsPageHeader
         title={headerTitle}
+        hosted={editing ? 'named' : 'choose'}
         description={editing ? null : t('DiscussionPresets.description')}
         back={presetEditorHeaderBack(editing, editorBusy, () => leave())}
         closeDisabled={editorBusy}
@@ -586,7 +602,7 @@ export function DiscussionPresetsView({ editorBusy, onBusyChange }: { editorBusy
                         <button
                           type="button"
                           className="button"
-                          onClick={() => openDiscussionDraftPreset(preset)}
+                          onClick={() => openDiscussionDraftPreset(host, preset)}
                         >
                           {t('DiscussionPresets.start')}
                         </button>

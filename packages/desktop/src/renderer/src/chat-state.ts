@@ -1,16 +1,42 @@
-import { getLocale, t } from './i18n'
+import { getLanguage, t } from './i18n'
 import { useMemo } from 'react'
 import { create } from 'zustand'
 import { isCompaction } from './chat-notices'
 import { diffCounts, isSubagent } from './chat-tools'
 import { isBackgroundCommand, keepsInView } from './background-work'
 import { browserOperation } from './browser-activity'
-import { agentDescriptor, appendChatText, chatItemKey, mergeChatItems, prependChatItems, replaceChatStage, parseHandoffMessage, withoutMessageNotes, type AgentCall, type SquadCall, type TaskCall, type AgentKind, type ChatDiff, type ChatItem, type ChatQuestion, type ChatTodo, type ConversationStage, browserToolKind, isPlanApproval, isPreviewTool, previewRequest, toolImagePath, CODEX_IMAGE_GENERATION, terminalToolKind, todoToolKind } from '@antumi/protocol'
+import { agentDescriptor, appendChatText, chatItemKey, mergeChatItems, prependChatItems, replaceChatStage, parseHandoffMessage, withoutMessageNotes, type AgentCall, type SquadCall, type TaskCall, type AgentKind, type AgentProfile, type ChatDiff, type ChatItem, type ChatQuestion, type ChatTodo, type ConversationStage, browserToolKind, isPlanApproval, isPreviewTool, previewRequest, toolImagePath, CODEX_IMAGE_GENERATION, terminalToolKind, todoToolKind } from '@antumi/protocol'
 import { isMemoryTool } from './memory-tool-presentation'
+import type { RpcConnection } from '@antumi/protocol'
+import { joinClauses } from './text-punctuation'
 
 // A conversation's chat items as this window holds them, in the order core first saw them;
-// `before` pages further back, null when nothing older is left.
+// `before` pages further back (olderChatParams), null when nothing older is left.
 export type ChatPage = { items: ChatItem[]; before: string | null }
+// A page as core sends it: one cut short says where its stage goes on.
+type ReceivedPage = { items: ChatItem[]; before: string | null; resume?: { stage: string; item: string } }
+
+// A long chat opens on its newest items and fills in as the user scrolls back: rendering a
+// thousand at once is most of what opening it costs.
+const FIRST_PAGE_ITEMS = 300
+// Search, export and jumping to an entry read page after page, each one rendered, so these are larger.
+const OLDER_PAGE_ITEMS = 1000
+
+export function watchChatParams(rpc: Pick<RpcConnection, 'features'>, id: string): { id: string; limit?: number } {
+  return rpc.features.includes('chat-page-resume') ? { id, limit: FIRST_PAGE_ITEMS } : { id }
+}
+
+// Where paging back goes on: the rest of a stage cut short, else the stage before. One string, so
+// whatever asks whether there is more keeps reading `before`. A stage id is a uuid, without '/'.
+export function chatPageCursor(page: ReceivedPage): string | null {
+  return page.resume ? `${page.resume.stage}/${page.resume.item}` : page.before
+}
+
+export function olderChatParams(rpc: Pick<RpcConnection, 'features'>, id: string, cursor: string) {
+  const params = rpc.features.includes('chat-page-resume') ? { id, limit: OLDER_PAGE_ITEMS } : { id }
+  const slash = cursor.indexOf('/')
+  return slash < 0 ? { ...params, before: cursor } : { ...params, before: cursor.slice(0, slash), beforeItem: cursor.slice(slash + 1) }
+}
 
 // Only conversations a view is watching are here; core sends updates for those alone.
 export const useChat = create<Record<string, ChatPage>>()(() => ({}))
@@ -25,7 +51,7 @@ export function usePlans(conversationId: string): PlanItem[] {
   const items = useChat((s) => s[conversationId]?.items)
   return useMemo(
     () => items?.filter((item): item is PlanItem => item.kind === 'approval' && isPlanApproval(item)) ?? NO_PLANS,
-    [items, getLocale()]
+    [items, getLanguage()]
   )
 }
 
@@ -84,18 +110,18 @@ function scheduleFlush(): void {
   if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(run)
 }
 
-export function setChatPage(conversationId: string, page: ChatPage): void {
+export function setChatPage(conversationId: string, page: ReceivedPage): void {
   flushChatDeltas()
-  useChat.setState({ [conversationId]: page })
+  useChat.setState({ [conversationId]: { items: page.items, before: chatPageCursor(page) } })
 }
 
 // An older page goes in front; anything it shares with what is shown keeps the newer copy.
-export function prependChatPage(conversationId: string, page: ChatPage): void {
+export function prependChatPage(conversationId: string, page: ReceivedPage): void {
   flushChatDeltas()
   useChat.setState((state) => {
     const current = state[conversationId]
     if (!current) return {}
-    return { [conversationId]: { items: prependChatItems(current.items, page.items), before: page.before } }
+    return { [conversationId]: { items: prependChatItems(current.items, page.items), before: chatPageCursor(page) } }
   })
 }
 
@@ -133,7 +159,7 @@ export function saidText(text: string): string {
 
 // Who answers in a turn: the agent, and the model (by its label where the agent gives one) and
 // effort it ran, and the model provider or the agent account it ran on, if any.
-export type TurnAgent = { agent: AgentKind; model: string | null; effort: string | null; provider?: string | null; account?: string | null }
+export type TurnAgent = { agent: AgentKind; model: string | null; effort: string | null; provider?: string | null; account?: string | null; profile?: AgentProfile | null }
 
 // Each stage's, from the stage and the state it last reported: a conversation handed from one agent
 // to another keeps the earlier turns under the agent and model that wrote them.
@@ -157,7 +183,15 @@ export function timeline(stages: readonly ConversationStage[], items: readonly C
   const entries: TimelineEntry[] = []
   const known = new Set(stages.map((stage) => stage.id))
   // A stage's state item feeds the composer; it is not something that happened.
-  const flow = items.filter((item) => item.kind !== 'state')
+  const byStage = new Map<string, ChatItem[]>()
+  const unknown: ChatItem[] = []
+  for (const item of items) {
+    if (item.kind === 'state') continue
+    if (!known.has(item.stageId)) unknown.push(item)
+    const group = byStage.get(item.stageId)
+    if (group) group.push(item)
+    else byStage.set(item.stageId, [item])
+  }
   let previous: ConversationStage | null = null
   for (const stage of stages) {
     // An idle agent goes and the next message starts it again: no divider for that, only where the
@@ -167,10 +201,10 @@ export function timeline(stages: readonly ConversationStage[], items: readonly C
     const restarted = previous !== null && !redone && previous.agent === stage.agent && Boolean(previous.planOnly) === Boolean(stage.planOnly)
     if (!restarted) entries.push({ kind: 'stage', stage })
     previous = stage
-    flow.filter((item) => item.stageId === stage.id).forEach((item) => entries.push({ kind: 'item', item }))
+    byStage.get(stage.id)?.forEach((item) => entries.push({ kind: 'item', item }))
   }
   // A stage that began after the list was read.
-  flow.filter((item) => !known.has(item.stageId)).forEach((item) => entries.push({ kind: 'item', item }))
+  unknown.forEach((item) => entries.push({ kind: 'item', item }))
   return entries
 }
 
@@ -182,13 +216,13 @@ export function todoChange(previous: readonly ChatTodo[] | null, next: readonly 
   const finished = next.filter((todo) => todo.status === 'completed' && before.get(todo.content) !== 'completed')
   const started = next.filter((todo) => todo.status === 'in_progress' && before.get(todo.content) !== 'in_progress')
   const added = next.filter((todo) => !before.has(todo.content))
-  const quoted = (todos: readonly ChatTodo[]) => todos.map((todo) => `「${todo.content}」`).join('')
+  const quoted = (todos: readonly ChatTodo[]) => todos.map((todo) => t('labels.quoted', { text: todo.content })).join('')
   const said = [
     finished.length ? t('chatState.completed', { value1: quoted(finished) }) : null,
     started.length ? t('chatState.started', { value1: quoted(started) }) : null,
     added.length && added.length !== started.length ? t('chatState.addedItems', { value1: added.length }) : null
   ].filter(Boolean)
-  return said.length ? said.join('，') : null
+  return said.length ? joinClauses(said) : null
 }
 
 // Each todo list update's list before it, by item key: null for the first.
@@ -206,11 +240,16 @@ export function previousTodos(items: readonly ChatItem[]): Map<string, ChatTodo[
 // How long each finished thought took: from when it began to when the next thing in its stage did.
 export function thoughtDurations(items: readonly ChatItem[]): Map<string, number> {
   const durations = new Map<string, number>()
-  items.forEach((item, index) => {
-    if (item.kind !== 'reasoning' || item.streaming) return
-    const next = items.slice(index + 1).find((each) => each.stageId === item.stageId && each.kind !== 'state')
-    if (next && next.at >= item.at) durations.set(itemKey(item), next.at - item.at)
-  })
+  const nextByStage = new Map<string, ChatItem>()
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index]!
+    if (item.kind === 'state') continue
+    const next = nextByStage.get(item.stageId)
+    if (item.kind === 'reasoning' && !item.streaming && next && next.at >= item.at) {
+      durations.set(itemKey(item), next.at - item.at)
+    }
+    nextByStage.set(item.stageId, item)
+  }
   return durations
 }
 
@@ -304,6 +343,11 @@ export function disclosuresOfTools(blocks: readonly ChatBlock[]): Map<string, st
   return map
 }
 
+// The turn fold an entry stands in, by the entry's key; null when it stands in none.
+export function foldHolding(blocks: readonly ChatBlock[], key: string): string | null {
+  return blocks.find((block) => block.kind === 'fold' && block.blocks.some((inner) => inner.key === key))?.key ?? null
+}
+
 function toolsOf(block: ChatBlock): ToolItem[] {
   if (block.kind === 'tools' || block.kind === 'browser' || block.kind === 'edits' || block.kind === 'agents' || block.kind === 'previews') return block.tools
   if (block.kind === 'fold') return block.blocks.flatMap(toolsOf)
@@ -365,8 +409,9 @@ function foldable(block: ChatBlock): boolean {
     case 'approval':
       return !isPlanApproval(item)
     case 'notice':
-      // Where the context was compacted stays a mark in the conversation.
-      return item.level === 'info' && !isCompaction(item.text)
+      // Where the context was compacted stays a mark in the conversation, and a routine's result that
+      // came in meanwhile is no work of this turn's.
+      return item.level === 'info' && !isCompaction(item.text) && !item.routineRun
     default:
       return false
   }
@@ -535,11 +580,13 @@ const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&
 export function pathShortener(roots: readonly string[]): (text: string) => string {
   const sorted = [...new Set(roots.filter(Boolean))].sort((a, b) => b.length - a.length)
   const name = (root: string) => root.split(/[\\/]/).filter(Boolean).at(-1) ?? root
-  // A Windows root is followed by either separator, as agents there write both.
-  const below = (root: string) => /^[a-zA-Z]:[\\/]|^\\\\/.test(root) ? [`${root}\\`, `${root}/`] : [`${root}/`]
+  // A Windows root is followed by either separator and reads in either case, as agents there write
+  // both: c:\ for C:\ too.
+  const windows = (root: string) => /^[a-zA-Z]:[\\/]|^\\\\/.test(root)
+  const below = (root: string) => windows(root) ? [`${root}\\`, `${root}/`] : [`${root}/`]
   const rules = sorted.map((root) => {
     const prefixes = aliases(root).flatMap(below).map(escapeRegExp).join('|')
-    return { pattern: new RegExp(`(?<![\\w.~/\\\\-])(?:${prefixes})`, 'g'), replacement: sorted.length > 1 ? `${name(root)}/` : '' }
+    return { pattern: new RegExp(`(?<![\\w.~/\\\\-])(?:${prefixes})`, windows(root) ? 'gi' : 'g'), replacement: sorted.length > 1 ? `${name(root)}/` : '' }
   })
   return (text) => rules.reduce((current, { pattern, replacement }) => current.replace(pattern, () => replacement), text)
 }

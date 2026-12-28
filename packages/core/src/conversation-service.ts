@@ -1,5 +1,5 @@
-import { applyActiveAgentProxy, blankProxyUnset, refreshActiveAgentProxy } from './agent-proxy'
-import type { ChatCommand, ChatReference, AgentProfile, FileRewind, ModelProvider, SkillRef, WorkFailureNotice } from '@antumi/protocol'
+import { getActiveAgentProxy, applyActiveAgentProxy, blankProxyUnset, refreshActiveAgentProxy } from './agent-proxy'
+import type { AgentDefaultModel, BeforeToolKind, ChatCommand, ChatReference, AgentProfile, FileRewind, ModelProvider, PluginView, ProviderRoute, ReadOnlyShell, SkillRef, WorkFailureNotice } from '@antumi/protocol'
 import { agentCliAccess } from './agent-cli-access'
 import { limitChatPage } from './chat-page-limit'
 import { createHash, randomUUID } from 'node:crypto'
@@ -7,45 +7,56 @@ import { z } from 'zod'
 import { lstat, mkdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { DEFAULT_AGENT_CONCURRENCY, hasReadOnlyFence, readOnlyManaged, ownEntry, channelPlatform, coordinates, coordinating, agentMode, answersAttended, delegatesUnattended, heldMode, isHome, agentUpdateMessage, hasAgentUpdateNote, withoutAgentUpdateNote, withoutMessageNotes, scheduledRunMessage, RENEWED_HOME_NOTE, renewedHomeMessage, hasRenewedHomeNote, hasWorkNote, withoutWorkNote, workNoteMessage, hasMemoryUpdateNote, memoryUpdateMessage, type KnownMemory, type MemoryChanges, branchSwitchMessage, delegationWritingMessage, withoutDelegationWritingNote, chatReferencesFor, chatReferencesIn, canHaveHelper, helperAllowsMode, isHelper, agentDescriptor, agentSupportsReadOnly, modelPrice, providerEndpoint, type CostBaseline, canAddConversationProject, checkEditAdditionalProjects, checkSwitchBranch, handoffMessage, isPlanApproval, parseHandoffMessage, MAX_TASK_REPOS, type AgentKind, type ChatCatalog, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatSettings, type CommitPushResult, type CommitResult, type PushResult, type Conversation, type ConversationMessage, type ConversationSearchHit, type ConversationStage, type FileDiff, type FolderChanges, type ProjectBranches, type ProjectHead, type ChatDecision, type KnowledgeBase, type TaskSource, type UnattendedMode, type ChatPermissionMode, needsCatalogForMode, startModes, unattendedPermission, isAntumiRequest , PROCESS_OWNER_ENV, processOwner, parseProcessOwner } from '@antumi/protocol'
+import { pullRequestNoteText, type PullRequestNote, ASK_USER_TOOL, WAKE_NOTE, WAKE_TOOL, mayWake, leftOpen, type LeftOpen, type Wake, type WakeInput, type UserQuestionsInput, type Proposal, type EditedProposal, mayAskUser, isUserQuestion, splitUserQuestionNote, routineRunNoticeText, splitRoutineRunsNote, withoutRoutineRunsNote, withoutUserQuestionNote, type RoutineRunNote, accountsSupported, isAgentKind, isAuthoritativeCatalog, keptServiceTier, offersServiceTier, DEFAULT_AGENT_CONCURRENCY, hasReadOnlyFence, readOnlyManaged, workspaceReadOnlyFor, ownEntry, channelPlatform, coordinates, coordinating, agentMode, answersAttended, delegatesUnattended, heldMode, isHome, followedModel, agentMaybeLost, agentOutdated, agentTold, openedWith, tellsRole, agentUpdateMessage, hasAgentUpdateNote, withoutAgentUpdateNote, withoutMessageNotes, scheduledRunMessage, RENEWED_HOME_NOTE, renewedHomeMessage, hasRenewedHomeNote, hasWorkNote, withoutWorkNote, workNoteMessage, hasMemoryUpdateNote, withoutMemoryUpdateNote, memoryUpdateMessage, type KnownMemory, type MemoryChanges, branchSwitchMessage, delegationWritingMessage, withoutDelegationWritingNote, chatReferencesFor, chatReferencesIn, canHaveHelper, helperAllowsMode, isHelper, agentDescriptor, agentSupportsReadOnly, modelPrice, providerEndpoint, type CostBaseline, canAddConversationProject, checkEditAdditionalProjects, checkSwitchBranch, checkMoveConversationProject, conversationProject, handoffMessage, isPlanApproval, parseHandoffMessage, MAX_TASK_REPOS, type AgentKind, type ChatCatalog, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatSettings, type CommitPushResult, type CommitResult, type PushResult, type Conversation, type ConversationMessage, type ConversationSearchHit, type ConversationStage, type FileDiff, type FolderChanges, type ProjectBranches, type ProjectHead, type ChatDecision, type KnowledgeBase, type TaskSource, type UnattendedMode, ChatPermissionMode, needsCatalogForMode, startModes, unattendedPermission, agentBypassMode, restorePermissionMode, isAntumiRequest , PROCESS_OWNER_ENV, processOwner, parseProcessOwner } from '@antumi/protocol'
 import type { DaemonEvent, SessionInfo } from '@antumi/protocol/node'
-import { AGENT_CALL_TOOLS, ALLOW_SITE_ALWAYS, CHANNEL_MCP_SERVER_NAME, MEMORY_NOTE_TOOL, SQUAD_CALL_TOOLS, canReuseConversation, forChannels, isLocked, DEFAULT_ACCOUNT, plainTeamMentions, type ConversationChannel, type ConversationConfiguration, type TaskLaunchOptions } from '@antumi/protocol'
+import { type AntumiToolGroup, AGENT_CALL_TOOLS, ALLOW_SITE_ALWAYS, BACKGROUND_ASSISTANT_PREFIX, CHANNEL_MCP_SERVER_NAME, MEMORY_NOTE_TOOL, SQUAD_CALL_TOOLS, canReuseConversation, conversationAsking, conversationWaiting, forChannels, isLocked, DEFAULT_ACCOUNT, plainTeamMentions, UNNAMED_CONVERSATION, type ConversationChannel, type ConversationConfiguration, type TaskLaunchOptions } from '@antumi/protocol'
 import { channelPrompt, openChannelNote } from './channel-prompt'
 import type { RunMeasure } from './agent-run-store'
 import type { AttachmentStore } from './attachment-store'
-import { isLiteralSlashPrompt, NO_FILES_TO_REWIND, WHOLE_SESSION_FORK, type ChatAnswer, type ChatStageOptions, type StageMessage } from './chat-driver'
+import { isLiteralSlashPrompt, NO_FILES_TO_REWIND, QUESTION_REPLY_PREFIX, WHOLE_SESSION_FORK, type ChatAnswer, type ChatStageOptions, type StageMessage } from './chat-driver'
+import type { HomeRunNotes } from './home-run-notes'
+import type { UserQuestions } from './user-questions'
+import type { Made } from './proposals'
+import type { AntumiAsk } from './antumi-requests'
 import { catalogOf, probeChatCatalog, probeChatCommands } from './chat-catalog'
 import { ChatHost, type ChatStage } from './chat-host'
 import { ChatLog, type LoggedRecord } from './chat-log'
 import { ChatStartReports, type ChatStartSnapshot } from './chat-start-report'
+import { skippedSkillsNotice, type SkippedSkill } from './skill-bundle'
 import packageJson from '../package.json' with { type: 'json' }
 import { chatDeliveryStatus, chatSendAttempt } from './chat-delivery-status'
 import type { Transcript } from './agent-transcripts'
 import type { SessionHost } from './daemon-client'
-import { ConversationStore } from './conversation-store'
+import { ConversationStore, type HomeHandoff, type HomeTold } from './conversation-store'
+import { agentVersion } from './agent-version'
 import { folderChanges, folderDiff, folderHead } from './conversation-changes'
 import { projectGroupPath, projectGroupPaths } from './git-workspaces'
 import { adapterOf, checkUnattended } from './agents'
 import type { AgentAdapter, AgentLaunch, AgentStage, CancelGrace } from './agents/agent-adapter'
 import type { AgentMcpServer, McpServer } from './agent-command'
+import type { PluginBeforeTool, ToolVerdict } from './plugin-before-tool'
+import { approvalToolCall, pluginDenial, toolCallFacts } from './plugin-tool-call'
+import type { PluginToolUse } from './plugin-tools'
 import { chatCommand } from './conversation-command'
 import { foldersInUse, launchDir, launchLeftovers, launchRoot, removeLaunch, type StageRef } from './stage-launch'
 import { searchMessage, searchSnippet } from './conversation-search'
 import { buildHandoff } from './conversation-handoff'
-import { agentCallsNote, askCallerNote, callerQuestionsNote, coordinatorNote, handedOutNote, LOOK_ONLY_NOTE, NOT_COORDINATING, READ_ONLY_NOTE, SCHEDULED_GO_TEXT, teamCallsNote, UNATTENDED_NOTE, UNATTENDED_WAITS_NOTE } from './agent-prompt'
-import { UNATTENDED_QUESTION_WAIT_MS, channelAnswer, openChannelAnswer, unattendedAnswer } from './unattended-answer'
-import { antumiToolAnswer } from './antumi-tool-answer'
+import { buildHelperContext, HELPER_CONTEXT_MESSAGES } from './helper-context'
+import { agentCallsNote, askCallerNote, askUserNote, proposeNote, wakeNote, unattendedAskUserNote, callerQuestionsNote, coordinatorNote, handedOutNote, TEAMS_OFF_NOTE, LOOK_ONLY_NOTE, NOT_COORDINATING, PROJECT_RULES_NOTE, READ_ONLY_NOTE, SCHEDULED_GO_TEXT, teamCallsNote, UNATTENDED_NOTE, UNATTENDED_WAITS_NOTE } from './agent-prompt'
+import { UNATTENDED_QUESTION_WAIT_MS, channelAnswer, openChannelAnswer, refusal, unattendedAnswer } from './unattended-answer'
+import { antumiAllowsTool, antumiToolAnswer } from './antumi-tool-answer'
 import { branchHolders, createProjectBranch, projectBranches, switchProjectBranch } from './project-branches'
 import { resolveStart } from './task-start'
 import { commitAll, commitAndPush, pushBranch } from './project-commit'
 import type { ProjectRegistry } from './project-registry'
 import { Rejection } from './rejection'
+import { isolatedHistoryHome } from './agents/isolated-history'
 import type { UsageReport } from './usage-source'
 import { normalizeRepoPath, prepareConversationWorktrees, projectHead, restoreWorktree } from './workspace'
 import { worktreeRoots, type WorktreeRoots, type WorktreeRootsInput } from './worktree-roots'
 import type { NewWorktree, WorktreeSetup } from './worktree-setup'
 import { WireLog } from './wire-log'
-import { ConversationTitles, type TitleGenerator } from './conversation-titles'
+import { ConversationTitles, openingTitle, type HandedText, type TitleGenerator } from './conversation-titles'
 import { conversationRoute, decideRoute, providerLaunch, sameRoute, type RouteDecision } from './conversation-route'
 import type { ModelProviderStore } from './model-providers'
 import type { AccountLaunch, AgentAccountStore } from './agent-accounts'
@@ -68,6 +79,8 @@ export type ConversationEvent =
   // A running chat agent reported its account's limits.
   | { type: 'usage'; agent: AgentKind; account: string; report: UsageReport }
 
+type GivenSkills = { dir: string; skipped?: readonly SkippedSkill[] }
+
 // waits: nobody watches, yet nothing is answered for the user: its agent is held to a mode that
 // asks, which is as far as they let it go, so what it asks waits for them.
 type UnattendedRun = { mode?: UnattendedMode; permission: ChatPermissionMode; reads?: 'allow' | 'only'; waits?: true }
@@ -88,6 +101,8 @@ type AgentMemoryHooks = {
   // What changed in its memory since its session was given it, said with its next message.
   changes?(conversationId: string): Promise<{ changes: MemoryChanges; known: KnownMemory[] } | null>
   told?(conversationId: string, known: readonly KnownMemory[]): void
+  // Its session may have lost what messages told it (contextCut).
+  cut?(conversationId: string): void
 }
 type CodingRulesHooks = {
   prepareForStage(conversation: Conversation, stage: ConversationStage, fixedInstructionChars: number, hasMemory: boolean, resumedStageId?: string | null): Promise<string | null>
@@ -107,9 +122,12 @@ export type ChatStageRef = { conversationId: string; taskId: string | null; stag
 export type ModelChoice = Pick<TaskLaunchOptions, 'model' | 'effort'>
 // What an agent takes over with on a handoff; each left out stays as the chat last had it.
 // modelProvider: the provider it runs on from here, null its own account.
-export type HandoffChoice = Pick<TaskLaunchOptions, 'permissionMode' | 'model' | 'effort'> & { references?: ChatReference[]; images?: readonly string[]; modelProvider?: string | null }
+// serviceTier and account: the speed tier and the agent's own account it starts on, null its default.
+export type HandoffChoice = Pick<TaskLaunchOptions, 'permissionMode' | 'model' | 'effort'> & { references?: ChatReference[]; images?: readonly string[]; modelProvider?: string | null } & StageRoute
+// What a stage starts on besides its model and effort; each left out stays as the chat last had it.
+type StageRoute = { serviceTier?: string | null; account?: string | null }
 
-export type TaskChatLaunch = TaskLaunchOptions & {
+export type TaskChatLaunch = TaskLaunchOptions & StageRoute & {
   profile?: AgentProfile
   cwd: string
   extraDirs: readonly string[]
@@ -135,12 +153,15 @@ export type TaskChatLaunch = TaskLaunchOptions & {
   // handoff opens; otherwise it is sent once the agent is up.
   opening?: { text: string; imageIds: readonly string[] }
   deferOpening?: boolean
+  // Run before the launch begins and again just before the agent spawns; throwing refuses it.
+  beforeStart?: () => void
 }
 
 // What a stage's start takes beyond the agent: see TaskChatLaunch; moved says the agent works
 // somewhere else than its last stage did.
 // brief: a file written for the first stage to read before anything else, sent as a handoff is.
-type StageLaunch = { byUser?: boolean; beforeStart?: () => void; providerSwitch?: boolean; skipProjectSetup?: boolean; ref?: string; fresh?: boolean; moved?: boolean; rerouted?: boolean; planOnly?: boolean; backend?: string | null; account?: string | null; readable?: readonly string[]; fork?: ForkPoint; opening?: TaskChatLaunch['opening']; deferOpening?: boolean; brief?: string; references?: ChatReference[]; images?: readonly ChatImage[]; profile?: AgentProfile }
+// handoffWithNext: a handoff whose file goes with the next message rather than in a turn of its own.
+type StageLaunch = { byUser?: boolean; handoffWithNext?: boolean; notice?: string; beforeStart?: () => void; providerSwitch?: boolean; skipProjectSetup?: boolean; ref?: string; fresh?: boolean; moved?: boolean; rerouted?: boolean; planOnly?: boolean; backend?: string | null; account?: string | null; readable?: readonly string[]; fork?: ForkPoint; opening?: TaskChatLaunch['opening']; deferOpening?: boolean; brief?: string; references?: ChatReference[]; images?: readonly ChatImage[]; profile?: AgentProfile }
 // What a chat start had got to when it failed: the command built, the environment set, and when
 // the process was asked for.
 type StartAttempt = { command: { command: string; args: readonly string[] }; env: Record<string, string> | null; unsetEnv: readonly string[]; spawnedAt: number | null; preferred: ChatStageOptions['preferred']; backend: string | null }
@@ -149,10 +170,22 @@ type GitPreparation = <T>(dirs: readonly string[], run: () => Promise<T>, option
 // neither null means a session the agent can fork, else the fork starts afresh.
 // latest: the point is the last the agent's session holds, so the session forked whole is the same.
 // routeKey: the route that session was opened on (ProviderRoute.key), null on the agent's own account.
-type ForkPoint = { providerSessionId: string | null; at: string | null; latest: boolean; routeKey: string | null }
+type ForkPoint = { providerSessionId: string | null; at: string | null; latest: boolean; routeKey: string | null; account: string | null; isolatedHistory: boolean; newConversation?: boolean }
 // Where a chat is cut for a fork (cutPoint): the stages through the cut one, what of it is kept,
 // and the agent whose session the fork goes on from.
-type ForkCut = { stages: ConversationStage[]; index: number; cutStage: ConversationStage; kept: ChatItem[]; fork: ForkPoint; agent: AgentKind }
+type ForkCut = { stages: ConversationStage[]; index: number; cutStage: ConversationStage; kept: ChatItem[]; cutAt: number; fork: ForkPoint; agent: AgentKind }
+
+function messageItems(items: ChatItem[]) {
+  const messages = new Map<string, ChatItem>()
+  for (const item of items) {
+    if (item.kind === 'assistant' && item.id.startsWith(BACKGROUND_ASSISTANT_PREFIX)) messages.set(item.id, item)
+    if (item.kind !== 'user' || !item.id.startsWith('u:')) continue
+    const ref = item.id.slice(2)
+    messages.set(`chat:${ref}:user`, item)
+    messages.set(`chat:${ref}:assistant`, item)
+  }
+  return messages
+}
 
 // How a fork's first stage takes the source's session over on the route it runs on: whole (the
 // point is the session's latest turn, for an agent that forks only whole), at the point, or not at
@@ -164,8 +197,27 @@ function forkTakeover(agent: AgentKind, fork: ForkPoint, decision: RouteDecision
   if (nativeFork === 'latest' && fork.latest) return 'whole'
   return nativeFork === 'any' && fork.at !== null ? 'at' : null
 }
+function noServiceTier(agent: AgentKind): Rejection {
+  return new Rejection('invalid-params', `${agentDescriptor(agent).label} 当前配置不支持指定速度档`)
+}
+
 type OpeningChat = { sessionId: string; stop: Promise<void> | null; abort: AbortController }
-type PendingLaunch = { agent: AgentKind; opening: OpeningChat | null; finished: Promise<void> }
+type PendingLaunch = { agent: AgentKind; opening: OpeningChat | null; finished: Promise<void>; cancel?: Rejection; cancelRetry?: () => void }
+type CatalogCacheEntry = {
+  promise: Promise<ChatCatalog | null>
+  // Timestamp (ms) of the probe or stage start that produced this catalog, compared against config mtime.
+  observedAt: number
+}
+
+// Latest mtime (ms) among an agent's user-level config files, or null when none exist or are readable.
+async function latestCatalogConfigMtime(files: readonly string[]): Promise<number | null> {
+  let latest: number | null = null
+  await Promise.all(files.map(async (file) => {
+    const info = await stat(file).catch(() => null)
+    if (info?.isFile() && (latest === null || info.mtimeMs > latest)) latest = info.mtimeMs
+  }))
+  return latest
+}
 
 // A chat page stops adding older stages once it holds this many items.
 const CHAT_PAGE_ITEMS = 1000
@@ -212,6 +264,15 @@ async function resolveProjects(projectPaths: readonly string[], taken: readonly 
 
 // A request an agent left for the user, as ownerAsked is told of it.
 export type OwnerRequest = { requestId: string; kind: 'approval' | 'question' }
+type Approval = Extract<ChatItem, { kind: 'approval' }>
+
+// Plugins asked about what an agent wants to do (feature plugin-before-tool). sending: before the
+// message that tells the agent why one refused goes, so it shows as the plugin's.
+export type BeforeToolHook = Pick<PluginBeforeTool, 'size' | 'ask'> & {
+  // The kinds of call the plugins watch, where they may know of the conversation.
+  kinds(conversation: Conversation): readonly BeforeToolKind[]
+  sending(plugin: string, conversationId: string, ref: string): void
+}
 
 export class ConversationService {
   private importHooks: { before(id: string, agent: AgentKind, nativeId: string): Promise<void>; after(id: string): Promise<void> } | null = null
@@ -220,6 +281,7 @@ export class ConversationService {
   setDelegationStatus(status: (id: string) => Conversation['delegation']): void { this.delegationStatus = status }
   private delegationDelivery: {
     status(id: string): Conversation['delegationDelivery']
+    waitingStatus?(id: string): Conversation['delegationWaiting']
     resolve(id: string, batchId: string, action: 'retry' | 'markHandled'): Promise<void>
   } | null = null
   setDelegationDelivery(delivery: NonNullable<ConversationService['delegationDelivery']>): void { this.delegationDelivery = delivery }
@@ -228,9 +290,21 @@ export class ConversationService {
     if (!this.delegationDelivery) throw new Rejection('delegation-delivery-unavailable')
     await this.delegationDelivery.resolve(id, batchId, action)
   }
+  // Told when a conversation is made and when one is put away by the user, as plugin events are:
+  // it must not throw or block. A helper's is not told.
+  private lifecycleListener: { created(conversation: Conversation): void; archived(conversation: Conversation): void } | undefined
+  setLifecycleListener(listener: NonNullable<ConversationService['lifecycleListener']>): void { this.lifecycleListener = listener }
+  private announce(event: 'created' | 'archived', conversation: Conversation): Conversation {
+    try { this.lifecycleListener?.[event](conversation) } catch (error) { console.error(`[antumi-core] a conversation ${event} listener failed:`, error instanceof Error ? error.message : error) }
+    return conversation
+  }
   refreshDelegation(id: string): void { const conversation = this.store.get(id); if (conversation) this.changed(conversation) }
-  private delegationAvailable: ((id: string) => boolean) | null = null
-  setDelegationAvailable(available: (id: string) => boolean): void { this.delegationAvailable = available }
+  // agent: the one asked about, where the conversation as saved still names the one before it.
+  private delegationAvailable: ((id: string, agent: AgentKind) => boolean) | null = null
+  setDelegationAvailable(available: (id: string, agent: AgentKind) => boolean): void { this.delegationAvailable = available }
+  // Whether delegations it made are still open: archiving would cancel them and drop their results.
+  private delegationOpen: ((id: string) => boolean) | null = null
+  setDelegationOpen(open: (id: string) => boolean): void { this.delegationOpen = open }
   private callCleanup: ((id: string) => Promise<void>) | null = null
   setCallCleanup(cleanup: (id: string) => Promise<void>): void { this.callCleanup = cleanup }
   // Refuses a start or a message the conversation may not take now. byUser: the user's own doing,
@@ -240,9 +314,17 @@ export class ConversationService {
   setSquadGuard(guard: (conversation: Conversation, byUser: boolean) => string[] | null | void): void { this.squadGuard = guard }
 
   // Core's chat settings say; main hands them over before any stage starts.
-  private promptSuggestions = false
+  // By agent: only those the user turned on.
+  private promptSuggestions: Readonly<Record<string, boolean>> = {}
   private userBrowser: boolean | undefined
   private userTodos = true
+  // The groups of Antumi's tools the user turned off, which no note may name.
+  private toolsOff: readonly AntumiToolGroup[] = []
+  private claudeAutoCompactWindow: number | null = null
+  private codexContext: { window?: number; compactLimit?: number } = {}
+  private isolatedHistory: Record<string, boolean> = {}
+  private agentDefaultModels: Partial<Record<AgentKind, AgentDefaultModel>> = {}
+  private agentStartTimeoutSeconds: Partial<Record<AgentKind, number>> = {}
   private knowledgeBase: KnowledgeBase | null = null
   private readonly worktreesRoot: WorktreeRoots | null
   private readonly retiring = new Set<string>()
@@ -290,10 +372,12 @@ export class ConversationService {
 
   private capacityReleased: (() => void) | null = null
   private readonly freshCatalogs = new Set<AgentKind>()
-  private readonly catalogs = new Map<AgentKind, Promise<ChatCatalog | null>>()
+  private readonly catalogs = new Map<AgentKind, Map<string | undefined, CatalogCacheEntry>>()
+  // agent|account whose last catalog probe failed, so the next probe says it is a retry.
+  private readonly failedCatalogs = new Set<string>()
   // Command reads by environment, each kept a while so typing / again starts no agent.
   private readonly commandReads = new Map<string, { at: number; read: Promise<ChatCommand[] | null> }>()
-  private readonly catalogProblems = new Map<AgentKind, { reason: string; message: string }>()
+  private readonly catalogProblems = new Map<AgentKind, { account: string | undefined; reason: string; message: string; detail?: string }>()
   private readonly observedEfforts = new Map<AgentKind, Map<string, readonly string[]>>()
   private readonly loadedEfforts = new Set<AgentKind>()
   // By agent and provider: the revision last asked about, and its answer being read.
@@ -308,7 +392,7 @@ export class ConversationService {
   private readonly exitWaiters = new Map<string, () => void>()
   // The stage folder each running agent's launch wrote to, by its daemon session (stage-launch.ts),
   // and the stages whose launch is under way, before the daemon names a session for them.
-  private readonly launches = new Map<string, StageRef & { at: number }>()
+  private readonly launches = new Map<string, StageRef & { at: number; proxyKey?: string }>()
   private readonly configurationChanges = new Set<string>()
   private readonly preparing = new Set<string>()
   // Stage folders no session here accounts for, kept until it is shown no process uses them: by
@@ -331,6 +415,9 @@ export class ConversationService {
   // plan returns to.
   private readonly unattended = new Map<string, UnattendedRun>()
   private readonly scheduledPrompts = new Map<string, Map<string, UnattendedRun>>()
+  // The MCP servers each stage was started with that show only their read-only tools. After a restart
+  // it is empty, and a run nobody watches has them refused.
+  private readonly readOnlyMcp = new Map<string, readonly string[]>()
   // Requests already answered that way, which the next items may still show as open.
   private readonly autoAnswered = new Set<string>()
   // Questions such a run's agent asked, waiting a while for the user before Antumi answers them
@@ -368,8 +455,7 @@ export class ConversationService {
         this.emit({ type: 'workFailed', notice: { id, conversationId: conversation.id, kind: 'turn', ...(reason && { reason }) } })
       },
       items: (conversationId, items) => {
-        this.rememberMode(conversationId, items)
-        this.rememberCatalog(conversationId, items)
+        this.rememberState(conversationId, items)
         this.rememberContext(conversationId, items)
         this.settleAsks(items)
         this.emit({ type: 'chatItems', conversationId, items })
@@ -383,7 +469,12 @@ export class ConversationService {
         const left = items.flatMap((item) => (item.kind === 'approval' || (item.kind === 'question' && !item.async)) && item.resolution === null
           && !this.autoAnswered.has(`${conversationId}:${item.stageId}:${item.requestId}`) ? [{ requestId: item.requestId, kind: item.kind }] : [])
         if (left.length) this.ownerAsked?.(conversationId, left)
+        if (this.beforeTool?.size) for (const item of items) {
+          if (item.kind === 'approval' && left.some((each) => each.requestId === item.requestId)) void this.askPlugins(conversationId, items, item)
+        }
       },
+      held: ({ conversationId }, call) => !this.beforeTool?.size || antumiAllowsTool(call.tool) ? null
+        : this.beforeTool.ask({ conversationId, ...toolCallFacts(call.tool, call.title, call.input) }),
       delta: (conversationId, stageId, itemId, append) => this.emit({ type: 'chatDelta', conversationId, stageId, itemId, append }),
       messages: (stage, messages) => messages.forEach((message) => this.recordChatMessage(stage, message)),
       prompt: (stage, ref) => {
@@ -399,6 +490,9 @@ export class ConversationService {
         this.store.setProviderSession(stage.stageId, providerSessionId)
         this.agentMemory?.named(stage.conversationId, providerSessionId)
       },
+      compacted: (stage) => this.contextCut(stage.conversationId),
+      unanswered: ({ conversationId }, turnId) => !this.automaticInvestigation?.unattended?.(conversationId) && this.wakes?.onItsOwn(conversationId, turnId)
+        ? { asks: this.userQuestions?.request(conversationId) != null } : null,
       activity: (conversationId) => {
         const current = this.store.get(conversationId)
         if (current) this.changed(current)
@@ -415,21 +509,156 @@ export class ConversationService {
         if (!grace) return
         void this.stopAfterCancel(sessionId, grace).catch(() => {})
       },
+      leftOpen: (conversationId, requestId) => this.userQuestions?.isOpen(conversationId, requestId) ?? false,
       maySendQueued: (sessionId) => !this.stopping.has(sessionId),
       sessionLost: (stage, sessionId) => {
         this.store.endStage(stage.stageId, null)
         this.handleExit(sessionId, null)
       }
-    }, Date.now, wire)
+    }, Date.now, wire, (agent) => {
+      const seconds = this.agentStartTimeoutSeconds[agent]
+      return seconds === undefined ? undefined : seconds * 1000
+    })
+  }
+
+  // The questions agents leave for the user (ask_user), and what they propose the user make (antumi_propose).
+  private userQuestions: Pick<UserQuestions, 'ask' | 'propose' | 'proposalKinds' | 'request' | 'asks' | 'isOpen' | 'cards' | 'respond' | 'acceptProposal' | 'passOver' | 'takenBack' | 'dismissed'> | null = null
+  // The cards of what its agent left for the user, still open.
+  userAsks(id: string): Extract<ChatItem, { kind: 'question' }>[] { return this.userQuestions?.cards(id) ?? [] }
+  setUserQuestions(questions: NonNullable<ConversationService['userQuestions']>): void { this.userQuestions = questions }
+
+  askUser(id: string, asked: UserQuestionsInput): { replaced: boolean } {
+    if (!this.userQuestions) throw new Rejection('ask-user-unavailable')
+    return this.userQuestions.ask(id, asked)
+  }
+
+  propose(id: string, proposal: Proposal): { replaced: boolean } {
+    if (!this.userQuestions) throw new Rejection('propose-unavailable')
+    return this.userQuestions.propose(id, proposal)
+  }
+
+  acceptProposal(id: string, requestId: string, edited: EditedProposal): Made {
+    if (!this.userQuestions) throw new Rejection('propose-unavailable')
+    return this.userQuestions.acceptProposal(id, requestId, edited)
+  }
+
+  mayAskUser(id: string): boolean {
+    const conversation = this.store.get(id)
+    return Boolean(conversation && this.asksUser(conversation))
+  }
+
+  private asksUser(conversation: Conversation): boolean {
+    return this.userQuestions !== null && mayAskUser(conversation, this.worksFor(conversation))
+  }
+
+  private worksFor(conversation: Conversation): { handedOut: boolean; squad: boolean } {
+    return { handedOut: Boolean(conversation.taskId && this.handedOutTask?.(conversation)), squad: this.squadLeader?.(conversation) ?? false }
+  }
+
+  // The wake-ups agents book for their own conversations (wake_me), kept by the scheduler.
+  private wakes: {
+    wake(id: string, input: WakeInput, ref: string | null): Wake; wakes(id: string): Wake[]; cancelWake(id: string, wakeId: string): void
+    waking(id: string): boolean; wakeCalledOffAt(id: string): number | null; onItsOwn(id: string, turnId: string): boolean
+  } | null = null
+  setWakes(wakes: NonNullable<ConversationService['wakes']>): void { this.wakes = wakes }
+
+  mayWake(id: string): boolean {
+    const conversation = this.store.get(id)
+    return Boolean(conversation && this.booksWakes(conversation))
+  }
+
+  private booksWakes(conversation: Conversation): boolean {
+    return this.wakes !== null && mayWake(conversation, this.worksFor(conversation))
+  }
+
+  wakeMe(id: string, input: WakeInput): { wake: Wake; waiting: Wake[] } {
+    if (!this.wakes || !this.booksWakes(this.writable(id))) throw new Rejection('wake-unavailable', '这个会话不能约叫醒')
+    const wake = this.wakes.wake(id, input, this.chats.activeTurnRef(id))
+    return { wake, waiting: this.wakes.wakes(id) }
+  }
+
+  cancelWake(id: string, wakeId: string): { waiting: Wake[] } {
+    this.wakes?.cancelWake(id, wakeId)
+    return { waiting: this.wakes?.wakes(id) ?? [] }
+  }
+
+  // What it still has open once its turn is over; its work is not done while there is any.
+  leftOpen(id: string): LeftOpen | null {
+    return leftOpen({ asks: this.userQuestions?.asks(id) ?? false, wakes: this.wakes?.waking(id) ?? false })
+  }
+
+  // Whether its agent was let go to be woken and the wake-up came to nothing: what it had done by
+  // then is what there is.
+  wakeCalledOff(id: string): boolean {
+    const stage = this.store.stages(id).at(-1)
+    const at = this.store.get(id)?.sessionId ? null : this.wakes?.wakeCalledOffAt(id) ?? null
+    return at !== null && stage?.endedAt != null && at >= stage.endedAt
+  }
+
+  // The mode its running agent is in, else the one its next start takes; null where neither is known.
+  permissionModeOf(id: string): ChatPermissionMode | null {
+    const conversation = this.get(id)
+    const stage = this.chats.activity(id) === null ? null : this.store.activeStage(id)
+    const state = stage ? this.chats.items(this.chatStage(conversation, stage)).findLast((item) => item.kind === 'state') : null
+    return ChatPermissionMode.safeParse(state?.kind === 'state' ? state.permissionMode : this.store.chatOptions(id).permissionMode).data ?? null
+  }
+
+  // The stage a question is asked in now, and the turn; null with no agent running.
+  askingIn(id: string): { stageId: string; ref: string | null } | null {
+    const stage = this.store.get(id)?.sessionId ? this.store.activeStage(id) : null
+    return stage ? { stageId: stage.id, ref: this.chats.activeTurnRef(id) } : null
+  }
+
+  // A question's card as it stands now, in the stage that asked it; not where an edit took it back.
+  placeQuestion(id: string, item: Extract<ChatItem, { kind: 'question' }>): void {
+    const conversation = this.store.get(id)
+    const stage = this.store.stage(item.stageId)
+    if (!conversation || !stage || (stage.rewoundAt != null && item.at >= stage.rewoundAt)) return
+    this.chats.addItem(this.chatStage(conversation, stage), item)
+  }
+
+  // The results of routines' runs noted in agents' homes.
+  private runNotes: Pick<HomeRunNotes, 'unread' | 'untold' | 'cut' | 'takenBack'> | null = null
+  setRunNotes(notes: NonNullable<ConversationService['runNotes']>): void { this.runNotes = notes }
+
+  // The notice of one, after what the conversation shows now: nothing starts, and nothing of it
+  // changes. The stage it is in, or null with none to show it in.
+  placeRunNote(id: string, note: RoutineRunNote): string | null {
+    const conversation = this.store.get(id)
+    const stage = conversation && this.store.stages(id).at(-1)
+    if (!stage || stage.rewoundAt != null) return null
+    this.chats.addItem(this.chatStage(conversation, stage), {
+      id: `routine-run:${note.runId}`, stageId: stage.id, revision: 1, at: Date.now(), kind: 'notice',
+      level: note.outcome === 'completed' ? 'info' : 'warning', text: routineRunNoticeText(note), routineRun: note
+    })
+    return stage.id
+  }
+
+  // A line on the pull request core watches here, the same way.
+  placePullRequestNote(id: string, itemId: string, note: PullRequestNote): void {
+    const conversation = this.store.get(id)
+    const stage = conversation && this.store.stages(id).at(-1)
+    if (!stage || stage.rewoundAt != null) return
+    this.chats.addItem(this.chatStage(conversation, stage), {
+      id: itemId, stageId: stage.id, revision: 1, at: Date.now(), kind: 'notice',
+      level: ['checks-failed', 'conflict', 'paused', 'push-failed'].includes(note.event) ? 'warning' : 'info', text: pullRequestNoteText(note), pullRequest: note
+    })
+  }
+
+  questionChanged(id: string): void {
+    const conversation = this.store.get(id)
+    if (conversation) this.changed(conversation)
   }
 
   // Takes effect in running chats at once: off pauses their suggestions and takes away the one
   // showing; on resumes them in an agent started with them, and the rest have them from their next start.
-  setPromptSuggestions(enabled: boolean): void {
-    if (enabled === this.promptSuggestions) return
-    this.promptSuggestions = enabled
-    const showing = this.store.list().filter((conversation) => this.chats.suggestion(conversation.id) !== null)
-    this.chats.pauseSuggestions(!enabled)
+  setPromptSuggestions(byAgent: Readonly<Record<string, boolean>>): void {
+    const before = this.promptSuggestions
+    this.promptSuggestions = byAgent
+    const turned = [...new Set([...Object.keys(before), ...Object.keys(byAgent)])].filter(isAgentKind).filter((agent) => (byAgent[agent] ?? false) !== (before[agent] ?? false))
+    if (turned.length === 0) return
+    const showing = this.store.list().filter((conversation) => turned.includes(conversation.agent) && this.chats.suggestion(conversation.id) !== null)
+    for (const agent of turned) this.chats.pauseSuggestions(agent, !(byAgent[agent] ?? false))
     showing.forEach((conversation) => this.changed(conversation))
   }
 
@@ -442,24 +671,82 @@ export class ConversationService {
     this.userTodos = enabled
   }
 
+  setToolsOff(groups: readonly AntumiToolGroup[]): void {
+    this.toolsOff = groups
+  }
+
+  // Read at each start; null leaves Claude Code's own default.
+  setClaudeAutoCompactWindow(tokens: number | null): void {
+    this.claudeAutoCompactWindow = tokens
+  }
+
+  // Read at each start; null leaves Codex's own configuration.
+  setCodexContext(window: number | null, compactLimit: number | null): void {
+    this.codexContext = { ...(window === null ? {} : { window }), ...(compactLimit === null ? {} : { compactLimit }) }
+  }
+
+  setIsolatedHistory(enabled: Record<string, boolean>): void {
+    for (const agent of Object.keys({ ...this.isolatedHistory, ...enabled })) {
+      if (isAgentKind(agent) && Boolean(this.isolatedHistory[agent]) !== Boolean(enabled[agent])) this.invalidateCli(agent)
+    }
+    this.isolatedHistory = enabled
+  }
+
   setTitleNaming(mode: NonNullable<ChatSettings['titleNaming']>): void { this.titles.setMode(mode) }
   setTitleGenerator(generate: TitleGenerator): void { this.titles.setGenerator(generate) }
+  setHandedText(read: HandedText): void { this.titles.setHandedText(read) }
 
   // Read at each start too.
   setKnowledgeBase(knowledgeBase: KnowledgeBase | null): void {
     this.knowledgeBase = knowledgeBase
   }
 
+  // Read at each start: a per-agent startup timeout overrides the adapter's own wait.
+  setAgentStartTimeoutSeconds(timeouts: Partial<Record<AgentKind, number | null>>): void {
+    const next: Partial<Record<AgentKind, number>> = {}
+    for (const [kind, seconds] of Object.entries(timeouts)) {
+      if (isAgentKind(kind) && seconds != null) next[kind] = seconds
+    }
+    this.agentStartTimeoutSeconds = next
+  }
+
+  // Read at each start: applies to external agents when no conversation, profile or delegation
+  // picks a model explicitly and the stage runs on the agent's own account rather than a provider.
+  setAgentDefaultModels(models: Partial<Record<AgentKind, AgentDefaultModel | null>>): void {
+    const next: Partial<Record<AgentKind, AgentDefaultModel>> = {}
+    for (const [kind, choice] of Object.entries(models)) {
+      if (isAgentKind(kind) && choice) next[kind] = choice
+    }
+    this.agentDefaultModels = next
+  }
+
   // The skills bundle an agent's start gets, from the library, or null for none; asked at each
   // start. A bundle that cannot be built keeps no agent from starting: it is noted and left out.
-  private skillsFor: ((agent: AgentKind, selected?: readonly SkillRef[] | null) => Promise<{ dir: string } | null>) | null = null
+  // skipped: chosen skills left out of the bundle, which the chat is told of.
+  private skillsFor: ((agent: AgentKind, selected?: readonly SkillRef[] | null) => Promise<GivenSkills | null>) | null = null
   // The user's MCP servers an agent's start gets beside Antumi's; asked at each start, like skills.
   // readOnly: for a group chat member, which gets only the servers' read-only tools.
   private userMcpFor: ((agent: AgentKind, readOnly: boolean, selected?: readonly string[] | null) => AgentMcpServer[]) | null = null
   setUserMcpProvider(provider: (agent: AgentKind, readOnly: boolean, selected?: readonly string[] | null) => AgentMcpServer[]): void {
     this.userMcpFor = provider
   }
-  setSkillsProvider(provider: (agent: AgentKind, selected?: readonly SkillRef[] | null) => Promise<{ dir: string } | null>): void {
+  // The plugins' tools an agent gets beside those servers, as one server for them all: null when it
+  // would have none. recordNames: which of the MCP servers its saved agent may name they are.
+  private pluginTools: { server(conversationId: string, use: PluginToolUse): AgentMcpServer | null; recordNames(use: PluginToolUse): string[] } | null = null
+  setPluginTools(provider: { server(conversationId: string, use: PluginToolUse): AgentMcpServer | null; recordNames(use: PluginToolUse): string[] }): void {
+    this.pluginTools = provider
+  }
+  private onlyReads(conversation: Conversation, stage: ConversationStage): boolean {
+    return Boolean(conversation.discussionId || workspaceReadOnlyFor(conversation) || stage.planOnly || this.unattendedRun(conversation.id)?.reads)
+  }
+  // What of the plugins' tools the conversation's running agent may use as things stand; null: none.
+  pluginToolUse(id: string): PluginToolUse | null {
+    const conversation = this.store.get(id)
+    const stage = conversation && this.store.activeStage(id)
+    if (!stage || isLocked(conversation)) return null
+    return { agent: stage.agent, readOnly: this.onlyReads(conversation, stage), selected: conversation.profile?.mcpServers ?? null }
+  }
+  setSkillsProvider(provider: (agent: AgentKind, selected?: readonly SkillRef[] | null) => Promise<GivenSkills | null>): void {
     this.skillsFor = provider
   }
 
@@ -479,11 +766,109 @@ export class ConversationService {
     this.ownerAsked = listener
   }
 
+  private beforeTool: BeforeToolHook | null = null
+  setBeforeTool(hook: BeforeToolHook): void { this.beforeTool = hook }
+  // Approvals plugins were asked about, so one shown again is not asked about twice.
+  private readonly pluginsAsked = new Set<string>()
+  // Approvals Antumi will allow unless a plugin asked about them refuses: until then no wait of the user's.
+  private readonly heldAllows = new Set<string>()
+
   // The user's model providers, for a conversation started on one; without them none can be.
   private providers: ModelProviderStore | null = null
-  private accounts: Pick<AgentAccountStore, 'launch' | 'activeOf' | 'exists'> & Partial<Pick<AgentAccountStore, 'home'>> | null = null
+  private accounts: Pick<AgentAccountStore, 'launch' | 'activeOf' | 'exists'> & Partial<Pick<AgentAccountStore, 'home' | 'signInOwner'>> | null = null
   setModelProviders(providers: ModelProviderStore): void { this.providers = providers }
-  setAccounts(accounts: Pick<AgentAccountStore, 'launch' | 'activeOf' | 'exists'> & Partial<Pick<AgentAccountStore, 'home'>>): void { this.accounts = accounts }
+  setAccounts(accounts: Pick<AgentAccountStore, 'launch' | 'activeOf' | 'exists'> & Partial<Pick<AgentAccountStore, 'home' | 'signInOwner'>>): void { this.accounts = accounts }
+
+  // What the agent started beside its own process on this home, asked to go before the home itself does:
+  // a gateway left running keeps serving on the key the conversation started it with. An agent that starts
+  // nothing of its own has nothing to ask, and an ask that cannot be answered goes unmet rather than holding
+  // the conversation; only a route switch, where what starts next has to know, takes the refusal.
+  private async releaseLaunchHome(agent: AgentKind, conversationId: string, stage: ConversationStage | null, reason: 'delete' | 'credentials' | 'route'): Promise<boolean> {
+    const cleanup = adapterOf(agent).launch?.cleanup
+    if (!cleanup) return true
+    try {
+      return await cleanup({ sessionsRoot: this.sessionsRoot, conversationId, stageId: stage?.id ?? '', planOnly: Boolean(stage?.planOnly) }, reason)
+    } catch (error) {
+      console.error(`[antumi-core] stopping what ${agent} started for this conversation failed:`, error instanceof Error ? error.message : error)
+      // An ask the agent could not answer says nothing of whether the gateway went, so a new route may not start
+      // over a home one may still be serving on. A delete and a key rotation go on either way.
+      return reason !== 'route'
+    }
+  }
+
+  // Marks the home a start would reopen when its process could not be stopped: stopping the gateway
+  // under a live process would only bring it back on the old key, so the next start waits instead.
+  private async markLaunchHome(agent: AgentKind, conversationId: string, stage: ConversationStage | null): Promise<void> {
+    const mark = adapterOf(agent).launch?.markStale
+    if (!mark || !stage) return
+    try {
+      await mark(this.agentStage(conversationId, stage))
+    } catch (error) {
+      console.error(`[antumi-core] marking what ${agent} started for this conversation stale failed:`, error instanceof Error ? error.message : error)
+    }
+  }
+
+  // The gateways a start on another route may not leave behind: the conversation's last stage and the
+  // starting agent's own last stage (the home it would attach to). One per agent, so the same home is not
+  // asked to go twice, and each skipped where the route it left running is the one about to run. Its agent,
+  // which need not be the one starting, is the one asked to bring the gateway down.
+  private stagesToRelease(id: string, agent: AgentKind, route: ProviderRoute | null): ConversationStage[] {
+    const byAgent = new Map<AgentKind, ConversationStage>()
+    for (const stage of [this.store.lastStage(id), this.store.latestStage(id, agent)]) {
+      if (!stage || sameRoute(stage.route, route) || byAgent.has(stage.agent)) continue
+      byAgent.set(stage.agent, stage)
+    }
+    return [...byAgent.values()]
+  }
+
+  // Stops what the conversations on this provider started with its old key, so the next start opens on the
+  // key just saved. Only those conversations: another provider's, and the user's own Hermes, are not touched.
+  async providerCredentialsChanged(providerId: string): Promise<void> {
+    for (const conversation of this.store.list()) {
+      // Only the newest stage of each agent counts, for the gateway the conversation would reopen on: a stage a
+      // switch away left behind holds the route it opened on, and stopping what no longer runs on this provider
+      // would take down the gateway of one that moved on.
+      // Only an agent that starts something beside its own process (Hermes' gateway) has one that would
+      // keep the old key: any other picks up the new key at its next start, and a turn it is running stays.
+      const leavesProcess = (agent: AgentKind) => Boolean(adapterOf(agent).launch?.cleanup)
+      const agents = new Set<AgentKind>(this.store.stages(conversation.id).map((stage) => stage.agent))
+      if (conversation.modelProvider === providerId) agents.add(conversation.agent)
+      const affected = [...agents].filter(leavesProcess).flatMap((agent) => {
+        const stage = this.store.latestStage(conversation.id, agent)
+        const ranOn = stage?.route?.providerId === providerId
+        const runsOn = conversation.modelProvider === providerId && conversation.agent === agent
+        return ranOn || runsOn ? [{ agent, stage, runsOn }] : []
+      })
+      if (affected.length === 0) continue
+      // A live ACP process reconnects and starts a gateway from its own environment, which still
+      // holds the key just rotated away; a gateway stopped under it would only come back on that
+      // key. A launch still coming up has no session to stop, and would open on that key too.
+      // The conversation goes first, and its gateway only once the process is confirmed gone.
+      // An older stage that ran on this provider left a gateway behind, but stopping the conversation
+      // would take down the route it has moved to: only a route this provider runs on now, and a stage on
+      // it that has not opened yet, has a process to stop before its gateway.
+      const pending = this.store.pendingLaunch(conversation.id)
+      if ((pending?.stage.route?.providerId === providerId && leavesProcess(pending.stage.agent)) || affected.some(({ runsOn }) => runsOn)) {
+        try {
+          await this.stop(conversation.id)
+        } catch (error) {
+          console.error(`[antumi-core] stopping conversation ${conversation.id} for a key rotation failed:`, error instanceof Error ? error.message : error)
+          // The process could not be confirmed gone; its gateway cannot be stopped safely, so the home is
+          // marked and the next start on a provider waits for it.
+          // A start still coming up has no process to stop, so it is refused where it would spawn: its prepare
+          // has already read the key that was just rotated away. The mark below stays either way, for a start
+          // after this one.
+          const launching = this.launching.get(conversation.id)
+          if (launching && !launching.opening) launching.cancel = new Rejection('provider-route-busy', '模型服务商的 key 已更换，请重试')
+          for (const { agent, stage } of affected) await this.markLaunchHome(agent, conversation.id, stage)
+          continue
+        }
+      }
+      for (const { agent, stage } of affected) {
+        await this.releaseLaunchHome(agent, conversation.id, stage, 'credentials')
+      }
+    }
+  }
   // Where the agent's CLI was found and its version, for the report of a failed start.
   private agentCli: ((agent: AgentKind) => { path: string | null; version: string | null } | null) | null = null
   setAgentCli(find: (agent: AgentKind) => { path: string | null; version: string | null } | null): void { this.agentCli = find }
@@ -505,7 +890,7 @@ export class ConversationService {
     const explicit = this.store.chatOptions(conversation.id).providerExplicit
     const changed = explicit && (previous?.route?.providerId ?? null) !== chosen
     const decision = decideRoute(chosen, agent, rerouted || changed ? null : previous, resolved)
-    return explicit && chosen && decision.kind === 'own' ? { kind: 'unavailable', message: '所选服务商不服务这个 Agent，请选择其他服务商' } : decision
+    return explicit && chosen && decision.kind === 'own' ? { kind: 'unavailable', message: '所选模型服务商不服务这个 Agent，请选择其他模型服务商' } : decision
   }
 
   // The provider whose models an agent picks from here, where it runs on one.
@@ -531,9 +916,9 @@ export class ConversationService {
   // A provider a new conversation is to start on: one that has a key and serves its agent.
   private requireProvider(providerId: string, agent: AgentKind): void {
     const resolved = this.providers?.resolve(providerId)
-    if (!resolved) throw new Rejection('model-provider-unavailable', '服务商不存在或没有 API Key')
+    if (!resolved) throw new Rejection('model-provider-unavailable', '模型服务商不存在或没有 API Key')
     if (!providerEndpoint(resolved.provider, agent)) {
-      throw new Rejection('model-provider-agent-unsupported', `服务商「${resolved.provider.name}」不服务这个 Agent`)
+      throw new Rejection('model-provider-agent-unsupported', `模型服务商「${resolved.provider.name}」不服务这个 Agent`)
     }
   }
 
@@ -545,7 +930,7 @@ export class ConversationService {
     if (!vault || !(await stat(vault.path).catch(() => null))?.isDirectory()) return undefined
     // Projects are kept resolved; the vault is given as the user wrote it.
     if (conversation.projectPaths.includes(await realpath(vault.path))) return undefined
-    return { ...vault, write: vault.write && !stage.planOnly && !conversation.workspaceReadOnly }
+    return { ...vault, write: vault.write && !stage.planOnly && !workspaceReadOnlyFor(conversation) }
   }
 
   setCapacity(settings: Pick<ChatSettings, 'maxConcurrentAgents' | 'agentConcurrency'>, released: () => void): void {
@@ -631,13 +1016,28 @@ export class ConversationService {
   }
 
   // Task summaries are opt-in; older clients expect only free conversations. A group chat's members
-  // are never listed: a client that does not know group chats would show them as its own. Nor is
-  // one locked down for a chat platform's asker, which is not the user's to speak in.
-  list(includeTasks = false, includeSquads = false, includeDelegates = false): Conversation[] {
-    return this.store.list().filter((conversation) => this.listed(conversation, includeTasks, includeSquads, includeDelegates)).map((conversation) => this.withChat(conversation))
+  // are listed only where asked for while they wait (includeWaitingMembers): a client that does not
+  // know group chats would show them as its own. One locked down for a chat platform's asker never
+  // is: it is not the user's to speak in.
+  // includeWaitingMembers additionally returns non-archived squad, group chat or delegated members
+  // currently waiting on the user, matching waitingCount without querying SQLite for idle history.
+  list(includeTasks = false, includeSquads = false, includeDelegates = false, includeWaitingMembers = false): Conversation[] {
+    return this.store.list().flatMap((conversation) => {
+      if (this.listed(conversation, includeTasks, includeSquads, includeDelegates)) return [this.withChat(conversation)]
+      if (!includeWaitingMembers || !this.waitingMember(conversation, includeTasks)) return []
+      const decorated = this.withChat(conversation)
+      return conversationWaiting(decorated) || conversationAsking(decorated) ? [decorated] : []
+    })
   }
   private listed(conversation: Conversation, includeTasks = false, includeSquads = false, includeDelegates = false): boolean {
     return (includeTasks || !conversation.taskId) && !isHelper(conversation) && !conversation.discussionId && !isLocked(conversation) && (includeSquads || !conversation.squadRunId) && (includeDelegates || !conversation.parentConversationId)
+  }
+  private waitingMember(conversation: Conversation, includeTasks: boolean): boolean {
+    if (conversation.sessionId === null || conversation.archivedAt != null) return false
+    if (isHelper(conversation) || isLocked(conversation) || (!includeTasks && conversation.taskId)) return false
+    if (!conversation.squadRunId && !conversation.discussionId && !conversation.parentConversationId) return false
+    const turn = this.chats.activity(conversation.id)
+    return (turn === 'awaiting' && !this.awaitsPlugins(conversation.id)) || (turn === 'idle' && this.chats.request(conversation.id)?.async === true)
   }
   // The listed conversations opened for an issue, with what watching its comments reads of each.
   // That asks on every change, so it gets neither the others nor the chat state `list` reads.
@@ -655,6 +1055,17 @@ export class ConversationService {
     return helper ? this.withChat(helper) : null
   }
 
+  // The members these delegated to, at any depth: what goes with them when they are deleted.
+  delegatesOf(ids: readonly string[]): string[] {
+    const seen = new Set(ids)
+    const found: string[] = []
+    for (let next = [...seen]; next.length > 0;) {
+      next = next.flatMap((id) => this.store.children(id).map((child) => child.id)).filter((id) => !seen.has(id))
+      for (const id of next) { seen.add(id); found.push(id) }
+    }
+    return found
+  }
+
   // Every conversation, including helpers and group members: who else works in a folder.
   listAll(): Conversation[] {
     return this.store.list().map((conversation) => this.withChat(conversation))
@@ -664,6 +1075,8 @@ export class ConversationService {
     if (!found) throw new Rejection('conversation-not-found', `no conversation ${id}`)
     return this.withChat(found)
   }
+
+  find(id: string): Conversation | null { return this.store.get(id) ?? null }
 
   previewRoot(id: string) {
     return { path: path.join(this.sessionsRoot, `${id}.previews`), anchor: this.sessionsRoot }
@@ -676,6 +1089,7 @@ export class ConversationService {
     if (!(await lstat(directory)).isDirectory()) throw new Rejection('visualization-path-invalid')
     return directory
   }
+  latestMessages(id: string, limit: number): ConversationMessage[] { this.get(id); return this.store.latestMessages(id, limit) }
   messages(id: string): ConversationMessage[] { this.get(id); return this.store.messages(id) }
 
   // What the agent answered to the message sent with this ref: its final reply as recorded; failing
@@ -854,12 +1268,13 @@ export class ConversationService {
   // routine: the routine whose run opens and names it. Its scheduler allocates the id so a
   // retry finds the same conversation. start.worktree: it works in a
   // worktree of each project rather than in the project itself. start.unlisted: its projects are
-  // not remembered as recent ones.
+  // not remembered as recent ones. start.work: what it is opened to do, which it is called by until
+  // it is named.
   async create(
     agent: AgentKind,
     projectPaths: readonly string[],
     allowBypass?: boolean,
-    start: { permissionMode?: string; model?: string; effort?: string; worktree?: boolean; branch?: string; deferStart?: boolean; deferWorkspace?: boolean; helperOf?: string; modelProvider?: string; profile?: AgentProfile; parentId?: string; callId?: string; readOnly?: boolean; readOnlyByInstruction?: boolean; referencePaths?: readonly string[]; unlisted?: boolean; investigation?: { source: TaskSource; title: string; automaticId?: string } ; channel?: ConversationChannel; title?: string; account?: string; projectGroupPath?: string; codingRulesDisabled?: boolean; codingRuleIds?: readonly string[] } = {},
+    start: { permissionMode?: string; model?: string; effort?: string; serviceTier?: string; worktree?: boolean; branch?: string; deferStart?: boolean; deferWorkspace?: boolean; helperOf?: string; helperContext?: boolean; modelProvider?: string; profile?: AgentProfile; parentId?: string; callId?: string; readOnly?: boolean; readOnlyByInstruction?: boolean; referencePaths?: readonly string[]; unlisted?: boolean; investigation?: { source: TaskSource; title: string; automaticId?: string } ; channel?: ConversationChannel; title?: string; work?: string; account?: string; projectGroupPath?: string; codingRulesDisabled?: boolean; codingRuleIds?: readonly string[]; plugin?: string } = {},
     routine: { id: string; title: string } | null = null,
     id: string = randomUUID(),
     discussion: { id: string; title: string } | null = null,
@@ -876,15 +1291,15 @@ export class ConversationService {
       const parentStage = this.store.stages(parent.id).at(-1)
       const modelProvider = parentStage ? parentStage.route?.providerId ?? null : parent.modelProvider ?? null
       const helperProvider = modelProvider !== null && this.routeFor({ id, modelProvider }, agent).kind === 'provider' ? modelProvider : undefined
-      await this.validateStartOptions(agent, { ...start, permissionMode }, helperProvider)
+      const account = this.keptAccount(parent.id, agent)
+      await this.validateStartOptions(agent, { ...start, permissionMode }, helperProvider, account)
       // Recheck after catalog discovery: concurrent creates must not open two helpers.
       const currentParent = this.get(parent.id)
       if (this.retiring.has(parent.id) || !canHaveHelper(currentParent) || this.store.helper(parent.id)) throw new Rejection('invalid-params', '不能创建小助手或已有小助手')
       this.store.create(agent, currentParent.workspacePath, currentParent.projectPaths, id, this.store.projectStarts(parent.id), null, null, null, parent.id)
       this.store.setModelProvider(id, modelProvider)
-      // On the account its parent keeps, where it is the same agent's.
-      const account = this.store.chatOptions(parent.id)[agent]?.account
-      this.store.setChatOptions(id, { permissionMode, allowBypass: allowBypass ?? false, [agent]: { model: start.model, effort: start.effort, ...(account ? { account } : {}) } })
+      this.store.setChatOptions(id, { permissionMode, allowBypass: allowBypass ?? false, [agent]: { model: start.model, effort: start.effort, ...(start.serviceTier ? { serviceTier: start.serviceTier } : {}), ...(account ? { account } : {}) } })
+      if (start.helperContext) await this.writeHelperContext(id, currentParent)
       this.changed(this.get(id))
       return start.deferStart ? this.get(id) : this.start(id, agent, '', false)
     }
@@ -892,7 +1307,7 @@ export class ConversationService {
     // Locked down, it works in a folder of its own with nothing in it: what it may read, it reads through tools.
     const locked = isLocked(start)
     if (locked && (projectPaths.length || start.worktree || start.branch || routine || discussion || squad)) throw new Rejection('invalid-params', 'a channel conversation has no projects')
-    const { permissionMode, model, effort, worktree = false, branch } = start
+    const { permissionMode, model, effort, serviceTier, worktree = false, branch } = start
     const worktreesRoot = worktree ? this.worktreesRoot : null
     if (worktree && (!worktreesRoot || projectPaths.length === 0)) throw new Rejection('missing-repo', 'a worktree needs a project to lay out')
     if (!start.deferStart && !this.capacityAvailable(agent)) throw new Rejection('agent-capacity')
@@ -904,8 +1319,10 @@ export class ConversationService {
       throw new Rejection('agent-read-only-unsupported', `${agentDescriptor(agent).label} 不支持只读模式，请选择支持只读的外部智能体`)
     }
     const deferredWorkspace = Boolean(start.deferStart && start.deferWorkspace)
-    if (!deferredWorkspace) await this.validateStartOptions(agent, { permissionMode, model, effort }, start.modelProvider)
+    if (serviceTier && !agentDescriptor(agent).capabilities.serviceTiers) throw noServiceTier(agent)
     if (start.account) this.requireAccount(agent, start.account, start.modelProvider ?? null)
+    const account = start.modelProvider ? undefined : start.account ?? this.catalogAccount(agent)
+    if (!deferredWorkspace || (serviceTier && start.modelProvider)) await this.validateStartOptions(agent, { permissionMode, model, effort, serviceTier }, start.modelProvider, account)
     const resolved = deferredWorkspace
       ? { projects: projectPaths.map(normalizeRepoPath), picked: projectPaths.map(normalizeRepoPath) }
       : await resolveProjects(projectPaths)
@@ -921,7 +1338,7 @@ export class ConversationService {
       const primaryStart = branch && primary && worktreesRoot ? (await resolveStart(primary, branch, null, Date.now())).commit : undefined
       if (branch && primary && !worktreesRoot) await switchProjectBranch(primary, branch)
       if (!worktreesRoot) return resolved.projects
-      const worktrees = await prepareConversationWorktrees(id, resolved.projects, await worktreesRoot.forId(id), primaryStart)
+      const worktrees = await prepareConversationWorktrees(id, resolved.projects, await worktreesRoot.forId(id, [], resolved.projects[0]), primaryStart)
       made = worktrees.flatMap(({ dir, topLevel, created }) => (created ? [{ dir, topLevel }] : []))
       return await Promise.all(worktrees.map(({ dir }) => realpath(dir)))
     }
@@ -951,14 +1368,17 @@ export class ConversationService {
     if (start.channel) this.store.setChannel(id, start.channel)
     if (start.codingRulesDisabled) this.store.setCodingRulesDisabled(id, true)
     if (start.codingRuleIds) this.store.setCodingRuleIds(id, start.codingRuleIds)
+    if (start.plugin) this.store.setPlugin(id, start.plugin)
     // Named once, by who opened it: no agent is asked to title it.
     if (start.title) this.store.update(id, { title: start.title, titleLocked: true })
+    // Its first message opens with Antumi's instructions, which are no name for it.
+    else if (start.work) this.store.update(id, { title: openingTitle(plainTeamMentions(start.work)) || start.profile?.name || agentDescriptor(agent).label })
     if (start.referencePaths?.length) this.store.setReferencePaths(id, start.referencePaths)
     if (squad) this.store.setSquad(id, squad.runId, squad.readOnly)
     if (squad?.referencePaths?.length) this.store.setReferencePaths(id, squad.referencePaths)
     if (allowBypass !== undefined) this.store.setChatOptions(id, { allowBypass })
     if (permissionMode) this.store.setChatOptions(id, { permissionMode })
-    if (model || effort || start.account) this.store.setChatOptions(id, { [agent]: { model, effort, ...(start.account ? { account: start.account } : {}) } })
+    if (model || effort || serviceTier || start.account) this.store.setChatOptions(id, { [agent]: { model, effort, ...(serviceTier ? { serviceTier } : {}), ...(start.account ? { account: start.account } : {}) } })
     // The paths as picked, not resolved: the same strings a task stores for them. Not a worktree
     // Antumi laid out for a delegated member (start.unlisted): no one picks that again.
     if (!start.unlisted) this.projects.remember(start.projectGroupPath ? [start.projectGroupPath] : picked)
@@ -967,9 +1387,10 @@ export class ConversationService {
       this.changed(created)
       await this.worktreeSetup.setUp(id, made, setups)
     }
-    if (start.deferStart) return this.changed(this.get(id))
+    if (start.deferStart) return this.changed(this.announce('created', this.get(id)))
+    this.announce('created', this.store.get(id) ?? created)
     this.changed(created)
-    return this.start(id, agent, '', false)
+    return this.start(id, agent, '', false, { account })
   }
 
   // Everything but the primary changes (checkEditAdditionalProjects). The agent is given its
@@ -996,28 +1417,71 @@ export class ConversationService {
     return live ? this.start(id, conversation.agent, '', false) : this.changed(this.get(id))
   }
 
-  async addProject(id: string, projectPath: string): Promise<Conversation> {
+  // A projectless conversation leaves Antumi's scratch folder for a project (conversations.addProject).
+  addProject(id: string, projectPath: string): Promise<Conversation> {
+    return this.changePrimaryProject(id, projectPath, (current) => {
+      if (!canAddConversationProject(current) || this.store.workspacePreparation(id)) throw new Rejection('conversation-project-fixed')
+    })
+  }
+
+  // A group chat's member starts in Antumi's scratch folder when the group had no project. Binding
+  // the group's first projects moves the member to the primary and adds the rest, as setProjects does.
+  // A member another try already moved to the same primary is left there, so a bind that failed
+  // partway through the group can be tried again.
+  async bindDiscussionProjects(id: string, projectPaths: readonly string[]): Promise<Conversation> {
+    const { projects, picked } = await resolveProjects(projectPaths)
+    const [primary, ...additional] = picked
+    if (!primary) throw new Rejection('missing-repo')
+    const before = this.get(id)
+    if (!before.discussionId) throw new Rejection('conversation-project-fixed')
+    const moved = before.projectPaths.length > 0 && conversationProject(before) === projects[0] ? before
+      : await this.changePrimaryProject(id, primary, (current) => {
+        if (!current.discussionId || !current.managedWorkspace || current.projectPaths.length > 0 || current.archivedAt != null || this.store.workspacePreparation(id)) throw new Rejection('conversation-project-fixed')
+      })
+    return additional.length > 0 ? this.setAdditionalProjects(id, additional) : moved
+  }
+
+  // A standalone conversation, projectless or not, moves to another project (conversations.moveToProject).
+  moveToProject(id: string, projectPath: string): Promise<Conversation> {
+    return this.changePrimaryProject(id, projectPath, (current) => {
+      const blocker = checkMoveConversationProject(current)
+      if (blocker) throw new Rejection(blocker)
+      if (this.delegationOpen?.(id)) throw new Rejection('delegation-running', '还有委派在进行，等它结束或先取消再移动')
+      if (this.store.workspacePreparation(id)) throw new Rejection('conversation-running', '会话的工作区还在准备，请稍后再试')
+    })
+  }
+
+  // The target becomes the primary: the old one is dropped, other additional projects and read-only
+  // references stay, and projectGroupPath follows the target. An idle live agent stops; the next
+  // start builds a handoff from the conversation's history in the new folder.
+  private async changePrimaryProject(id: string, projectPath: string, allowed: (conversation: Conversation) => void): Promise<Conversation> {
     const candidate = () => {
       const current = this.own(id)
-      if (!canAddConversationProject(current) || this.store.workspacePreparation(id)) throw new Rejection('conversation-project-fixed')
-      if (this.configurationChanges.has(id) || this.launching.has(id) || this.retiring.has(id) ||
-        this.gitSending.has(id) || this.serialActions.has(id) || current.delegation?.open ||
+      allowed(current)
+      if (this.launching.has(id) || this.retiring.has(id)) throw new Rejection('conversation-running')
+      if (this.configurationChanges.has(id) || this.gitSending.has(id) || this.serialActions.has(id) || current.delegation?.open ||
         (current.sessionId && (this.stopping.has(current.sessionId) || !this.chats.idle(id)))) throw new Rejection('chat-busy')
       return current
     }
     const initial = candidate()
-    const scratch = await realpath(initial.workspacePath).catch(() => initial.workspacePath)
-    const { projects: [project], picked } = await resolveProjects([projectPath], [scratch])
-    if (!project) throw new Rejection('missing-repo')
-    const head = await folderHead(project)
+    const scratch = initial.managedWorkspace ? [await realpath(initial.workspacePath).catch(() => initial.workspacePath)] : []
+    const { projects: [target], picked } = await resolveProjects([projectPath], scratch)
+    if (!target) throw new Rejection('missing-repo')
+    if (target === conversationProject(initial)) return initial
+    if (await this.worktreesRoot?.rootOf(initial.workspacePath)) throw new Rejection('worktree-conversation', '工作区副本中的会话不能移到其他项目')
     const current = candidate()
+    if (target === conversationProject(current)) return current
     this.configurationChanges.add(id)
     try {
       this.changed(current)
       if (current.sessionId) await this.stop(id)
+      const latest = this.get(id)
+      const projectPaths: [string, ...string[]] = [target, ...latest.projectPaths.slice(1).filter((each) => each !== target)]
+      const referencePaths = (latest.referencePaths ?? []).filter((each) => each !== target)
+      const head = this.store.projectStarts(id)[target] ? null : await folderHead(target)
+      const group = await projectGroupPath(target) ?? null
       this.projects.remember(picked)
-      this.store.addProject(id, current.workspacePath, project, head)
-      this.store.setProjectGroup(id, await projectGroupPath(project) ?? null)
+      this.store.changePrimaryProject(id, latest.workspacePath, projectPaths, group, referencePaths, head)
     } finally {
       this.configurationChanges.delete(id)
       this.changed(this.get(id))
@@ -1047,25 +1511,49 @@ export class ConversationService {
     return this.store.chatOptions(id).allowBypass ?? false
   }
 
-  async validateStartOptions(agent: AgentKind, options: { permissionMode?: string; model?: string | null; effort?: string | null; requirePermissionMode?: boolean }, providerId?: string): Promise<void> {
-    const { permissionMode, model, effort } = options
+  // The catalog entry a start validates or derives modes against: explicit model if named, else
+  // the agent's configured default on its own account (falling back to the catalog's own default
+  // only when the catalog is fresh and provably complete so an incomplete or stale list never
+  // misattributes the CLI default's capabilities to a kept configured default).
+  private catalogModel(agent: AgentKind, catalog: ChatCatalog | null | undefined, model: string | null | undefined, onProvider: boolean, adapter?: AgentAdapter): ChatModel | undefined {
+    const models = catalog?.models ?? []
+    if (model != null) {
+      return models.find((each) => each.id === model) ?? (onProvider ? adapter?.matchProviderModel?.(model, models) : undefined)
+    }
+    const configured = !onProvider ? this.agentDefaultModels[agent]?.model : undefined
+    if (configured) {
+      const listed = models.find((each) => each.id === configured)
+      if (listed) return listed
+      return isAuthoritativeCatalog(catalog) ? models.find((each) => each.isDefault) : undefined
+    }
+    return models.find((each) => each.isDefault)
+  }
+
+  async validateStartOptions(agent: AgentKind, options: { permissionMode?: string; model?: string | null; effort?: string | null; serviceTier?: string | null; requirePermissionMode?: boolean }, providerId?: string, account?: string): Promise<void> {
+    const { permissionMode, model, effort, serviceTier } = options
     const adapter = adapterOf(agent)
     const configured = providerId ? this.providers?.get(providerId) : null
     const onProvider = Boolean(configured && providerEndpoint(configured, agent))
     const backend = await adapter.resolveBackend?.(onProvider)
     const allowedModes = adapter.permissionModesFor?.(backend, onProvider) ?? adapter.permissionModes
-    if (permissionMode && !allowedModes.includes(permissionMode)) {
+    if (permissionMode && !allowedModes.includes(restorePermissionMode(agent, permissionMode))) {
       throw new Rejection('chat-option-invalid', `${agent} has no permission mode ${permissionMode}`)
     }
+    if (serviceTier && (!agentDescriptor(agent).capabilities.serviceTiers || (providerId && !onProvider))) {
+      throw noServiceTier(agent)
+    }
     const checkAuto = options.requirePermissionMode && permissionMode === 'auto'
-    if (model || effort || checkAuto) {
+    if (model || effort || serviceTier || checkAuto) {
       // An agent the provider does not serve runs on its own account (decideRoute).
-      const models = (await this.chatCatalog(agent, onProvider ? providerId : undefined))?.models ?? []
-      const picked = model == null
-        ? models.find((each) => each.isDefault)
-        : models.find((each) => each.id === model) ?? (onProvider ? adapter.matchProviderModel?.(model, models) : undefined)
+      const catalog = await this.chatCatalog(agent, onProvider ? providerId : undefined, false, account)
+      const models = catalog?.models ?? []
+      const configuredDefault = !onProvider && model == null ? this.agentDefaultModels[agent]?.model : undefined
+      const unverifiedDefault = Boolean(configuredDefault && !models.some((each) => each.id === configuredDefault) && !isAuthoritativeCatalog(catalog))
+      const picked = this.catalogModel(agent, catalog, model, onProvider, adapter)
       if (model && !picked) throw new Rejection('chat-option-invalid', `${agent} lists no model ${model}`)
-      if (effort && !picked?.efforts.includes(effort)) throw new Rejection('chat-option-invalid', `the model takes no effort ${effort}`)
+      if (effort && !unverifiedDefault && !picked?.efforts.includes(effort)) throw new Rejection('chat-option-invalid', `the model takes no effort ${effort}`)
+      // With no list to go by, or when an unverified configured default is kept, the start's own check still holds.
+      if (serviceTier && (onProvider || models.length) && !unverifiedDefault && !offersServiceTier(picked, serviceTier)) throw new Rejection('chat-option-invalid', `the model offers no speed tier ${serviceTier}`)
       if (checkAuto && !startModes(agent, picked, backend, onProvider).includes('auto')) {
         throw new Rejection('chat-option-invalid', '当前模型不支持自动判断，请选择其他权限模式')
       }
@@ -1080,18 +1568,22 @@ export class ConversationService {
     const projectPaths = [cwd, ...extraDirs]
     const referencePaths = await Promise.all((launch.referenceDirs ?? []).map((dir) => realpath(dir)))
     const images = await this.chatImages(launch.images ?? [])
+    // A new one is listed with its repository from the start, as any conversation is, not only once
+    // a restart places it.
+    const group = this.store.byTask(task.id) ? null : await projectGroupPath(cwd) ?? null
     const existing = this.store.byTask(task.id)
     if (existing && this.configurationChanges.has(existing.id)) throw new Rejection('chat-busy')
     // The provider is settled with the conversation: a later start may only name the same one,
     // unless it hands the task to another agent, who may run on another.
     if (existing && launch.modelProvider !== undefined && launch.modelProvider !== (existing.modelProvider ?? null)) {
-      throw new Rejection('model-provider-fixed', '任务的服务商在第一次启动时已定下')
+      throw new Rejection('model-provider-fixed', '任务的模型服务商在第一次启动时已定下')
     }
     const rerouted = launch.handoffProvider !== undefined
     const provider = rerouted ? launch.handoffProvider ?? null : existing ? undefined : launch.modelProvider ?? null
     if (provider) this.requireProvider(provider, task.agent)
-    const conversation = existing ?? this.store.create(task.agent, cwd, projectPaths, randomUUID(), {}, { id: task.id, title: task.title })
+    const conversation = existing ?? this.store.create(task.agent, cwd, projectPaths, randomUUID(), {}, { id: task.id, title: task.title }, null, null, null, null, group)
     if (!existing && provider) this.store.setModelProvider(conversation.id, provider)
+    if (!existing) this.announce('created', conversation)
     const { id } = conversation
     if (this.launching.has(id)) throw new Rejection('conversation-running')
     // Another cwd is another place for the agent; only the directories it was given changed, the
@@ -1114,6 +1606,7 @@ export class ConversationService {
     const previousReadOnly = previousOptions ? this.store.get(id)?.workspaceReadOnly ?? false : false
     const previousByInstruction = previousOptions ? this.store.get(id)?.readOnlyByInstruction ?? false : false
     const workspaceReadOnly = launch.workspaceReadOnly ?? false
+    const previousProvider = existing?.modelProvider ?? null
     if (rerouted) this.store.setModelProvider(id, provider ?? null)
     this.store.setWorkspaceReadOnly(id, workspaceReadOnly, launch.readOnlyByInstruction)
     if (regrouped) this.store.moveWorkspace(id, cwd, projectPaths, referencePaths)
@@ -1135,7 +1628,8 @@ export class ConversationService {
       deferOpening: launch.deferOpening,
       references: launch.references,
       profile: launch.profile,
-      images
+      images,
+      beforeStart: launch.beforeStart
     }).catch((error: unknown) => {
       const current = this.store.get(id)
       if (current && previousOptions && writtenOptions) {
@@ -1149,6 +1643,13 @@ export class ConversationService {
           ...(options.permissionMode === writtenOptions.permissionMode ? { permissionMode: previousOptions.permissionMode } : {}),
           ...(isDeepStrictEqual(options[agent], writtenOptions[agent]) ? { [agent]: previousOptions[agent] } : {})
         })
+        this.changed(this.get(id))
+      }
+      // The route could not be released, so the task did not start on the new provider and the conversation
+      // must not be left on it: only a switch this call made is one to take back.
+      if (rerouted && error instanceof Rejection && error.reason === 'provider-route-busy'
+        && (this.store.get(id)?.modelProvider ?? null) === (provider ?? null)) {
+        this.store.setModelProvider(id, previousProvider)
         this.changed(this.get(id))
       }
       throw error
@@ -1246,6 +1747,7 @@ export class ConversationService {
     if (archived) {
       if (this.launching.has(id)) throw new Rejection('conversation-running')
       if (current.sessionId && !this.chats.idle(id)) throw new Rejection('chat-busy', 'the agent is still working')
+      if (this.delegationOpen?.(id)) throw new Rejection('delegation-running', '还有委派在进行，等它结束或先取消再归档')
       this.retiring.add(id)
       try {
         await this.callCleanup?.(id)
@@ -1253,7 +1755,7 @@ export class ConversationService {
         const helper = this.store.helper(id)
         if (helper) await this.remove(helper.id)
         await this.archiveDelegates(id)
-        return this.changed(this.store.setArchived(id, archived))
+        return this.changed(this.announce('archived', this.store.setArchived(id, archived)))
       } finally { this.retiring.delete(id) }
     }
     await this.restoreWorktrees(id)
@@ -1338,6 +1840,7 @@ export class ConversationService {
 
   async resumeDelegation(id: string): Promise<Conversation> {
     const current = this.writable(id)
+    if (await this.leaveStaleLaunch(id)) return this.resumeDelegation(id)
     if (!current.taskId) return this.continue(id)
     if (current.sessionId && this.chats.activity(id) !== null) return current
     return this.start(id, current.agent, '', false, { planOnly: current.planOnly })
@@ -1345,15 +1848,51 @@ export class ConversationService {
 
   // Stops an agent left idle on another account than its agent's active one, so the next start
   // resumes its session there: how a usage limit's resume moves to the account switched to. One
-  // at work, or waiting on the user, is left as it is.
+  // at work, or waiting on the user, is left as it is; messages a failed turn held move to the next stage.
   async leaveSpentAccount(id: string): Promise<void> {
     const current = this.get(id)
     const stage = this.store.latestStage(id, current.agent)
-    if (!this.accounts || !stage?.account || stage.route || stage.account === this.accounts.activeOf(current.agent)) return
-    // One the user chose its account for stays on it.
-    if (this.keptAccount(id, current.agent)) return
-    if (!current.sessionId || this.launching.has(id) || !this.chats.idle(id)) return
+    // One the user chose its account for stays on it, though that account may have been signed in as another.
+    if (!this.accounts || !stage?.account || stage.route || stage.account === this.accounts.activeOf(current.agent) || this.keptAccount(id, current.agent)) {
+      await this.leaveStaleLaunch(id)
+      return
+    }
+    if (!current.sessionId || this.launching.has(id) || !this.chats.restartable(id)) return
     await this.stop(id)
+  }
+
+  // Whose sign-in each live stage's process started on, by stage. An agent reads its sign-in once, so
+  // where another program has since signed the same account folder in as someone else, the process goes
+  // on as the one before. In memory: an agent that outlived a core restart is left as it is.
+  private readonly stageSignIns = new Map<string, string>()
+
+  // An idle process reads sign-in and proxy settings only at launch. Its caller resumes the session.
+  async leaveStaleLaunch(id: string): Promise<boolean> {
+    const free = () => {
+      const { sessionId } = this.get(id)
+      return sessionId && !this.launching.has(id) && !this.stopping.has(sessionId) && this.chats.restartable(id) ? sessionId : null
+    }
+    const sessionId = free()
+    if (!sessionId) return false
+    const stage = this.store.activeStage(id)
+    if (!stage) return false
+    const key = this.launches.get(sessionId)?.proxyKey
+    const proxy = getActiveAgentProxy()
+    let changed = false
+    if (key && proxy) {
+      await proxy.ensureFresh(0)
+      const current = proxy.systemProxyKey(stage.agent)
+      changed = current !== undefined && current !== key
+    }
+    if (!changed) {
+      const started = this.stageSignIns.get(stage.id)
+      if (!stage.account || started === undefined) return false
+      const now = await this.accounts?.signInOwner?.(stage.agent, stage.account) ?? null
+      if (now === null || now === started) return false
+    }
+    if (free() !== sessionId) return false
+    await this.stop(id)
+    return true
   }
 
   async handoff(id: string, agent: AgentKind, note: string, stopRunning: boolean, allowBypass?: boolean, choice: HandoffChoice = {}): Promise<Conversation> {
@@ -1366,7 +1905,9 @@ export class ConversationService {
     if (current.squadRunId || current.parentConversationId) throw new Rejection('squad-managed')
     if (current.discussionId) throw new Rejection('discussion-member', 'a group chat member keeps its agent')
     if (agent === current.agent) throw new Rejection('conversation-same-agent')
-    await this.validateStartOptions(agent, choice, this.handoffProvider(current, agent, choice.modelProvider))
+    const provider = this.handoffProvider(current, agent, choice.modelProvider)
+    if (choice.account) this.requireAccount(agent, choice.account, provider ?? null)
+    await this.validateStartOptions(agent, choice, provider, choice.account === undefined ? this.keptAccount(id, agent) : choice.account ?? undefined)
     if (allowBypass !== undefined) this.store.setChatOptions(id, { allowBypass })
     if (this.launching.has(id)) throw new Rejection('conversation-running')
     if (current.sessionId && !stopRunning && !this.chats.idle(id)) throw new Rejection('conversation-running')
@@ -1377,9 +1918,68 @@ export class ConversationService {
     this.pickModel(id, agent, choice)
     // After the stop, which may leave the old agent's last mode in the options.
     if (choice.permissionMode) this.store.setChatOptions(id, { permissionMode: choice.permissionMode })
+    const previousProvider = current.modelProvider ?? null
     const rerouted = choice.modelProvider !== undefined
     if (rerouted) this.store.setModelProvider(id, choice.modelProvider ?? null)
-    return this.start(id, agent, note, true, { references: choice.references, images, rerouted })
+    try {
+      return await this.start(id, agent, note, true, { references: choice.references, images, rerouted })
+    } catch (error) {
+      // The route could not be released, so the handoff did not happen, and the provider it would have taken
+      // must not stay on the conversation: only a choice this call made and nothing has since changed is one
+      // to take back.
+      if (rerouted && error instanceof Rejection && error.reason === 'provider-route-busy'
+        && (this.store.get(id)?.modelProvider ?? null) === (choice.modelProvider ?? null)) {
+        this.store.setModelProvider(id, previousProvider)
+        this.changed(this.get(id))
+      }
+      throw error
+    }
+  }
+
+  // A team member's conversation readied for another agent to take its work over (SquadService.handoffMember),
+  // which checked the route: the model, effort, mode and provider it starts on are set now, its start
+  // comes with the work (takeOverSquadMember). The old agent is stopped, should it still be up.
+  // profile: a saved agent's member goes on as it, on the new agent for this run (the saved one is
+  // left as it is): its instructions, skills and servers are read from this copy at each start.
+  async routeSquadHandoff(id: string, agent: AgentKind, choice: { model: string | null; effort: string | null; permissionMode: ChatPermissionMode; modelProvider: string | null; profile?: AgentProfile }): Promise<void> {
+    const current = this.writable(id)
+    if (!current.squadRunId) throw new Rejection('squad-managed')
+    if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
+    if (this.launching.has(id)) throw new Rejection('conversation-running')
+    if (current.sessionId) await this.stop(id)
+    this.pickModel(id, agent, { model: choice.model, effort: choice.effort })
+    this.store.setChatOptions(id, { permissionMode: choice.permissionMode })
+    this.store.setModelProvider(id, choice.modelProvider)
+    if (choice.profile && current.profile) this.store.setProfile(id, choice.profile, current.parentConversationId ?? null, current.agentCallId ?? null)
+    this.changed(this.get(id))
+  }
+
+  // What of a saved agent's skills and MCP servers, picked by name, another agent cannot take that
+  // its own did: its agent has no skills or servers from Antumi, or a server is not turned on for it.
+  profileCarryOver(profile: Pick<AgentProfile, 'agent' | 'skills' | 'mcpServers' | 'capability'>, agent: AgentKind): { skippedSkills: string[]; skippedMcpServers: string[] } {
+    const skills = profile.skills ?? []
+    const skippedSkills = agentDescriptor(profile.agent).capabilities.skills && !agentDescriptor(agent).capabilities.skills ? skills.map((each) => each.skill) : []
+    const named = profile.mcpServers ?? []
+    const readOnly = profile.capability === 'readOnly'
+    const given = (kind: AgentKind) => new Set(named.length ? [
+      ...(this.userMcpFor?.(kind, readOnly, named) ?? []).map((server) => server.name),
+      ...this.pluginTools?.recordNames({ agent: kind, readOnly, selected: named }) ?? []
+    ] : [])
+    const before = given(profile.agent)
+    const after = given(agent)
+    return { skippedSkills, skippedMcpServers: named.filter((name) => before.has(name) && !after.has(name)) }
+  }
+
+  // Starts the agent a team member's work was handed to, from a handoff of the chat so far; the work
+  // the team sends next carries the handoff (handoffWithNext). notice: shown in the conversation as it starts.
+  async takeOverSquadMember(id: string, agent: AgentKind, note: string, allowBypass?: boolean, readable?: readonly string[], notice?: string): Promise<Conversation> {
+    const current = this.writable(id)
+    if (!current.squadRunId) throw new Rejection('squad-managed')
+    if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
+    if (this.launching.has(id)) throw new Rejection('conversation-running')
+    if (allowBypass !== undefined) this.store.setChatOptions(id, { allowBypass })
+    if (current.sessionId) await this.stop(id)
+    return this.ready(await this.start(id, agent, note, true, { readable, handoffWithNext: true, ...(notice ? { notice } : {}) }))
   }
 
   // The provider an agent taking the conversation over runs on: the one picked for it, which must
@@ -1398,17 +1998,20 @@ export class ConversationService {
     return picked
   }
 
-  // The model and effort an agent starts in: each as picked, null back to the default, absent as it
-  // last ran here. A new model drops an effort it was not picked with, which it may not take.
-  private pickModel(id: string, agent: AgentKind, choice: ModelChoice): void {
-    if (choice.model === undefined && choice.effort === undefined) return
+  // The model, effort, speed tier and own account an agent starts in: each as picked, null back to
+  // the default, absent as it last ran here. A new model drops an effort it was not picked with,
+  // which it may not take.
+  private pickModel(id: string, agent: AgentKind, choice: ModelChoice & StageRoute): void {
+    if (choice.model === undefined && choice.effort === undefined && choice.serviceTier === undefined && choice.account === undefined) return
     const previous = this.store.chatOptions(id)[agent] ?? {}
     this.store.setChatOptions(id, { [agent]: {
       ...previous,
       model: choice.model === undefined ? previous.model : choice.model ?? undefined,
       effort: choice.effort === undefined
         ? (choice.model !== undefined && choice.model !== previous.model ? undefined : previous.effort)
-        : choice.effort ?? undefined
+        : choice.effort ?? undefined,
+      serviceTier: choice.serviceTier === undefined ? previous.serviceTier : choice.serviceTier ?? undefined,
+      account: choice.account === undefined ? previous.account : choice.account ?? undefined
     } })
   }
 
@@ -1547,22 +2150,29 @@ export class ConversationService {
     // The agent whose session is forked goes on; one that has never spoken here is the source's.
     const agent = sessionStage?.agent ?? source.agent
     const providerSessionId = sessionStage?.workspacePath && sessionStage.workspacePath !== source.workspacePath ? null : sessionStage?.providerSessionId ?? null
-    // Nothing the user said after the point, here or in a later stage of the same session.
-    const said = (each: readonly ChatItem[]) => each.some((item) => item.kind === 'user')
+    // A whole-session fork would also bring along any background reply after the cut.
+    const said = (each: readonly ChatItem[]) => each.some((item) => item.kind === 'user' || item.id.startsWith(BACKGROUND_ASSISTANT_PREFIX))
     const latest = !before && turn !== undefined && providerSessionId !== null && !said(items.slice(kept.length)) &&
       stages.slice(index + 1).every((stage) => stage.providerSessionId !== providerSessionId || !said(this.chats.items(this.chatStage(source, stage))))
-    const fork: ForkPoint = { providerSessionId, at: earlier?.kind === 'turn' ? earlier.providerRef ?? null : null, latest, routeKey: sessionStage?.route?.key ?? null }
-    return { stages, index, cutStage, items, kept, before, fork, agent, earlier }
+    const historyStage = sessionStage ?? (cutStage.agent === agent ? cutStage : undefined)
+    const fork: ForkPoint = { providerSessionId, at: earlier?.kind === 'turn' ? earlier.providerRef ?? null : null, latest, routeKey: sessionStage?.route?.key ?? null, account: sessionStage?.account ?? null, isolatedHistory: Boolean(historyStage?.isolatedHistory) }
+    // Exclusive in milliseconds: before a user message, through a completed turn.
+    const cutAt = Math.min(before ? before.at : turn!.at + 1, cutStage.rewoundAt ?? Infinity)
+    return { stages, index, cutStage, items, kept, cutAt, before, fork, agent, earlier }
   }
 
   // The messages a fork at a cut point copies: those of the turns it keeps, for handoffs and search.
   private forkMessages(source: Conversation, point: ForkCut): ConversationMessage[] {
-    const { stages, index, cutStage, kept } = point
-    const refs = new Map(stages.slice(0, index + 1).map((stage) => [stage.id, new Set((stage.id === cutStage.id ? kept : this.chats.items(this.chatStage(source, stage)))
-      .flatMap((item) => (item.kind === 'user' && item.id.startsWith('u:') ? [item.id.slice(2)] : [])))]))
-    return this.store.messages(source.id).filter((message) => {
-      const ref = /^chat:(.+):(user|assistant)$/.exec(message.eventKey)?.[1]
-      return ref !== undefined && Boolean(refs.get(message.stageId)?.has(ref))
+    const { stages, index, cutStage, kept, cutAt } = point
+    const retained = new Map(stages.slice(0, index).map(stage => [stage.id, messageItems(this.chats.items(this.chatStage(source, stage)))]))
+    // A background item may have grown since the cut, even though its id was already there.
+    const atCut = kept.some(item => item.id.startsWith(BACKGROUND_ASSISTANT_PREFIX))
+      ? this.chats.items({ ...this.chatStage(source, cutStage), ended: true, cutAt }) : kept
+    retained.set(cutStage.id, messageItems(atCut))
+    return this.store.messages(source.id).flatMap(message => {
+      const item = retained.get(message.stageId)?.get(message.eventKey)
+      if (!item) return []
+      return [item.kind === 'assistant' ? { ...message, text: item.text.trim() } : message]
     })
   }
 
@@ -1570,7 +2180,9 @@ export class ConversationService {
   // it starts, rather than taking the source's session over: on the route the fork would run.
   private forkHandoff(source: Conversation, point: ForkCut): boolean {
     const previous = point.stages.slice(0, point.index + 1).findLast((stage) => stage.agent === point.agent) ?? null
-    return forkTakeover(point.agent, point.fork, this.routeFor(source, point.agent, false, previous)) === null && this.forkMessages(source, point).length > 0
+    const decision = this.routeFor(source, point.agent, false, previous)
+    const account = decision.kind === 'provider' ? null : this.keptAccount(source.id, point.agent) ?? this.accounts?.activeOf(point.agent) ?? null
+    return this.forkMode(point.agent, point.fork, decision, point.fork.isolatedHistory || this.newIsolatedHistory(source, point.agent), account) === null && this.forkMessages(source, point).length > 0
   }
 
   async fork(sourceId: string, stageId: string, itemId: string): Promise<Conversation> {
@@ -1578,7 +2190,7 @@ export class ConversationService {
     if (isHelper(source)) throw new Rejection('invalid-params', '小助手不能 fork')
     if (source.squadRunId || source.parentConversationId) throw new Rejection('squad-managed')
     const point = this.cutPoint(source, stageId, itemId)
-    const { stages, index, cutStage, kept, before, fork, agent } = point
+    const { stages, index, cutStage, cutAt, fork, agent } = point
     if (!this.capacityAvailable(agent)) throw new Rejection('agent-capacity')
     const messages = this.forkMessages(source, point)
     // A fork of a Claude session must run in the folder the session ran in: the same projects, or
@@ -1599,15 +2211,26 @@ export class ConversationService {
     // of the new conversation that has ended, with the messages those turns recorded.
     for (const stage of stages.slice(0, index + 1)) {
       const copyId = randomUUID()
-      this.store.startStage(id, stage.agent, null, 0, copyId, stage.planOnly ?? false, stage.route ?? null, stage.account ?? null, stage.backend ?? null, stage.workspacePath ?? null)
+      this.store.startStage(id, stage.agent, null, 0, copyId, stage.planOnly ?? false, stage.route ?? null, stage.account ?? null, stage.backend ?? null, stage.workspacePath ?? null, stage.isolatedHistory)
       this.codingRules?.copySnapshot({ conversationId: sourceId, stageId: stage.id }, { conversationId: id, stageId: copyId })
-      const { records } = ChatLog.of(this.sessionsRoot, sourceId, stage.id).read()
-      const last = stage.id === cutStage.id ? kept.at(-1) : undefined
-      const cutAt = stage.id === cutStage.id ? (before ? before.at : last?.at ?? 0) : Infinity
+      const destination = ChatLog.of(this.sessionsRoot, id, copyId)
+      const original = ChatLog.of(this.sessionsRoot, sourceId, stage.id)
       // What an edit took back stays behind.
-      const copied = records.filter((record) => (before && stage.id === cutStage.id ? record.at < cutAt : record.at <= cutAt) && (stage.rewoundAt == null || record.at < stage.rewoundAt))
-      const endedAt = copied.at(-1)?.at ?? this.store.stage(copyId)!.startedAt
-      ChatLog.of(this.sessionsRoot, id, copyId).append([...copied, { dir: 'exit', at: endedAt, code: null, stderr: '' }])
+      const end = stage.id === cutStage.id ? cutAt : stage.rewoundAt ?? Infinity
+      let endedAt = this.store.stage(copyId)!.startedAt
+      let queued = false
+      const copied = function* () {
+        for (const record of original.records()) {
+          if (record.at >= end) continue
+          endedAt = record.at
+          if (record.dir === 'queue' && record.text !== null) queued = true
+          yield record
+        }
+      }
+      destination.append(copied())
+      // Nothing waiting goes along: a message sent at the cut leaves the queue in the same
+      // millisecond, so the copy would still hold it.
+      destination.append([...(queued ? [{ dir: 'queue' as const, at: endedAt, text: null }] : []), { dir: 'exit', at: endedAt, code: null, stderr: '' }])
       for (const message of messages) {
         if (message.stageId !== stage.id) continue
         this.store.addMessage({ conversationId: id, stageId: copyId, role: message.role, agent: message.agent, text: message.text, eventKey: message.eventKey, complete: true })
@@ -1615,8 +2238,9 @@ export class ConversationService {
       this.store.endStage(copyId, null)
     }
     this.emit({ type: 'forked', id, sourceId })
+    this.announce('created', this.store.get(id) ?? created)
     this.changed(created)
-    await this.start(id, agent, '', false, { fork })
+    await this.start(id, agent, '', false, { fork: { ...fork, newConversation: true } })
     return this.withChat(this.store.get(id)!)
   }
 
@@ -1650,7 +2274,7 @@ export class ConversationService {
     const inPlace = reason === null && rewind ? { target, files: rewind.files } : null
     // Taken back from outside its process: the session, where it ran.
     const outside = inPlace && rewind?.outside && cutStage.providerSessionId !== null
-      ? { rewind: rewind.outside, at: { providerSessionId: cutStage.providerSessionId, cwd: cutStage.workspacePath ?? conversation.workspacePath } }
+      ? { rewind: rewind.outside, at: { providerSessionId: cutStage.providerSessionId, cwd: cutStage.workspacePath ?? conversation.workspacePath, ...(cutStage.isolatedHistory ? { historyHome: isolatedHistoryHome(this.sessionsRoot, cutStage.agent) } : {}) } }
       : null
     return { ...point, conversation, before, reason, checkpoint, inPlace, outside }
   }
@@ -1678,7 +2302,7 @@ export class ConversationService {
   // handoffs and search lose those turns, and the agent goes on in a new stage from the turn before.
   async rewind(id: string, stageId: string, itemId: string, text: string, imageIds: readonly string[] = [], references?: ChatReference[], restoreFiles = false): Promise<{ files: FileRewind | null }> {
     const point = this.rewindPoint(id, stageId, itemId)
-    const { reason, checkpoint, cutStage, before, items, fork, agent, inPlace, outside } = point
+    const { reason, checkpoint, cutStage, before, fork, agent, inPlace, outside } = point
     if (reason !== null) throw new Rejection('rewind-unsupported', reason)
     // Taken back from outside, the edit goes as any message does, images and all.
     if (inPlace && !outside && imageIds.length) throw new Rejection('chat-images-unsupported', '在原处编辑的消息不能带图片')
@@ -1691,10 +2315,24 @@ export class ConversationService {
     }
     if (this.get(id).sessionId) throw new Rejection('conversation-running')
     const takeBack = () => {
-      const taken = items.slice(items.indexOf(before)).flatMap((item) => (item.kind === 'user' && item.id.startsWith('u:') ? [`chat:${item.id.slice(2)}:user`, `chat:${item.id.slice(2)}:assistant`] : []))
+      const stage = this.chatStage(point.conversation, cutStage)
+      const original = messageItems(this.chats.items(stage))
+      const kept = this.chats.items({ ...stage, ended: true, cutAt: before.at })
+      const retained = messageItems(kept)
+      const taken: string[] = []
+      for (const key of original.keys()) {
+        const item = retained.get(key)
+        if (!item) { taken.push(key); continue }
+        if (item.kind === 'assistant') this.store.saveBackgroundReply({
+          conversationId: id, stageId: cutStage.id, agent: cutStage.agent, eventKey: key, text: item.text.trim(), complete: true
+        })
+      }
       this.store.deleteMessages(cutStage.id, taken)
       this.store.rewindStage(cutStage.id, before.at)
-      this.emit({ type: 'importedItems', conversationId: id, items: this.chats.items(this.chatStage(this.get(id), this.store.stage(cutStage.id)!)), replaceStage: cutStage.id })
+      this.runNotes?.takenBack(id, cutStage.id, before.at)
+      this.userQuestions?.takenBack(id, cutStage.id, before.at)
+      this.contextCut(id)
+      this.emit({ type: 'importedItems', conversationId: id, items: kept, replaceStage: cutStage.id })
     }
     if (outside && inPlace) {
       // Nothing changes until the agent's session has been taken back: a failure leaves the chat as
@@ -1723,7 +2361,8 @@ export class ConversationService {
       })
       takeBack()
       if (restoring) this.chats.note(id, 'info', '已撤回这一轮的文件改动')
-      if (!sent) await this.send(id, text, imageIds, false, false, undefined, references, true)
+      if (sent) this.userQuestions?.passOver(id, this.chats.activeTurnRef(id))
+      else await this.send(id, text, imageIds, false, false, undefined, references, true)
       return { files: null }
     }
     takeBack()
@@ -1801,7 +2440,7 @@ export class ConversationService {
     const options = this.store.chatOptions(id)
     const decision = this.routeFor(current, agent)
     if (decision.kind === 'unavailable') throw new Rejection('model-provider-unavailable', decision.message)
-    await this.validateStartOptions(agent, { ...options[agent], permissionMode: options.permissionMode }, this.catalogProvider(current, agent))
+    await this.validateStartOptions(agent, { ...options[agent], permissionMode: options.permissionMode }, this.catalogProvider(current, agent), this.keptAccount(id, agent))
     const { projects } = await resolveProjects(plan.projects)
     const setups = plan.worktree && !skipSetup && this.worktreeSetup ? await this.worktreeSetup.requireTrusted(projects) : []
     let paths = projects
@@ -1812,7 +2451,7 @@ export class ConversationService {
           const primary = projects[0]
           const commit = branch && primary ? (await resolveStart(primary, branch, null, Date.now())).commit : undefined
           if (!this.worktreesRoot) throw new Rejection('missing-repo')
-          return prepareConversationWorktrees(id, projects, await this.worktreesRoot.forId(id), commit)
+          return prepareConversationWorktrees(id, projects, await this.worktreesRoot.forId(id, [], projects[0]), commit)
         }
         const worktrees = await (this.gitPreparation ? this.gitPreparation(projects, prepare, { requireIdle: false }) : prepare())
         plan = { ...plan, worktrees: worktrees.map(({ topLevel, dir }) => ({ topLevel, dir })) }
@@ -1863,9 +2502,21 @@ export class ConversationService {
         await this.recoverPendingLaunch(id, (await this.daemon.request('list', {})).sessions, listedAt, true)
         if (this.store.pendingLaunch(id)) throw new Rejection('chat-stop-timeout', '尚未确认智能体已停止，请重试')
       }
+      // Before the route is picked: its agent may have been given another provider.
+      this.followingHome(this.get(id), agent)
+      // A start on a new route may not begin over the home whose gateway still serves the old one.
+      const decision = this.routeFor(this.get(id), agent, launch.rerouted)
+      if (decision.kind === 'unavailable') throw new Rejection('model-provider-unavailable', decision.message)
+      // A provider switch has already released the old route before it changed the provider, so there it is not asked twice.
+      const released = launch.providerSwitch === true ? [] : this.stagesToRelease(id, agent, decision.kind === 'provider' ? decision.route : null)
+      for (const stage of released) {
+        if (!(await this.releaseLaunchHome(stage.agent, id, stage, 'route'))) {
+          throw new Rejection('provider-route-busy', '上一个模型服务商的网关还没退出，请稍后再试')
+        }
+      }
       launch.beforeStart?.()
       await this.prepareWorkspace(id, agent, launch.skipProjectSetup ?? false)
-      const current = this.followingHome(this.get(id), agent)
+      const current = this.get(id)
       await this.gitGuard?.(current.projectPaths)
       this.changed(current)
       if (current.sessionId) throw new Rejection('conversation-running')
@@ -1888,42 +2539,122 @@ export class ConversationService {
     }
   }
 
+  // The handoff a returning leader's or a team member's first message names; a home's is kept with
+  // what its session was told (HomeTold.handoff).
+  private readonly renewalHandoffs = new Map<string, (text: string) => string>()
+
   // A saved agent's home conversation lives on while the agent is edited, so each start of its
   // process takes the agent as it is saved now, where any other conversation keeps the agent it
   // started with: its instructions, skills, MCP servers and whom it may call. A mode the user has
-  // since held it to takes effect too, and the conversation goes by the agent's new name where it
-  // went by the old. Not once the agent is archived, answers chat platforms alone, runs on another
+  // since held it to takes effect too, as do a model and effort (followedModel) and a model
+  // provider they gave it, and the conversation goes by the agent's new name where it went by the
+  // old. Not once the agent is archived, answers chat platforms alone, runs on another
   // agent or reads where it developed (homeFollows): the conversation then goes on as it was, and
   // is no longer the agent's home (AgentProfileService.openHome).
   //
   // A session taken up again need not take the instructions its process is started with: Claude
   // Code goes on with the system prompt the session first had (2.1.310, tried). So where the
-  // conversation has a session to go on with and the agent's name or instructions changed, its
-  // next message says them (homeUpdates, sendNow). An agent whose session takes no instructions
-  // newer than it began with, and refuses such a message (renewForInstructions), goes on in a new
-  // session from a handoff instead (renewedHomes, startStage), which its next message names
-  // (renewalHandoffs, sendNow): one turn, not one for the handoff and another for the message.
-  private readonly homeUpdates = new Map<string, { name: string; instructions?: string | null; role?: string | null }>()
-  private readonly renewedHomes = new Set<string>()
-  private readonly renewalHandoffs = new Map<string, string>()
-  private followingHome(conversation: Conversation, agent: AgentKind): Conversation {
+  // conversation has a session to go on with and the agent's name or instructions are not what
+  // that session was told (homeTold), its next message says them (homeUpdate, sendNow). An agent
+  // whose session takes no instructions newer than it began with, and refuses such a message
+  // (renewForInstructions), goes on in a new session from a handoff instead (startStage), which
+  // its next message names (HomeTold.handoff, sendNow): one turn, not one for the handoff and
+  // another for the message.
+  private followingHome(conversation: Conversation, agent: AgentKind): void {
     const kept = conversation.profile
-    const saved = kept ? this.profileFor?.(kept.id) : null
-    if (!kept || !saved || agent !== conversation.agent || !isHome(conversation, saved)) return conversation
-    if (JSON.stringify(saved) === JSON.stringify(kept)) return conversation
+    const saved = this.homeAgent(conversation)
+    if (!kept || !saved || agent !== conversation.agent) return
+    // Against what the conversation runs on, which only its agent picks: one left behind by an edit
+    // from before homes followed their agent's provider is moved too.
+    const provider = saved.modelProvider ?? null
+    const moved = provider !== (conversation.modelProvider ?? null)
+    if (!moved && JSON.stringify(saved) === JSON.stringify(kept)) return
+    // Without a record of its own, what its session was told is the agent as kept until here.
+    const session = this.store.latestStage(conversation.id, agent)?.providerSessionId
+    if (session) this.store.setHomeTold(conversation.id, this.homeTold(conversation, kept, session))
     this.store.setProfile(conversation.id, saved)
-    // Coming to coordinate, or no longer, is said as the instructions are: only its instructions hold
-    // it to coordinating, so the home goes on as it is.
-    const role = coordinates(saved) !== coordinates(kept) ? this.coordination(this.get(conversation.id), agent) ?? NOT_COORDINATING : undefined
-    const told = role !== undefined || saved.name !== kept.name || (saved.instructions ?? '').trim() !== (kept.instructions ?? '').trim()
-    if (told && this.store.stages(conversation.id).some((stage) => stage.providerSessionId)) {
-      if (adapterOf(agent).session.renewForInstructions) this.renewedHomes.add(conversation.id)
-      else this.homeUpdates.set(conversation.id, { name: saved.name, instructions: saved.instructions, role })
-    }
     if (saved.name !== kept.name && conversation.title === kept.name) this.store.update(conversation.id, { title: saved.name, titleLocked: true })
     const held = agentMode(saved) !== agentMode(kept) ? heldMode(saved, adapterOf(agent).permissionModes) : null
     if (held) this.store.setChatOptions(conversation.id, { permissionMode: held, ...(held === 'bypass' ? { allowBypass: true } : {}) })
-    return this.get(conversation.id)
+    // Another provider is moved to as when the user switches a conversation's: this start lets go of
+    // the old route and goes on from a handoff, on the agent's own model.
+    if (moved) this.moveToProvider(conversation.id, agent, provider)
+    const model = moved ? { model: saved.model, effort: saved.effort }
+      : followedModel(kept, saved, this.store.chatOptions(conversation.id)[agent] ?? {})
+    if (model) this.pickModel(conversation.id, agent, model)
+  }
+
+  // Its next start goes to this provider, null the agent's own account, whatever route it ran on.
+  // What it picked of the old one's (model, effort, tier, account) is not the new one's to take.
+  private moveToProvider(id: string, agent: AgentKind, provider: string | null): void {
+    const { model: _model, effort: _effort, account: _account, serviceTier: _tier, ...rest } = this.store.chatOptions(id)[agent] ?? {}
+    this.store.setChatOptions(id, { [agent]: rest, providerExplicit: true })
+    this.store.setModelProvider(id, provider)
+  }
+
+  // The saved agent whose home the conversation is; null where it is none's.
+  private homeAgent(conversation: Conversation): AgentProfile | null {
+    const saved = conversation.profile ? this.profileFor?.(conversation.profile.id) : null
+    return saved && isHome(conversation, saved) ? saved : null
+  }
+
+  // What a home's session was told of its agent. One with no record of it (from before they were
+  // kept, or core went down as it started) was started with the agent as the conversation has it.
+  private homeTold(conversation: Conversation, kept: AgentProfile, providerSessionId: string | null): HomeTold {
+    const known = this.store.homeTold(conversation.id)
+    return known && known.providerSessionId === providerSessionId ? known : { ...openedWith(agentVersion(kept)), providerSessionId, handoff: null }
+  }
+
+  // Its session began anew: it has the agent as the conversation does. handoff: the file its next
+  // message has yet to name.
+  private homeOpened(id: string, handoff: HomeHandoff | null): void {
+    const conversation = this.get(id)
+    if (!conversation.profile || (!handoff && !this.homeAgent(conversation))) return
+    const providerSessionId = this.store.latestStage(id, conversation.agent)?.providerSessionId ?? null
+    this.store.setHomeTold(id, { ...openedWith(agentVersion(conversation.profile)), providerSessionId, handoff })
+  }
+
+  // Its session's context was compacted, or taken back to before a message: only what it was
+  // started with is sure to be there, so what messages told it since goes with the next one again.
+  private contextCut(id: string): void {
+    const known = this.store.homeTold(id)
+    if (known) this.store.setHomeTold(id, { ...known, ...agentMaybeLost(known) })
+    this.agentMemory?.cut?.(id)
+    this.runNotes?.cut(id, this.chats.queuedMessages(id).map((entry) => entry.ref))
+  }
+
+  // The file a renewed home's next message names, kept for the session that has yet to hear of it.
+  private homeHandoff(id: string): HomeHandoff | null {
+    const known = this.store.homeTold(id)
+    return known?.handoff && known.providerSessionId === (this.store.activeStage(id)?.providerSessionId ?? null) ? known.handoff : null
+  }
+
+  private homeHandedOver(id: string, path: string): void {
+    const known = this.store.homeTold(id)
+    if (known?.handoff?.path === path) this.store.setHomeTold(id, { ...known, handoff: null })
+  }
+
+  // What its next message tells a home's session of its agent as saved now; null with nothing to.
+  private homeUpdate(id: string): { agent: Parameters<typeof agentUpdateMessage>[0]; told: () => void } | null {
+    const conversation = this.get(id)
+    const { agent, profile } = conversation
+    const saved = this.homeAgent(conversation)
+    const stage = this.store.activeStage(id)
+    if (!profile || !saved || !stage || adapterOf(agent).session.renewForInstructions) return null
+    const known = this.homeTold(conversation, profile, stage.providerSessionId)
+    const now = agentVersion(saved)
+    if (!agentOutdated(known, now)) return null
+    // Coming to coordinate, or no longer, is said as the instructions are: only its instructions
+    // hold it to coordinating, so the home goes on as it is.
+    const role = tellsRole(known, now) ? this.coordination({ ...conversation, profile: saved }, agent) ?? NOT_COORDINATING : undefined
+    return {
+      agent: { name: saved.name, instructions: saved.instructions, role },
+      // Its session may have been named since.
+      told: () => {
+        const current = this.homeTold(conversation, profile, this.store.stage(stage.id)?.providerSessionId ?? null)
+        this.store.setHomeTold(id, { ...current, ...agentTold(current, now) })
+      }
+    }
   }
 
   // lost: the provider session that turned out not to be there to resume.
@@ -1934,7 +2665,9 @@ export class ConversationService {
     const decision = this.routeFor(current, agent, launch.rerouted)
     if (decision.kind === 'unavailable') throw new Rejection('model-provider-unavailable', decision.message)
     const route = decision.kind === 'provider' ? decision.route : null
-    const previous = launch.fresh ? null : this.store.latestStage(id, agent)
+    const latest = this.store.latestStage(id, agent)
+    const previous = launch.fresh ? null : latest
+    const isolatedHistory = latest ? Boolean(latest.isolatedHistory) : this.newIsolatedHistory(current, agent)
     // A session named before launch may never have been saved, one bound to its folder is left
     // behind by a move, and one opened on another route would reach another account: in each case
     // the agent starts afresh from a handoff.
@@ -1952,9 +2685,12 @@ export class ConversationService {
       : this.keptAccount(current.id, agent)
     const account = route ? null : await this.accounts?.launch(agent, accountChoice) ?? null
     const sameBackend = !previous || prevBackend === nextBackend
-    const sameAccount = !previous || !adapter.accountScopedSessions?.(nextBackend) || (previous.account ?? null) === (account?.id ?? null)
+    const sameAccount = !previous || (!(isolatedHistory && agentDescriptor(agent).capabilities.isolatedHistory === 'account') && !adapter.accountScopedSessions?.(nextBackend)) || (previous.account ?? null) === (account?.id ?? null)
     const movedWorkspace = previous?.workspacePath != null && previous.workspacePath !== current.workspacePath
-    const renewed = this.renewedHomes.has(id)
+    const home = agent === current.agent ? this.homeAgent(current) : null
+    const outdated = Boolean(home && current.profile && previous?.providerSessionId
+      && agentOutdated(this.homeTold(current, current.profile, previous.providerSessionId), agentVersion(current.profile)))
+    const renewed = outdated && session.renewForInstructions === true
     const resumable = session.nativeResume !== false && !renewed && !movedWorkspace && !(launch.moved && session.folderBound) && (lost === null || previous?.providerSessionId !== lost) && sameRoute(previous?.route, route) && sameBackend && sameAccount
     const saved = resumable && previous?.providerSessionId && (!session.preassignedId || this.store.hasProviderMessages(id, previous.providerSessionId))
       ? previous.providerSessionId : null
@@ -1967,9 +2703,18 @@ export class ConversationService {
       note = note ? `${backendNote}\n\n${note}` : backendNote
     }
     const needsHandoff = handoff || (missingNativeSession && messages.length > 0)
-    // A renewal alone hands over with the next message; one with a turn of its own to start says why there.
-    const renewalWaits = renewed && needsHandoff && !handoff && !launch.opening && !launch.brief
+    // A home renewed, or moved to its agent's new provider, hands over with the next message; one
+    // renewed with a turn of its own to start says why there.
+    const movedProvider = Boolean(home && previous && (previous.route?.providerId ?? null) !== (route?.providerId ?? null))
+    const renewalWaits = (renewed || movedProvider) && needsHandoff && !handoff && !launch.opening && !launch.brief
     if (renewed && needsHandoff && !renewalWaits) note = note ? `${RENEWED_HOME_NOTE}\n\n${note}` : RENEWED_HOME_NOTE
+    // A leader without native resume (e.g. Gemini) wakes for a result or a user message.
+    // Sending the handoff as a separate turn would leave it busy when that message arrives.
+    const leaderWaits = needsHandoff && !handoff && !launch.opening && !launch.deferOpening && current.readOnlyByInstruction && this.squadLeader?.(current)
+    // A team member taking a work over reads the handoff with the work, as one turn: a turn of its own
+    // would end before the work is sent, and read as the work's end.
+    const memberWaits = handoff && launch.handoffWithNext === true
+    const stageId = randomUUID()
     let handoffPath: string | null = null
     this.openedInHandoff.delete(id)
     if (needsHandoff && launch.opening) {
@@ -1979,24 +2724,35 @@ export class ConversationService {
     if (needsHandoff) {
       const directory = path.join(this.sessionsRoot, id, 'handoffs')
       await mkdir(directory, { recursive: true, mode: 0o700 })
-      handoffPath = path.join(directory, `${randomUUID()}.md`)
-      const workspaceNote = movedWorkspace ? `用户已为这条会话添加项目。请在当前项目目录继续工作。旧文件仍在原工作目录：${previous.workspacePath}` : ''
+      handoffPath = path.join(directory, `${leaderWaits || memberWaits ? stageId : randomUUID()}.md`)
+      const workspaceNote = movedWorkspace ? `这条会话的项目目录已更改，请在当前项目目录继续工作。旧文件仍在原工作目录：${previous.workspacePath}` : ''
       await writeFile(handoffPath, buildHandoff(current, messages, [workspaceNote, note].filter(Boolean).join('\n\n'), current.agent, agent), { mode: 0o600 })
     }
     if (launch.brief) handoffPath = launch.brief
-    if (renewalWaits && handoffPath) this.renewalHandoffs.set(id, handoffPath)
-    const stageId = randomUUID()
-    const stage = this.store.startStage(id, agent, providerSessionId, this.store.maxSequence(id), stageId, launch.planOnly ?? false, route, account?.id ?? null, backend)
+    const stage = this.store.startStage(id, agent, providerSessionId, this.store.maxSequence(id), stageId, launch.planOnly ?? false, route, account?.id ?? null, backend, null, isolatedHistory)
     if (saved) await this.importHooks?.before(id, agent, saved)
     const provider = decision.kind === 'provider' ? providerLaunch(decision.route, decision.apiKey) : undefined
-    const transfer = handoffPath === null || renewalWaits ? null : { path: handoffPath, note, references: launch.references, images: launch.images, ref: launch.ref, deferred: launch.deferOpening }
+    const transfer = handoffPath === null || renewalWaits ? null : { path: handoffPath, note, references: launch.references, images: launch.images, ref: launch.ref, deferred: launch.deferOpening || leaderWaits || memberWaits }
     const started = await this.startChat(current, stage, saved !== null, transfer, launch.readable ?? [], null, provider, account, launch.beforeStart)
+    if ((leaderWaits || memberWaits) && transfer) this.renewalHandoffs.set(id, handoffMessage.bind(null, transfer.path))
+    const live = launch.notice ? this.store.activeStage(id) : null
+    if (live && launch.notice) this.chats.updateNotice(this.chatStage(this.get(id), live), { dir: 'note', at: Date.now(), level: 'warning', id: `handoff:${live.id}`, text: launch.notice })
     if (transfer?.deferred && launch.opening) {
       this.deferredOpenings.set(id, { text: handoffMessage(transfer.path, note), imageIds: [...launch.opening.imageIds], handoffPath: transfer.path })
     }
     if (launch.profile) this.store.setProfile(id, launch.profile)
-    if (renewed) this.renewedHomes.delete(id)
+    // Only now: a start that fails leaves the session before it, and what that one was told.
+    if (!saved) this.homeOpened(id, renewalWaits && handoffPath ? { path: handoffPath, reason: outdated ? 'agent' : 'provider' } : null)
     return { ...started, ...(launch.profile ? { profile: launch.profile, parentConversationId: null, agentCallId: null } : {}), starting: false }
+  }
+
+  private newIsolatedHistory(current: Conversation, agent: AgentKind): boolean {
+    return Boolean(this.isolatedHistory[agent] && !isLocked(current) && agentDescriptor(agent).capabilities.isolatedHistory)
+  }
+
+  private forkMode(agent: AgentKind, fork: ForkPoint, decision: RouteDecision, isolatedHistory: boolean, account: string | null): 'whole' | 'at' | null {
+    if (fork.isolatedHistory !== isolatedHistory || (isolatedHistory && agentDescriptor(agent).capabilities.isolatedHistory === 'account' && fork.account !== account)) return null
+    return forkTakeover(agent, fork, decision)
   }
 
   // The first stage of a fork: the source's session taken over through the fork point, where the
@@ -2010,7 +2766,9 @@ export class ConversationService {
     if (decision.kind === 'unavailable') throw new Rejection('model-provider-unavailable', decision.message)
     const route = decision.kind === 'provider' ? decision.route : null
     const backend = (await adapter.resolveBackend?.(decision.kind === 'provider')) ?? null
-    const takeover = forkTakeover(agent, fork, decision)
+    const account = route ? null : await this.accounts?.launch(agent, this.keptAccount(current.id, agent)) ?? null
+    const isolatedHistory = fork.isolatedHistory || Boolean(fork.newConversation && this.newIsolatedHistory(current, agent))
+    const takeover = this.forkMode(agent, fork, decision, isolatedHistory, account?.id ?? null)
     const whole = takeover === 'whole'
     const native = takeover !== null
     const providerSessionId = native ? fork.providerSessionId : session.preassignedId ? randomUUID() : null
@@ -2023,10 +2781,11 @@ export class ConversationService {
       handoffPath = path.join(directory, `${randomUUID()}.md`)
       await writeFile(handoffPath, buildHandoff(current, messages, '', agent, agent), { mode: 0o600 })
     }
-    const account = route ? null : await this.accounts?.launch(agent, this.keptAccount(current.id, agent)) ?? null
-    const stage = this.store.startStage(current.id, agent, providerSessionId, this.store.maxSequence(current.id), randomUUID(), false, route, account?.id ?? null, backend)
+    const stage = this.store.startStage(current.id, agent, providerSessionId, this.store.maxSequence(current.id), randomUUID(), false, route, account?.id ?? null, backend, null, isolatedHistory)
     const provider = decision.kind === 'provider' ? providerLaunch(decision.route, decision.apiKey) : undefined
-    return this.startChat(current, stage, native, handoffPath === null ? null : { path: handoffPath, note: '' }, [], whole ? WHOLE_SESSION_FORK : native ? fork.at : null, provider, account)
+    const started = await this.startChat(current, stage, native, handoffPath === null ? null : { path: handoffPath, note: '' }, [], whole ? WHOLE_SESSION_FORK : native ? fork.at : null, provider, account)
+    if (!native) this.homeOpened(current.id, null)
+    return started
   }
 
   // Runs the stage's agent over stdio, driven by the chat host, and waits until it can take a message.
@@ -2043,7 +2802,8 @@ export class ConversationService {
     // The agent account it runs on otherwise; the stage's account says which.
     account?: AccountLaunch | null,
     beforeStart?: () => void,
-    recoveryFailure?: Rejection
+    recoveryFailure?: Rejection,
+    startAttempt = 0
   ): Promise<Conversation> {
     const { id } = current
     const { agent } = stage
@@ -2071,17 +2831,30 @@ export class ConversationService {
     // chat stage then say the same. Never for a chat platform's asker. Short of room after the
     // profile's own instructions, entries are left out; a memory that cannot be read keeps no agent
     // from starting.
-    if (!locked) await this.agentMemory?.prepare(id, { providerSessionId: stage.providerSessionId, resume }, MAX_INSTRUCTION_CHARS - this.roleInstructions(current, agent, null, stage.id).length - 2, Boolean(this.mcp) && !current.discussionId, current).catch((error: unknown) => {
+    if (!locked) await this.agentMemory?.prepare(id, { providerSessionId: stage.providerSessionId, resume }, MAX_INSTRUCTION_CHARS - this.roleInstructions(current, agent, null, stage.id).length - 2, Boolean(this.mcp) && !current.discussionId && agentDescriptor(agent).capabilities.antumiMcp !== false, current).catch((error: unknown) => {
       this.wire?.record(id, stage.id, [{ dir: 'note', text: JSON.stringify({ event: 'agent-memory-unavailable', error: error instanceof Error ? error.message : String(error) }) }])
     })
     const knowledgeBase = locked ? undefined : await this.stageKnowledgeBase(current, stage)
-    const skills = locked ? null : await this.skillsFor?.(agent, current.profile?.skills).catch((error: unknown) => {
-      this.wire?.record(id, stage.id, [{ dir: 'note', text: JSON.stringify({ event: 'skills-unavailable', error: error instanceof Error ? error.message : String(error) }) }])
+    let skillsNotice: string | null = null
+    const given = locked ? null : await this.skillsFor?.(agent, current.profile?.skills).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      this.wire?.record(id, stage.id, [{ dir: 'note', text: JSON.stringify({ event: 'skills-unavailable', error: message }) }])
+      skillsNotice = `技能库里的技能这次没能交给 ${agentDescriptor(agent).label}：${message}`
       return null
     }) ?? null
+    if (given?.skipped?.length) {
+      this.wire?.record(id, stage.id, [{ dir: 'note', text: JSON.stringify({ event: 'skills-skipped', skipped: given.skipped }) }])
+      skillsNotice = skippedSkillsNotice(given.skipped, agentDescriptor(agent).label)
+    }
+    const skills = given ? { dir: given.dir } : null
     let userMcp: AgentMcpServer[] = []
     try {
-      userMcp = locked ? [] : this.userMcpFor?.(agent, Boolean(current.discussionId || current.workspaceReadOnly || stage.planOnly), current.profile?.mcpServers) ?? []
+      if (!locked) {
+        const readOnly = this.onlyReads(current, stage)
+        const pluginTools = this.pluginTools?.server(id, { agent, readOnly, selected: current.profile?.mcpServers ?? null })
+        userMcp = [...this.userMcpFor?.(agent, readOnly, current.profile?.mcpServers) ?? [], ...(pluginTools ? [pluginTools] : [])]
+        this.readOnlyMcp.set(stage.id, readOnly ? userMcp.map((server) => server.name) : [])
+      }
     } catch (error) {
       this.wire?.record(id, stage.id, [{ dir: 'note', text: JSON.stringify({ event: 'user-mcp-unavailable', error: error instanceof Error ? error.message : String(error) }) }])
     }
@@ -2089,13 +2862,22 @@ export class ConversationService {
     // collecting tasks), on a server of their own beside Antumi's full one.
     const platformTools = current.channel && !locked && this.channelTools?.tools(id).length ? this.channelTools : null
     if (platformTools) userMcp = [...userMcp, { name: CHANNEL_MCP_SERVER_NAME, type: 'stdio', ...platformTools.mcp(id) }]
-    const { options } = this.chatStage(current, stage, forkAt, knowledgeBase, userMcp)
-    const { launch } = adapterOf(agent)
+    const previousMode = this.store.chatOptions(id).permissionMode
+    const retiredMode = Object.entries(agentDescriptor(agent).legacyPermissionModes ?? {}).find(([mode, replacement]) => mode === previousMode && replacement === null)
+    // Only a fresh, provably complete catalog is evidence that a configured model was removed.
+    const configuredDefault = !stage.route && !this.store.chatOptions(id)[agent]?.model ? this.agentDefaultModels[agent] : undefined
+    const configuredModel = configuredDefault?.model
+    const catalog = configuredModel ? await this.chatCatalog(agent, undefined, false, stage.account ?? undefined).catch(() => null) : null
+    const effectiveDefault = configuredDefault && (!isAuthoritativeCatalog(catalog) || catalog!.models.some((model) => model.id === configuredModel)) ? configuredDefault : null
+    const { options } = this.chatStage(current, stage, forkAt, knowledgeBase, userMcp, skills, effectiveDefault)
+    const { launch, skipsProjectConfig } = adapterOf(agent)
     const recovery = locked ? undefined : launch?.recovery
     const agentStage = this.agentStage(id, stage)
     const pastedText = this.attachments.pastedTextDir(id)
     const referencePaths = [...current.referencePaths ?? [], ...(current.discussionId ? [pastedText] : [])]
     const nativeMemory = this.withoutNativeMemory(current) ? { nativeMemory: 'off' as const } : {}
+    // Nobody is there to notice what a project's own hooks and MCP servers do as the agent starts.
+    const skipProjectConfig = Boolean(skipsProjectConfig && this.unattendedRun(id)?.reads)
     const agentLaunch: AgentLaunch = locked ? {
       ...(stage.backend ? { backend: stage.backend } : {}),
       instructions: channelPrompt(current.profile, locked.instructions?.(id), !current.channel || channelPlatform(current.channel.platform).features.tasks !== false),
@@ -2113,7 +2895,8 @@ export class ConversationService {
       ...(account?.env ? { account: { id: account.id, env: account.env } } : {})
     } : {
       ...(stage.backend ? { backend: stage.backend } : {}),
-      instructions: this.roleInstructions(current, agent, undefined, stage.id),
+      instructions: [this.roleInstructions(current, agent, undefined, stage.id), skipProjectConfig ? PROJECT_RULES_NOTE : ''].filter(Boolean).join('\n\n'),
+      ...(skipProjectConfig ? { skipProjectConfig } : {}),
       providerSessionId: stage.providerSessionId,
       resume,
       handoffPath: handoff?.path ?? null,
@@ -2124,19 +2907,23 @@ export class ConversationService {
       planOnly: options.planOnly ? { dirs: [options.cwd, ...options.extraDirs] } : undefined,
       readOnly: options.readOnly ? { dirs: [options.cwd, ...options.extraDirs] } : undefined,
       // What the user pasted as files into this conversation, which the agent reads without asking.
-      readable: [...readable, `${pastedText}/**`],
+      readable: [...readable, `${pastedText}/**`, ...(isHelper(current) ? [this.helperContextPath(id)] : [])],
       ...(referencePaths.length ? { references: referencePaths } : {}),
       forkAt,
       // As its adapter starts it, for an agent that takes it on its command (OpenCode's config).
       ...(this.mcp ? { mcp: launch ? launch.mcp(this.mcp(id), agentStage) : this.mcp(id) } : {}),
       ...(userMcp.length ? { userMcp } : {}),
       ...(this.userBrowser === undefined ? {} : { userBrowser: this.userBrowser }),
+      ...(!current.channel && this.claudeAutoCompactWindow !== null ? { claudeAutoCompactWindow: this.claudeAutoCompactWindow } : {}),
+      ...(current.channel ? {} : { codexContext: this.codexContext }),
       todos: this.userTodos && !current.discussionId && !current.parentConversationId,
       // Delegated sub-conversations still show their own step progress, while group panelists only chat.
       stepProgress: !current.discussionId,
+      ...(stage.isolatedHistory ? { isolatedHistory: true } : {}),
       ...(knowledgeBase ? { knowledgeBase } : {}),
       ...(skills ? { skills } : {}),
       ...nativeMemory,
+      ...(this.squadLeader?.(current) ? { nativeSubagents: 'off' as const } : {}),
       ...(provider ? { provider } : {}),
       ...(account?.env ? { account: { id: account.id, env: account.env } } : {})
     }
@@ -2148,7 +2935,11 @@ export class ConversationService {
     this.preparing.add(stage.id)
     try {
       if (!locked && this.mcp) await this.previewDirectory(id)
-      let env = command.env ?? {}
+      // The daemon outlives core, so it keeps the PATH of its own start, while the CLI was found
+      // on core's: a script's `#!/usr/bin/env node` would look its interpreter up on the former.
+      // Not on Windows, which has no shebang and whose Path a PATH beside it would only shadow.
+      const corePath: Record<string, string> = process.platform !== 'win32' && process.env.PATH ? { PATH: process.env.PATH } : {}
+      let env: Record<string, string> = { ...corePath, ...command.env }
       let unsetEnv = [...(command.unsetEnv ?? [])]
       if (launch) {
         const prepared = recovery && recoveryFailure
@@ -2159,7 +2950,11 @@ export class ConversationService {
         if (prepared.env) env = { ...env, ...prepared.env }
         if (prepared.unsetEnv?.length) unsetEnv = [...new Set([...unsetEnv, ...prepared.unsetEnv])]
       }
+      // Read before the process does: a change in between only starts it once more than needed.
+      const signedInAs = stage.account && !stage.route ? await this.accounts?.signInOwner?.(agent, stage.account) : null
+      if (signedInAs) this.stageSignIns.set(stage.id, signedInAs)
       await refreshActiveAgentProxy()
+      const proxyKey = getActiveAgentProxy()?.systemProxyKey(agent, env)
       const proxy = applyActiveAgentProxy(agent, env, unsetEnv, Boolean(locked))
       env = proxy.env
       unsetEnv = proxy.unsetEnv
@@ -2172,14 +2967,25 @@ export class ConversationService {
       }
       // Locked down, it gets none of the daemon's own environment either (the user's keys and tokens).
       const spawned = await agentCliAccess.use(agent, () => {
+        // A key rotation that could not stop this start's process yet refuses it here, where nothing has spawned
+        // on the key it has already resolved, rather than leaving it to come up on that key.
+        const refused = this.launching.get(id)?.cancel
+        if (refused) throw refused
         beforeStart?.()
         this.store.markLaunchPending(stage.id, Date.now())
         attempt.spawnedAt = Date.now()
         return this.daemon.request(locked ? 'spawnPipeClean' : 'spawnPipe', { agent, command: command.command, args: command.args, cwd: current.workspacePath, env: { ...env, [PROCESS_OWNER_ENV]: processOwner({ kind: 'conversation', id, stageId: stage.id }) }, ...(unsetEnv.length ? { unsetEnv } : {}) })
       })
       sessionId = spawned.sessionId
-      this.launches.set(sessionId, { ...launched, at: Date.now() })
+      this.launches.set(sessionId, { ...launched, at: Date.now(), proxyKey })
       this.preparing.delete(stage.id)
+      // A rotation that landed while this was spawning: the process exists now, so it is stopped on the
+      // key it came up with, and the start refuses rather than opening on it.
+      const refused = this.launching.get(id)?.cancel
+      if (refused) {
+        await this.daemon.request('kill', { sessionId, force: true }).catch(() => {})
+        throw refused
+      }
     } catch (error) {
       this.recordStartFailure(id, agent, error, attempt, null)
       // What the launch wrote goes, unless the daemon may have started the process all the same
@@ -2196,6 +3002,7 @@ export class ConversationService {
     const pending = this.launching.get(id)
     const opening: OpeningChat = { sessionId, stop: null, abort: new AbortController() }
     let retry: Rejection | undefined
+    let retryDelayMs: number | undefined
     let checkingReady = false
     try {
       this.store.attachStage(stage.id, sessionId)
@@ -2206,7 +3013,7 @@ export class ConversationService {
           text: JSON.stringify({ event: `${agent}-lifecycle`, phase: 'process-spawned', sessionId })
         }])
       }
-      const opened = this.chatStage(current, stage, forkAt, knowledgeBase, userMcp)
+      const opened = this.chatStage(current, stage, forkAt, knowledgeBase, userMcp, skills, effectiveDefault)
       if (pending) pending.opening = opening
       try {
         await this.chats.open(opened, sessionId, 0, true)
@@ -2222,8 +3029,11 @@ export class ConversationService {
       }
       if (pending) pending.opening = null
       const retired = this.rememberedOnProvider(this.store.chatOptions(id)[agent], opened.options.providerModels, adapterOf(agent))
-      if (retired.dropped) this.chats.updateNotice(opened, { dir: 'note', at: Date.now(), level: 'info', id: `provider-model:${stage.id}`, text: `服务商不再提供上次用的模型 ${retired.dropped}，这次改用它的默认模型 ${retired.instead ?? ''}`.trim() })
+      if (retired.dropped) this.chats.updateNotice(opened, { dir: 'note', at: Date.now(), level: 'info', id: `provider-model:${stage.id}`, text: `模型服务商不再提供上次用的模型 ${retired.dropped}，这次改用它的默认模型 ${retired.instead ?? ''}`.trim() })
+      if (retiredMode) this.chats.updateNotice(opened, { dir: 'note', at: Date.now(), level: 'warning',
+        text: '旧的「自动」权限已停用。当前使用 workspace-write，请在权限菜单确认或重新选择。' })
       if (recoveryFailure && recovery) this.chats.updateNotice(opened, { dir: 'note', at: Date.now(), level: 'info', text: recovery.notice })
+      if (skillsNotice) this.chats.updateNotice(opened, { dir: 'note', at: Date.now(), level: 'warning', id: `skills:${stage.id}`, text: skillsNotice })
       this.store.markLaunchPending(stage.id, null)
       if (handoff && !handoff.deferred) {
         const message = handoffMessage(handoff.path, handoff.note)
@@ -2234,24 +3044,31 @@ export class ConversationService {
       const snapshot = this.chats.startSnapshot(error, sessionId)
       if (current.autoInvestigationId && handoff?.ref && this.sourceDeliveryReceipt(id, handoff.ref, 'uncertain')) throw error
       const retryFailure = checkingReady && !recoveryFailure && recovery && error instanceof Rejection && error.reason === recovery.reason ? error : undefined
+      const startRetryDelays = !checkingReady && !retryFailure && error instanceof Rejection ? launch?.startRetry?.delaysMs(agentLaunch, error) : undefined
+      const startRetryDelayMs = startRetryDelays && startAttempt < startRetryDelays.length ? startRetryDelays[startAttempt] : undefined
       try {
         this.store.markLaunchPending(stage.id, Date.now())
       } finally {
         this.chats.forget(sessionId, stage.id)
-        // The daemon acknowledges a kill before the process exits. Wait for the exit before starting a replacement.
-        if (retryFailure) await this.stopAgent(sessionId).catch((failure: unknown) => this.failedLaunchRecovery(id, failure))
+        // The daemon acknowledges a kill before the process exits. Wait for the exit before starting a
+        // replacement, which start() does too for a session that is gone.
+        const sessionLost = error instanceof Rejection && error.reason === 'chat-session-lost'
+        if (retryFailure || startRetryDelayMs !== undefined || sessionLost) await this.stopAgent(sessionId).catch((failure: unknown) => this.failedLaunchRecovery(id, failure))
         await this.stopFailedLaunch(stage, sessionId).catch((failure: unknown) => this.failedLaunchRecovery(id, failure))
       }
       if (opening.stop && await opening.stop.then(() => true, () => false)) throw new Rejection('chat-start-cancelled', '智能体启动已取消')
       this.recordStartFailure(id, agent, error, attempt, snapshot)
-      if (!retryFailure || this.store.stage(stage.id) || this.store.pendingLaunch(id) || this.store.get(id)?.sessionId) throw error
+      if ((!retryFailure && startRetryDelayMs === undefined) || this.store.stage(stage.id) || this.store.pendingLaunch(id) || this.store.get(id)?.sessionId) throw error
       retry = retryFailure
+      retryDelayMs = startRetryDelayMs
     } finally {
       if (pending) pending.opening = null
     }
-    if (retry) {
-      const replacement = this.store.startStage(id, agent, stage.providerSessionId, stage.receivedSequence, randomUUID(), stage.planOnly, stage.route, stage.account, stage.backend, stage.workspacePath)
-      return this.startChat(current, replacement, resume, handoff, readable, forkAt, provider, account, beforeStart, retry)
+    if (retry || retryDelayMs !== undefined) {
+      if (pending?.cancel) throw pending.cancel
+      if (retryDelayMs !== undefined) await this.waitForStartRetry(id, retryDelayMs)
+      const replacement = this.store.startStage(id, agent, stage.providerSessionId, stage.receivedSequence, randomUUID(), stage.planOnly, stage.route, stage.account, stage.backend, stage.workspacePath, stage.isolatedHistory)
+      return this.startChat(current, replacement, resume, handoff, readable, forkAt, provider, account, beforeStart, retry, startAttempt + 1)
     }
     // Only move queued messages after startup can no longer delete the new stage on rollback.
     const previous = this.store.stages(id).filter((candidate) => candidate.id !== stage.id).at(-1)
@@ -2259,6 +3076,25 @@ export class ConversationService {
     this.startReports.clear(id)
     // Announced again now that the agent can take a message: clients learn it is idle.
     return this.changed(this.store.touch(id))
+  }
+
+  private async waitForStartRetry(id: string, delayMs: number): Promise<void> {
+    const pending = this.launching.get(id)
+    if (pending?.cancel) throw pending.cancel
+    if (delayMs <= 0) return
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>
+      const cancel = () => {
+        clearTimeout(timer)
+        if (pending) pending.cancelRetry = undefined
+        reject(pending?.cancel ?? new Rejection('chat-start-cancelled', '智能体启动已取消'))
+      }
+      if (pending) pending.cancelRetry = cancel
+      timer = setTimeout(() => {
+        if (pending && pending.cancelRetry === cancel) pending.cancelRetry = undefined
+        resolve()
+      }, delayMs)
+    })
   }
 
   private recordStartFailure(id: string, agent: AgentKind, error: unknown, attempt: StartAttempt, snapshot: ChatStartSnapshot | null): void {
@@ -2388,15 +3224,18 @@ export class ConversationService {
   }
 
   // forkAt: only while the stage is being opened as a fork; a stage taken back later resumes the
-  // session the fork made, which the stage then holds. knowledgeBase and userMcp: only at a start,
-  // as its process was given them; a stage taken back keeps what its process started with.
+  // session the fork made, which the stage then holds. knowledgeBase, userMcp and skills: only at
+  // a start, as its process was given them; a stage taken back keeps what its process started with.
   // memory: the note its agent's saved notes make, by default the one its process was started with.
+  // agent: the one starting. In a handoff the conversation still names the one before it, whose
+  // tools it may not have.
   private roleInstructions(
-    conversation: Conversation,
+    from: Conversation,
     agent: AgentKind,
-    memory: string | null = this.agentMemory?.given(conversation.id) ?? null,
+    memory: string | null = this.agentMemory?.given(from.id) ?? null,
     stageId: string | null = null
   ): string {
+    const conversation = from.agent === agent ? from : { ...from, agent }
     const profile = conversation.profile
     // By the name its model sees them under, which for some agents is no longer the tool's own.
     const tool = (name: string) => adapterOf(agent).mcpToolName?.(name) ?? name
@@ -2408,30 +3247,43 @@ export class ConversationService {
     if (conversation.channel && !isLocked(conversation)) {
       notes.push(openChannelNote(conversation.channel, this.channelTools?.instructions?.(conversation.id), this.channelTools?.tools(conversation.id).includes('task_create'), delegates))
     }
-    // One of an agent that only reads, as its own: told so, as no mode holds it to reading.
-    if (conversation.readOnlyByInstruction && conversation.profile?.capability === 'readOnly' && ownEntry(conversation)) notes.push(READ_ONLY_NOTE)
+    // One of an agent that only reads, or one a plugin opened to only read, as its own: told so, as
+    // no mode holds it to reading.
+    if (conversation.readOnlyByInstruction && (conversation.profile?.capability === 'readOnly' || conversation.plugin) && ownEntry(conversation)) notes.push(READ_ONLY_NOTE)
     const coordination = this.coordination(conversation, agent)
     if (coordination) notes.push(coordination)
     if (delegates) {
       notes.push(agentCallsNote(tool, this.agentMemory ? MEMORY_NOTE_TOOL : null))
       notes.push(callerQuestionsNote(tool))
-      notes.push(teamCallsNote(tool))
-      notes.push(handedOutNote(tool, this.handsOutTasks))
+      const out = this.handsOutTo()
+      notes.push(out.teams ? teamCallsNote(tool) : TEAMS_OFF_NOTE)
+      notes.push(handedOutNote(tool, out))
     }
-    if (conversation.agentCallId || (conversation.taskId && this.handedOutTask?.(conversation))) notes.push(askCallerNote(tool))
+    if (agentDescriptor(agent).capabilities.antumiMcp !== false && (conversation.agentCallId || (conversation.taskId && this.handedOutTask?.(conversation)))) notes.push(askCallerNote(tool))
+    if (this.asksUser(conversation)) {
+      notes.push(askUserNote(tool))
+      const kinds = this.userQuestions?.proposalKinds() ?? []
+      if (kinds.length) notes.push(proposeNote(tool, kinds))
+    }
+    if (!this.toolsOff.includes('wakes') && this.booksWakes(conversation)) notes.push(wakeNote(tool, agentDescriptor(agent).capabilities.backgroundWake))
     if (memory) notes.push(memory)
     return notes.filter(Boolean).join('\n\n')
   }
 
   private delegatesFrom(conversation: Conversation): boolean {
-    return !this.automaticInvestigation?.owns(conversation.id) && Boolean(this.delegationAvailable?.(conversation.id)) && !conversation.parentConversationId && !conversation.discussionId && !conversation.squadRunId && (!conversation.routineId || this.delegatesUnattended(conversation)) && !isHelper(conversation)
+    return !this.automaticInvestigation?.owns(conversation.id) && Boolean(this.delegationAvailable?.(conversation.id, conversation.agent)) && !conversation.parentConversationId && !conversation.discussionId && !conversation.squadRunId && (!conversation.routineId || this.delegatesUnattended(conversation)) && !isHelper(conversation)
   }
 
   // What a conversation of an agent that only coordinates is told of it; null for any other.
   private coordination(conversation: Conversation, agent: AgentKind): string | null {
     if (!coordinating(conversation)) return null
     const tool = (name: string) => adapterOf(agent).mcpToolName?.(name) ?? name
-    return coordinatorNote(tool, { delegates: this.delegatesFrom(conversation), tasks: this.handsOutTasks })
+    return coordinatorNote(tool, { delegates: this.delegatesFrom(conversation), ...this.handsOutTo() })
+  }
+
+  // What a conversation that may delegate hands work to beside agents.
+  private handsOutTo(): { teams: boolean; tasks: boolean } {
+    return { teams: !this.toolsOff.includes('squadCalls'), tasks: this.handsOutTasks && !this.toolsOff.includes('taskCalls') }
   }
 
   // Whether a run of its agent nobody watches may delegate, as the user has the agent now (canDelegate).
@@ -2446,40 +3298,63 @@ export class ConversationService {
     return Boolean(isLocked(conversation) || conversation.profile || conversation.squadRunId || this.squadLeader?.(conversation))
   }
 
-  private chatStage(conversation: Conversation, stage: ConversationStage, forkAt: string | null = null, knowledgeBase?: KnowledgeBase, userMcp: readonly AgentMcpServer[] = []): ChatStage {
+  private chatStage(conversation: Conversation, stage: ConversationStage, forkAt: string | null = null, knowledgeBase?: KnowledgeBase, userMcp: readonly AgentMcpServer[] = [], skills: { dir: string } | null = null, launchDefault?: AgentDefaultModel | null): ChatStage {
     const chosen = this.store.chatOptions(conversation.id)
     // Locked down for an asker: the channel it answers, whose tools and prompt it runs with.
     const locked = isLocked(conversation) ? conversation.channel : null
     const mcp = locked ? this.channelTools?.mcp(conversation.id) : this.mcp?.(conversation.id)
     let permissionMode = isHelper(conversation) && chosen.permissionMode && !helperAllowsMode(chosen.permissionMode) ? 'ask' : chosen.permissionMode
     const adapter = adapterOf(stage.agent)
+    if (permissionMode) permissionMode = restorePermissionMode(stage.agent, permissionMode)
     const { fallbackMode, launch, providerModels } = adapter
     // A member read-only by its instructions runs as its caller does, bypass included.
     const fenced = hasReadOnlyFence(conversation)
-    const allowBypass = !stage.planOnly && !fenced && (chosen.allowBypass ?? false)
+    const protectedReferences = agentDescriptor(stage.agent).bypassWithReferences === false &&
+      Boolean(conversation.discussionId || conversation.referencePaths?.length || knowledgeBase?.write === false)
+    const allowBypass = !locked && !stage.planOnly && !fenced && !protectedReferences && (chosen.allowBypass ?? false)
     const permissionModes = adapter.permissionModesFor?.(stage.backend, Boolean(stage.route)) ?? adapter.permissionModes
+    const descriptor = agentDescriptor(stage.agent)
+    const nativeAuto = permissionMode === 'auto' && descriptor.runtimeAutoMode
+    if ((permissionMode === agentBypassMode(stage.agent) || nativeAuto) &&
+        (protectedReferences || (descriptor.bypassMode && !allowBypass))) {
+      permissionMode = unattendedPermission(stage.agent, 'acceptEdits', permissionModes) ?? fallbackMode ?? 'ask'
+    }
     const restartModes: readonly string[] = adapter.restartForModes?.(stage.backend) ?? []
     if (!allowBypass && permissionMode === 'bypass' && restartModes.includes('bypass')) permissionMode = fallbackMode ?? 'ask'
     if (fallbackMode && (!permissionMode || !permissionModes.includes(permissionMode))) permissionMode = fallbackMode
-    const onProvider = stage.route ? providerModels?.(stage.route) ?? [] : undefined
-    const remembered = this.rememberedOnProvider(chosen[stage.agent], onProvider, adapter)
+    const onProvider = stage.route ? providerModels?.({
+      providerId: stage.route.providerId, models: stage.route.models, defaultModel: stage.route.defaultModel,
+      endpoint: { wire: stage.route.wire, baseUrl: stage.route.baseUrl }
+    }) ?? [] : undefined
+    const defaultChoice = stage.route ? undefined : launchDefault === undefined ? this.agentDefaultModels[stage.agent] : launchDefault ?? undefined
+    const picked = chosen[stage.agent]
+    const stageChoice = picked?.model
+      ? picked
+      : defaultChoice
+        ? { ...picked, model: defaultChoice.model, ...(picked?.effort ? { effort: picked.effort } : defaultChoice.effort ? { effort: defaultChoice.effort } : {}) }
+        : picked
+    const remembered = this.rememberedOnProvider(stageChoice, onProvider, adapter)
     // Auto only where the model on this route takes it (a run nobody watches chose it by the
     // agent's own catalog, not knowing the route): the next mode such a run would take instead.
-    if (permissionMode === 'auto' && onProvider) {
+    if (permissionMode === 'auto' && onProvider && !nativeAuto) {
       const offered = startModes(stage.agent, onProvider.find((each) => remembered.preferred.model ? each.id === remembered.preferred.model : each.isDefault), stage.backend, true)
       if (!offered.includes('auto')) permissionMode = unattendedPermission(stage.agent, 'acceptEdits', offered) ?? fallbackMode ?? 'ask'
     }
+    const accountHome = !stage.route && stage.account ? this.accounts?.home?.(stage.agent, stage.account) : undefined
     return {
       conversationId: conversation.id,
       stageId: stage.id,
       agent: stage.agent,
       ended: stage.endedAt != null,
       cutAt: stage.rewoundAt ?? null,
+      ...(accountHome ? { accountHome } : {}),
+      ...(stage.route ? { route: { providerId: stage.route.providerId, baseUrl: stage.route.baseUrl } } : {}),
       options: {
         ...(stage.backend ? { backend: stage.backend } : {}),
         ...(locked ? { lockdown: true } : {}),
         ...(this.withoutNativeMemory(conversation) ? { nativeMemory: 'off' as const } : {}),
-        instructions: locked ? channelPrompt(conversation.profile, this.channelTools?.instructions?.(conversation.id), channelPlatform(locked.platform).features.tasks !== false) : this.roleInstructions(conversation, stage.agent, undefined, stage.id),
+        // Replaying a finished stage never sends startup instructions.
+        instructions: stage.endedAt != null ? undefined : locked ? channelPrompt(conversation.profile, this.channelTools?.instructions?.(conversation.id), channelPlatform(locked.platform).features.tasks !== false) : this.roleInstructions(conversation, stage.agent, undefined, stage.id),
         cwd: stage.workspacePath ?? conversation.workspacePath,
         ...(mcp ? { mcp: launch ? launch.mcp(mcp, this.agentStage(conversation.id, stage)) : mcp } : {}),
         extraDirs: [
@@ -2493,12 +3368,14 @@ export class ConversationService {
         planOnly: Boolean(stage.planOnly),
         readOnly: !stage.planOnly && fenced,
         allowBypass,
-        promptSuggestions: this.promptSuggestions,
+        promptSuggestions: this.promptSuggestions[stage.agent] ?? false,
+        ...(this.beforeTool?.size && stage.endedAt == null ? { watchedTools: this.beforeTool.kinds(conversation) } : {}),
         preferred: { permissionMode, ...remembered.preferred },
         keepImage: (data) => this.keepImage(data),
         todos: this.userTodos && !conversation.discussionId && !conversation.parentConversationId && !locked,
         ...(knowledgeBase ? { knowledgeBase } : {}),
         ...(userMcp.length ? { userMcp } : {}),
+        ...(skills ? { skills } : {}),
         ...(onProvider ? { providerModels: onProvider } : {})
       }
     }
@@ -2508,18 +3385,21 @@ export class ConversationService {
   // the provider no longer serves is dropped, so the stage starts on its default model rather than
   // fail, and its effort goes too unless that model takes it. Never another provider's or the
   // agent's own account: the stage stays on its provider's models.
-  private rememberedOnProvider(remembered: { model?: string; effort?: string } | undefined, offered: readonly ChatModel[] | undefined, adapter?: AgentAdapter): { preferred: { model?: string; effort?: string }; dropped: string | null; instead: string | null } {
+  private rememberedOnProvider(remembered: { model?: string; effort?: string; serviceTier?: string } | undefined, offered: readonly ChatModel[] | undefined, adapter?: AgentAdapter): { preferred: { model?: string; effort?: string; serviceTier?: string }; dropped: string | null; instead: string | null } {
     const preferred = remembered ?? {}
-    if (!offered || !preferred.model) return { preferred, dropped: null, instead: null }
-    const matched = offered.find((model) => model.id === preferred.model) ?? adapter?.matchProviderModel?.(preferred.model, offered)
-    if (matched) return { preferred: matched.id === preferred.model ? preferred : { ...preferred, model: matched.id }, dropped: null, instead: null }
+    if (!offered) return { preferred, dropped: null, instead: null }
+    const selected = offered.find((model) => preferred.model ? model.id === preferred.model : model.isDefault)
+    const serviceTier = keptServiceTier(selected, preferred.serviceTier)
+    if (!preferred.model) return { preferred: { ...preferred, serviceTier }, dropped: null, instead: null }
+    const matched = selected ?? adapter?.matchProviderModel?.(preferred.model, offered)
+    if (matched) return { preferred: { ...preferred, model: matched.id, serviceTier }, dropped: null, instead: null }
     const fallback = offered.find((model) => model.isDefault) ?? offered[0]
     const effort = preferred.effort && fallback?.efforts.includes(preferred.effort) ? { effort: preferred.effort } : {}
     return { preferred: effort, dropped: preferred.model, instead: fallback ? fallback.label : null }
   }
 
   private agentStage(conversationId: string, stage: ConversationStage): AgentStage {
-    return { sessionsRoot: this.sessionsRoot, conversationId, stageId: stage.id, planOnly: Boolean(stage.planOnly || this.get(conversationId).workspaceReadOnly) }
+    return { sessionsRoot: this.sessionsRoot, conversationId, stageId: stage.id, planOnly: Boolean(stage.planOnly || workspaceReadOnlyFor(this.get(conversationId))) }
   }
 
   // Remembered for the conversation's next start once the stage took it: a model or effort here,
@@ -2527,6 +3407,24 @@ export class ConversationService {
   // remembered, from what the last chat stage offered.
   // squadMember: a team member's mode, switched by the user for the rest of its run (SquadService.setMemberMode).
   async setOption(id: string, option: ChatOption, value: string, squadMember = false): Promise<void> {
+    await this.applyOption(id, option, value, squadMember)
+    if (option === 'permissionMode') await this.liftPluginReadOnly(id, value)
+  }
+
+  // The user chose a mode in a conversation a plugin opened to only read: their word outranks the
+  // plugin's, so it reads only no longer. Its agent was told to at its start, so one sitting idle is
+  // stopped and starts again without that; a busy one hears no more of it from its next start.
+  private async liftPluginReadOnly(id: string, mode: string): Promise<void> {
+    const conversation = this.store.get(id)
+    if (!conversation?.plugin || !conversation.workspaceReadOnly || !conversation.readOnlyByInstruction || conversation.taskId || conversation.profile?.capability === 'readOnly') return
+    const { agent } = conversation
+    if (agentSupportsReadOnly(agent) && restorePermissionMode(agent, mode) === agentDescriptor(agent).readOnlyMode) return
+    this.store.setWorkspaceReadOnly(id, false)
+    if (this.chats.activity(id) === 'idle' && !this.launching.has(id)) await this.stop(id)
+    this.changed(this.get(id))
+  }
+
+  private async applyOption(id: string, option: ChatOption, value: string, squadMember = false): Promise<void> {
     if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
     const conversation = this.get(id)
     const memberMode = squadMember && option === 'permissionMode' && Boolean(conversation.squadRunId)
@@ -2541,6 +3439,9 @@ export class ConversationService {
     }
     if (isHelper(conversation) && option === 'permissionMode' && !helperAllowsMode(value)) throw new Rejection('chat-option-invalid', '小助手不能只做规划')
     const { agent } = conversation
+    if (option === 'serviceTier' && !agentDescriptor(agent).capabilities.serviceTiers) {
+      throw noServiceTier(agent)
+    }
     if (isHelper(conversation) && this.chats.activity(id) === null && this.store.stages(id).length === 0) {
       if (option === 'permissionMode') {
         await this.validateStartOptions(conversation.agent, { permissionMode: value })
@@ -2549,14 +3450,28 @@ export class ConversationService {
         return
       }
       const chosen = this.store.chatOptions(id)[conversation.agent] ?? {}
-      const choice = option === 'model' ? { model: value } : { ...chosen, effort: value }
-      await this.validateStartOptions(conversation.agent, choice, this.catalogProvider(conversation, conversation.agent))
+      const providerId = this.catalogProvider(conversation, agent)
+      const choice = option === 'model' ? { model: value }
+        : option === 'serviceTier' && providerId && value === 'inherit' ? { ...chosen, serviceTier: undefined }
+        : { ...chosen, [option]: value }
+      await this.validateStartOptions(conversation.agent, choice, providerId, this.keptAccount(id, agent))
       this.store.setChatOptions(id, { [conversation.agent]: choice })
       this.changed(this.get(id))
       return
     }
+    if (option === 'permissionMode') value = restorePermissionMode(agent, value)
     if (this.chats.activity(id) === null) {
       await this.chooseForNextStart(conversation, option, value)
+      return
+    }
+    // A stage takes only the provider's models of its start: one saved since runs from the next
+    // start, which goes on with the conversation; one removed since is not the provider's to serve.
+    const onProvider = option === 'model' ? await this.providerFit(conversation, value) : null
+    if (onProvider === 'removed') throw new Rejection('chat-option-invalid', `the provider no longer lists model ${value}`)
+    if (onProvider === 'restart') {
+      if (this.launching.has(id) || !this.agentIdle(id) || this.awaitingMessage(id)) throw new Rejection('chat-busy', '请等这一轮和后台任务结束后再换到这个模型')
+      await this.stop(id)
+      await this.chooseForNextStart(this.get(id), option, value)
       return
     }
     if (option === 'permissionMode') {
@@ -2620,7 +3535,24 @@ export class ConversationService {
       return
     }
     const chosen = this.store.chatOptions(id)
-    this.store.setChatOptions(id, { [agent]: { ...chosen[agent], [option]: value } })
+    const current = chosen[agent] ?? {}
+    // The driver drops a tier the new model lacks; so does what is kept for the next start.
+    const stage = option === 'model' && current.serviceTier ? this.store.activeStage(id) : null
+    const state = stage ? this.chats.items(this.chatStage(conversation, stage)).findLast((item) => item.kind === 'state') : null
+    const serviceTier = option === 'serviceTier' ? (value === 'inherit' ? undefined : value)
+      : state?.kind === 'state' ? keptServiceTier(state.models.find((each) => each.id === value), current.serviceTier) : current.serviceTier
+    this.store.setChatOptions(id, { [agent]: { ...current, [option]: value, serviceTier } })
+  }
+
+  // The leader's next start must not depend on the spent model acknowledging a live switch.
+  async followSquadLeaderModel(id: string, agent: AgentKind, choice: ModelChoice): Promise<void> {
+    const leader = this.get(id)
+    if (leader.starting || leader.chat?.request || (leader.sessionId && (!this.agentIdle(id) || this.awaitingMessage(id)))) {
+      throw new Rejection('chat-busy', '请等队长当前工作结束或先停止团队')
+    }
+    if (leader.sessionId) await this.stop(id)
+    this.pickModel(id, agent, choice)
+    this.changed(this.get(id))
   }
 
   // A member or the leader follows its run's mode when the user switches it: at once if its agent runs, else
@@ -2630,49 +3562,93 @@ export class ConversationService {
     // A member, or the leader: its task's conversation, read-only by its brief.
     const leads = Boolean(conversation.taskId && conversation.readOnlyByInstruction)
     if (!(conversation.squadRunId || leads) || (conversation.workspaceReadOnly && !conversation.readOnlyByInstruction)) throw new Rejection('squad-managed')
+    await this.followMode(id, mode, allowBypass)
+  }
+
+  // A delegated member on its caller's mode follows it as the user switches the caller's
+  // (AgentProfileService.followCaller), as a squad member does its run's. One fenced in its agent's
+  // read-only mode never does, nor is either the user's to call on the member itself (see setOption).
+  async followCallerMode(id: string, mode: string, allowBypass = false): Promise<void> {
+    const conversation = this.get(id)
+    if (!conversation.agentCallId || hasReadOnlyFence(conversation)) throw new Rejection('profile-managed')
+    await this.followMode(id, mode, allowBypass)
+  }
+
+  private async followMode(id: string, mode: string, allowBypass: boolean): Promise<void> {
     if (allowBypass) this.store.setChatOptions(id, { allowBypass: true })
     if (this.chats.activity(id) !== null) await this.chats.setOption(id, 'permissionMode', mode)
     this.store.setChatOptions(id, { permissionMode: mode })
     this.changed(this.get(id))
   }
 
+  // On a provider, how the running stage's models (as the provider listed them when it started)
+  // compare with the provider's as saved now: a model added since needs a new start, one removed
+  // since is refused. Null where the stage can take it as is.
+  private async providerFit(conversation: Conversation, model: string): Promise<'restart' | 'removed' | null> {
+    const stage = this.store.activeStage(conversation.id)
+    const providerId = this.catalogProvider(conversation, conversation.agent)
+    if (!stage?.route || stage.agent !== conversation.agent || providerId === undefined || stage.route.providerId !== providerId || conversation.providerChangePending) return null
+    const state = this.chats.items(this.chatStage(conversation, stage)).findLast((item) => item.kind === 'state')
+    if (state?.kind !== 'state') return null
+    const catalog = await this.chatCatalog(conversation.agent, providerId)
+    if (!catalog?.models.length) return null
+    const listed = catalog.models.some((each) => each.id === model)
+    const started = state.models.some((each) => each.id === model)
+    return listed && !started ? 'restart' : started && !listed ? 'removed' : null
+  }
+
   private async chooseForNextStart(conversation: Conversation, option: ChatOption, value: string): Promise<void> {
     const { id, agent } = conversation
     const stage = this.store.stages(id).at(-1)
-    const state = stage?.agent === agent
+    const providerId = this.catalogProvider(conversation, agent)
+    const account = providerId === undefined ? (this.keptAccount(id, agent) ?? this.catalogAccount(agent)) : undefined
+    const state = stage?.agent === agent && (account === undefined || stage.account === account)
       ? this.chats.items(this.chatStage(conversation, stage)).findLast((item) => item.kind === 'state')
       : undefined
-    // Imported transcripts have messages but no model catalog until their first resume.
-    const models = state?.models.length ? state.models : (await this.chatCatalog(agent, this.catalogProvider(conversation, agent)))?.models ?? []
-    const latest = this.get(id)
-    if (latest.agent !== agent || latest.sessionId !== conversation.sessionId || this.store.stages(id).at(-1)?.id !== stage?.id) return this.setOption(id, option, value)
     const adapter = adapterOf(agent)
-    const onProvider = this.catalogProvider(conversation, agent) !== undefined
+    // Imported transcripts have messages but no model catalog until their first resume. A stage
+    // that reports levels only for the model it ran cannot offer the next start another model.
+    // On a provider the next start runs on its models as saved now, not as the stage started.
+    const catalog = state?.models.length && !agentDescriptor(agent).partialStageCatalog && providerId === undefined
+      ? null
+      : await this.chatCatalog(agent, providerId, false, account)
+    const models = catalog?.models.length ? catalog.models : state?.models ?? []
+    const latest = this.get(id)
+    if (latest.agent !== agent || latest.sessionId !== conversation.sessionId || this.store.stages(id).at(-1)?.id !== stage?.id || this.catalogProvider(latest, agent) !== providerId ||
+      (providerId === undefined && account !== (this.keptAccount(id, agent) ?? this.catalogAccount(agent)))) return this.setOption(id, option, value)
+    const onProvider = providerId !== undefined
     const backend = stage?.agent === agent
       ? (stage.backend ?? agentDescriptor(agent).legacyBackend ?? null)
       : ((await adapter.resolveBackend?.(onProvider)) ?? null)
     const backendModes: readonly string[] | undefined = onProvider && agentDescriptor(agent).providerModes
       ? agentDescriptor(agent).providerModes
       : backend ? agentDescriptor(agent).backendModes?.[backend] : undefined
-    const permissionModes = !backendModes && state?.permissionModes.length
-      ? state.permissionModes
-      : conversation.planOnly ? ['plan'] : startModes(agent, models.find((each) => each.isDefault), backend, onProvider)
-    const canBypass = backendModes ? backendModes.includes('bypass') : agentDescriptor(agent).capabilities.bypass
     const chosen = this.store.chatOptions(id)
     const current = chosen[agent] ?? {}
     const model = (name: string | null | undefined) => models.find((each) => each.id === name)
+    const effectiveCatalog = catalog?.models.length ? catalog : state?.models.length ? { models: state.models, source: 'stage' as const, complete: false } : null
+    const effectiveModel = current.model ?? state?.model ? model(current.model ?? state?.model) : this.catalogModel(agent, effectiveCatalog, null, onProvider)
+    const permissionModes = !backendModes && state?.permissionModes.length
+      ? state.permissionModes
+      : conversation.planOnly ? ['plan'] : startModes(agent, effectiveModel, backend, onProvider)
+    const bypass = agentBypassMode(agent)
+    const canBypass = backendModes ? backendModes.includes(bypass) : agentDescriptor(agent).capabilities.bypass
     if (option === 'permissionMode') {
       // Bypass is for the start to allow, which asks the user's setting again.
-      if ((value !== 'bypass' || !canBypass) && !permissionModes.includes(value)) throw new Rejection('chat-option-invalid', `${agent} offers no permission mode ${value}`)
+      if ((value !== bypass || !canBypass || agentDescriptor(agent).bypassMode) && !permissionModes.includes(value)) throw new Rejection('chat-option-invalid', `${agent} offers no permission mode ${value}`)
       this.store.setChatOptions(id, { permissionMode: value })
     } else if (option === 'model') {
       const picked = model(value)
       if (!picked) throw new Rejection('chat-option-invalid', `${agent} lists no model ${value}`)
-      // An effort the new model does not take would stop it from starting.
+      // An effort or a speed tier the new model does not take would stop it from starting.
       const effort = current.effort && picked.efforts.includes(current.effort) ? current.effort : undefined
-      this.store.setChatOptions(id, { [agent]: { ...current, model: value, effort } })
+      this.store.setChatOptions(id, { [agent]: { ...current, model: value, effort, serviceTier: keptServiceTier(picked, current.serviceTier) } })
+    } else if (option === 'serviceTier') {
+      const inherit = onProvider && value === 'inherit' && effectiveModel?.serviceTiers
+      if (!inherit && !offersServiceTier(effectiveModel, value)) throw new Rejection('chat-option-invalid', `the model offers no speed tier ${value}`)
+      this.store.setChatOptions(id, { [agent]: { ...current, serviceTier: inherit ? undefined : value } })
     } else {
-      if (!model(current.model ?? state?.model ?? models.find((each) => each.isDefault)?.id)?.efforts.includes(value)) throw new Rejection('chat-option-invalid', `the model takes no effort ${value}`)
+      if (!effectiveModel?.efforts.includes(value)) throw new Rejection('chat-option-invalid', `the model takes no effort ${value}`)
       this.store.setChatOptions(id, { [agent]: { ...current, effort: value } })
     }
     this.changed(conversation)
@@ -2685,12 +3661,12 @@ export class ConversationService {
     return this.keptAccount(id, agent) ?? this.accounts?.activeOf(agent) ?? DEFAULT_ACCOUNT
   }
 
-  private keptAccount(id: string, agent: AgentKind): string | undefined {
-    const account = this.store.chatOptions(id)[agent]?.account
+  private keptAccount(id: string, agent: AgentKind, chosen = this.store.chatOptions(id)): string | undefined {
+    const account = chosen[agent]?.account
     return account && this.accounts?.exists(agent, account) ? account : undefined
   }
 
-  private requireAccount(agent: AgentKind, account: string, modelProvider: string | null): void {
+  requireAccount(agent: AgentKind, account: string, modelProvider: string | null): void {
     if (modelProvider) throw new Rejection('account-on-provider', '使用模型服务商的会话不用 Agent 账号')
     if (!this.accounts?.exists(agent, account)) throw new Rejection('account-unknown', '没有这个账号')
   }
@@ -2724,9 +3700,12 @@ export class ConversationService {
     if ((current.modelProvider ?? null) === modelProvider) return current
     const busy = () => {
       const latest = this.writable(id)
-      return this.configurationChanges.has(id) || this.launching.has(id) || this.retiring.has(id) || Boolean(latest.sessionId && !this.chats.idle(id))
+      return this.configurationChanges.has(id) || this.launching.has(id) || this.retiring.has(id)
+        // A launch on the way up has no session yet, but its agent will come with the key it started on.
+        || this.store.pendingLaunch(id) !== null
+        || Boolean(latest.sessionId && !this.chats.idle(id))
     }
-    if (busy()) throw new Rejection('chat-busy', '请在回合和后台任务结束后切换服务商')
+    if (busy()) throw new Rejection('chat-busy', '请在回合、后台任务或启动结束后切换模型服务商')
     this.pickedProvider(current.agent, modelProvider)
     await this.validateStartOptions(current.agent, {}, modelProvider ?? undefined)
     if (busy()) throw new Rejection('chat-busy')
@@ -2735,11 +3714,28 @@ export class ConversationService {
     this.changed(this.get(id))
     try {
       if (this.get(id).sessionId) await this.stop(id)
-      const { model: _model, effort: _effort, account: _account, ...rest } = this.store.chatOptions(id)[current.agent] ?? {}
-      this.store.setChatOptions(id, { [current.agent]: rest, providerExplicit: true })
-      this.store.setModelProvider(id, modelProvider)
+      // The gateway the old route started outlives its ACP process and keeps serving on the old
+      // key and address; Hermes attaches to a ready gateway in the same home without comparing its
+      // environment, so the new route may not start until the old gateway is proved gone.
+      const stage = this.store.latestStage(id, current.agent)
+      if (!(await this.releaseLaunchHome(current.agent, id, stage, 'route'))) {
+        throw new Rejection('provider-route-busy', '上一个模型服务商的网关还没退出，请稍后再试')
+      }
+      const previousOptions = this.store.chatOptions(id)
+      const previousProvider = current.modelProvider ?? null
+      this.moveToProvider(id, current.agent, modelProvider)
       this.changed(this.get(id))
-      return await this.start(id, current.agent, '', true, { rerouted: true, providerSwitch: true })
+      try {
+        return await this.start(id, current.agent, '', true, { rerouted: true, providerSwitch: true })
+      } catch (error) {
+        // A start that never came up would leave the conversation named for a provider it is not on.
+        if (error instanceof Rejection && error.reason === 'provider-route-busy') {
+          this.store.setChatOptions(id, { ...previousOptions, providerExplicit: previousOptions.providerExplicit ?? false })
+          this.store.setModelProvider(id, previousProvider)
+          this.changed(this.get(id))
+        }
+        throw error
+      }
     } finally {
       this.configurationChanges.delete(id)
       const latest = this.store.get(id)
@@ -2751,49 +3747,94 @@ export class ConversationService {
 
   // What a new chat can pick from before its agent starts: the models the agent listed last,
   // kept as each chat stage reports them, read back from the newest stage after a restart, and
-  // asked of the CLI only when it never ran a chat. On a provider, the provider's models; null
-  // where it does not serve the agent.
-  chatCatalog(agent: AgentKind, providerId?: string, refresh = false): Promise<ChatCatalog | null> {
+  // asked of the CLI only when it never ran a chat or its tracked config files changed. On a
+  // provider, the provider's models; null where it does not serve the agent.
+  chatCatalog(agent: AgentKind, providerId?: string, refresh = false, account?: string): Promise<ChatCatalog | null> {
     if (providerId !== undefined) {
       const provider = this.providers?.get(providerId)
-      const offered = provider && providerEndpoint(provider, agent) ? adapterOf(agent).providerModels?.({ ...provider, providerId }) : undefined
+      const endpoint = provider ? providerEndpoint(provider, agent) : null
+      const offered = provider && endpoint ? adapterOf(agent).providerModels?.({ ...provider, providerId, endpoint }) : undefined
       if (!provider || !offered) return Promise.resolve(null)
       if (adapterOf(agent).providerCatalog) return this.ownLevelsOnProvider(agent, provider, offered)
       const known = offered.some((model) => model.efforts.length === 0) ? this.knownEfforts(agent) : null
       const models = known?.size
         ? offered.map((model) => (model.efforts.length > 0 ? model : { ...model, efforts: [...(known.get(model.id) ?? [])] }))
         : offered
-      return Promise.resolve({ models })
+      return Promise.resolve({ models, source: 'provider', complete: true, observedAt: Date.now() })
     }
-    if (refresh) this.invalidateCli(agent)
-    const known = this.catalogs.get(agent)
-    if (known) return known
+    if (account !== undefined && !this.accounts?.exists(agent, account)) return Promise.resolve(null)
+    const selected = account ?? this.catalogAccount(agent)
     const adapter = adapterOf(agent)
-    const found = this.freshCatalogs.has(agent) || adapter.partialStageCatalog ? null : this.catalogFromStages(agent)
-    const activeAccountCtx = async () => {
+    const configFiles = adapter.catalogConfigFiles?.(process.env)
+    return configFiles?.length
+      ? latestCatalogConfigMtime(configFiles).then((modifiedAt) => this.resolveNativeCatalog(agent, adapter, modifiedAt, refresh, selected))
+      : this.resolveNativeCatalog(agent, adapter, null, refresh, selected)
+  }
+
+  private catalogAccount(agent: AgentKind): string | undefined {
+    return accountsSupported(agent) ? this.accounts?.activeOf(agent) : undefined
+  }
+
+  private resolveNativeCatalog(agent: AgentKind, adapter: AgentAdapter, configModifiedAt: number | null, refresh: boolean, account: string | undefined): Promise<ChatCatalog | null> {
+    const scope = this.catalogs.get(agent) ?? new Map<string | undefined, CatalogCacheEntry>()
+    this.catalogs.set(agent, scope)
+    const known = scope.get(account)
+    if (!refresh && known && (configModifiedAt === null || configModifiedAt < known.observedAt)) return known.promise
+    const found = refresh || known || this.freshCatalogs.has(agent) || agentDescriptor(agent).partialStageCatalog
+      ? null : this.catalogFromStages(agent, configModifiedAt, account)
+    const accountContext = async () => {
       if (!this.accounts) return undefined
-      const launched = await this.accounts.launch(agent)
+      const launched = await this.accounts.launch(agent, account)
       if (!launched) return undefined
       const home = this.accounts.home?.(agent, launched.id) ?? launched.env?.GEMINI_HOME
       return { id: launched.id, ...(home ? { home } : {}), ...(launched.env ? { env: launched.env } : {}) }
     }
-    const catalog = found ? Promise.resolve(found) : agentCliAccess.use(agent, async () => adapter.catalog ? adapter.catalog(this.sessionsRoot, await activeAccountCtx()) : this.probeCatalog(agent)).then((result) => {
-      if (this.catalogs.get(agent) === catalog) this.catalogProblems.delete(agent)
-      if (result) this.noteEfforts(agent, result.models)
-      return result
-    }, (error: unknown) => {
-      if (this.catalogs.get(agent) === catalog) {
-        if (error instanceof Rejection) this.catalogProblems.set(agent, { reason: error.reason, message: error.message })
-        else this.catalogProblems.delete(agent)
-      }
-      return null
-    })
-    this.catalogs.set(agent, catalog)
+    const probedAt = Date.now()
+    // Why the cache did not answer, logged with how long the probe took: a catalog probed again on
+    // every ask (#545) shows here as repeated lines, and the reason says which rule let it go.
+    const why = refresh ? 'refresh' : known ? 'config changed' : this.failedCatalogs.has(`${agent}|${account ?? ''}`) ? 'last probe failed' : 'first ask'
+    let ranAt = probedAt
+    const entry: CatalogCacheEntry = {
+      promise: Promise.resolve(null),
+      // Advance past configModifiedAt on probes so same-ms edits or ahead-of-clock mtimes reuse the probe instead of looping.
+      observedAt: found ? found.startedAt : configModifiedAt !== null ? Math.max(probedAt, configModifiedAt + 1) : probedAt
+    }
+    const current = () => this.catalogs.get(agent)?.get(account) === entry
+    const catalog = found
+      ? Promise.resolve({ ...found.catalog, source: 'stage' as const, complete: false, observedAt: found.startedAt })
+      : agentCliAccess.use(agent, async () => { ranAt = Date.now(); return adapter.catalog ? adapter.catalog(this.sessionsRoot, await accountContext(), Boolean(this.isolatedHistory[agent])) : this.probeCatalog(agent, account) }).then((result) => {
+        if (current() && this.catalogProblems.get(agent)?.account === account) this.catalogProblems.delete(agent)
+        if (!result) return null
+        this.noteEfforts(agent, result.models)
+        return {
+          ...result,
+          source: result.source ?? 'probe',
+          complete: result.complete ?? false,
+          observedAt: result.observedAt ?? probedAt
+        }
+      }, (error: unknown) => {
+        if (current() && account === this.catalogAccount(agent)) {
+          if (error instanceof Rejection) this.catalogProblems.set(agent, { account, reason: error.reason, message: error.message, ...(error.detail ? { detail: error.detail } : {}) })
+          else this.catalogProblems.delete(agent)
+        }
+        return null
+      })
+    entry.promise = catalog
+    scope.set(account, entry)
+    if (!found) {
+      void catalog.then((result) => {
+        const failedKey = `${agent}|${account ?? ''}`
+        if (result) this.failedCatalogs.delete(failedKey)
+        else this.failedCatalogs.add(failedKey)
+        const problem = this.catalogProblems.get(agent)
+        console.log(`[antumi-core] catalog ${agent}: probed (${why}) in ${Date.now() - probedAt} ms, ${ranAt - probedAt} ms of it waiting for the CLI; ${result ? `${result.models.length} models` : `failed${problem ? `: ${problem.reason}` : ''}`}`)
+      })
+    }
     // A probe that failed is tried again next time rather than remembered.
     void catalog.then((result) => {
-      if (this.catalogs.get(agent) !== catalog) return
+      if (!current()) return
       if (result) this.freshCatalogs.delete(agent)
-      else this.catalogs.delete(agent)
+      else scope.delete(account)
     })
     return catalog
   }
@@ -2824,7 +3865,8 @@ export class ConversationService {
     const provider = decision.kind === 'provider' ? providerLaunch(decision.route, decision.apiKey) : undefined
     const account = provider ? null : await this.accounts?.launch(agent, choice.account)
     const backend = (await adapter.resolveBackend?.()) ?? null
-    const skills = await this.skillsFor?.(agent, choice.profile?.skills).catch(() => null)
+    const given = await this.skillsFor?.(agent, choice.profile?.skills).catch(() => null)
+    const skills = given ? { dir: given.dir } : null
     const userMcp = this.userMcpFor?.(agent, choice.profile?.capability === 'readOnly', choice.profile?.mcpServers) ?? []
     const launch: AgentLaunch = {
       providerSessionId: null, resume: false, handoffPath: null, extraProjects: projects.slice(1),
@@ -2843,7 +3885,7 @@ export class ConversationService {
         command.unsetEnv = [...new Set([...(command.unsetEnv ?? []), ...(prepared?.unsetEnv ?? [])])]
         return await probeChatCommands(adapter.createDriver(stage.stageId, {
           cwd, extraDirs: launch.extraProjects, resume: null, ...(backend ? { backend } : {}),
-          ...(userMcp.length ? { userMcp } : {}),
+          ...(userMcp.length ? { userMcp } : {}), ...(skills ? { skills } : {}),
           ...(provider && adapter.providerModels ? { providerModels: adapter.providerModels(provider) } : {})
         }), command, cwd, undefined, agent)
       } finally {
@@ -2859,10 +3901,15 @@ export class ConversationService {
   private async ownLevelsOnProvider(agent: AgentKind, provider: ModelProvider, offered: readonly ChatModel[]): Promise<ChatCatalog> {
     await this.probeProviderLevels(agent, provider)
     const known = this.knownEfforts(agent)
-    return { models: offered.map((model) => {
-      const levels = known.get(model.id)
-      return levels ? { ...model, efforts: [...levels] } : model
-    }) }
+    return {
+      models: offered.map((model) => {
+        const levels = known.get(model.id)
+        return levels ? { ...model, efforts: [...levels] } : model
+      }),
+      source: 'provider',
+      complete: true,
+      observedAt: Date.now()
+    }
   }
 
   private probeProviderLevels(agent: AgentKind, provider: ModelProvider): Promise<void> {
@@ -2899,13 +3946,15 @@ export class ConversationService {
   }
 
   // What the last probe that failed said, so a picker with no models can say why.
-  chatCatalogProblem(agent: AgentKind): { reason: string; message: string } | null {
-    return this.catalogProblems.get(agent) ?? null
+  chatCatalogProblem(agent: AgentKind): { reason: string; message: string; detail?: string } | null {
+    const found = this.catalogProblems.get(agent)
+    if (!found || found.account !== this.catalogAccount(agent)) return null
+    const { account: _account, ...problem } = found
+    return problem
   }
 
-  // On the agent's active account: the user's own may not be signed in.
-  private async probeCatalog(agent: AgentKind): Promise<ChatCatalog | null> {
-    const account = await this.accounts?.launch(agent)
+  private async probeCatalog(agent: AgentKind, accountId?: string): Promise<ChatCatalog | null> {
+    const account = await this.accounts?.launch(agent, accountId)
     const adapter = adapterOf(agent)
     const backend = (await adapter.resolveBackend?.()) ?? null
     return probeChatCatalog(
@@ -2915,10 +3964,15 @@ export class ConversationService {
     )
   }
 
-  private catalogFromStages(agent: AgentKind): ChatCatalog | null {
-    const stage = this.store.latestChatStage(agent)
-    const conversation = stage ? this.store.get(stage.conversationId) : null
-    return stage && conversation ? catalogOf(this.chats.items(this.chatStage(this.withChat(conversation), stage))) : null
+  private catalogFromStages(agent: AgentKind, configModifiedAt: number | null, account: string | undefined): { catalog: ChatCatalog; startedAt: number } | null {
+    const stage = this.store.latestChatStage(agent, Boolean(this.isolatedHistory[agent]))
+    if (!stage || (account !== undefined && stage.account !== account)) return null
+    if (configModifiedAt !== null && configModifiedAt >= stage.startedAt) return null
+    const conversation = this.store.get(stage.conversationId)
+    const catalog = conversation ? catalogOf(this.chats.items(this.chatStage(this.withChat(conversation), stage))) : null
+    // A catalog from before the agent advertised speed tiers is asked again.
+    if (adapterOf(agent).tiersOnEveryModel && !catalog?.models.some((model) => model.serviceTiers)) return null
+    return catalog ? { catalog, startedAt: stage.startedAt } : null
   }
 
   private noteEfforts(agent: AgentKind, models: readonly ChatModel[]): void {
@@ -2942,15 +3996,33 @@ export class ConversationService {
     return this.observedEfforts.get(agent) ?? new Map()
   }
 
+  // Only what the stage under way reports: an ended one's state is told again once a message waiting
+  // in it is cancelled, by when the user may have picked another mode, or handed over to another agent.
+  private rememberState(conversationId: string, items: readonly ChatItem[]): void {
+    if (!items.some((item) => item.kind === 'state')) return
+    const active = this.store.activeStage(conversationId)
+    const own = active ? items.filter((item) => item.stageId === active.id) : []
+    if (!active || !own.length) return
+    this.rememberMode(conversationId, own)
+    this.rememberCatalog(conversationId, own, active)
+  }
+
   // Only the agent's own catalog: one on a provider lists the provider's models.
-  private rememberCatalog(conversationId: string, items: readonly ChatItem[]): void {
+  private rememberCatalog(conversationId: string, items: readonly ChatItem[], active: ConversationStage): void {
     const catalog = catalogOf(items)
     const agent = this.store.get(conversationId)?.agent
     if (!catalog || !agent) return
     this.noteEfforts(agent, catalog.models)
-    if (!this.store.activeStage(conversationId)?.route && !adapterOf(agent).partialStageCatalog) {
-      this.catalogs.set(agent, Promise.resolve(catalog))
-    }
+    if (active.route || Boolean(active.isolatedHistory) !== Boolean(this.isolatedHistory[agent]) || agentDescriptor(agent).partialStageCatalog) return
+    const activeAccount = this.catalogAccount(agent)
+    const account = activeAccount === undefined ? undefined : active.account ?? undefined
+    if (account === undefined && activeAccount !== undefined) return
+    const scope = this.catalogs.get(agent) ?? new Map<string | undefined, CatalogCacheEntry>()
+    const existing = scope.get(account)
+    // Do not let an older running stage overwrite a fresher probe or newer stage's catalog.
+    if (existing && existing.observedAt > active.startedAt) return
+    scope.set(account, { promise: Promise.resolve({ ...catalog, source: 'stage', complete: false, observedAt: active.startedAt }), observedAt: active.startedAt })
+    this.catalogs.set(agent, scope)
   }
 
   // Lists read a small saved summary instead of replaying every conversation's chat log.
@@ -2999,12 +4071,14 @@ export class ConversationService {
     if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
     if (this.preparingOf(conversation)) throw new Rejection('conversation-preparing', 'the issue is still being fetched')
     const writing = this.squadGuard?.(conversation, byUser) ?? null
+    // A task's or a team's chat is started again by what runs it, not here.
+    if (!steer && !conversation.taskId && !conversation.squadRunId && !conversation.parentConversationId && await this.leaveStaleLaunch(id)) await this.continue(id, undefined, undefined, false, byUser)
     const restarting = byUser ? this.restartAfterLetGo(id) : null
     if (restarting) await restarting
     if (adapterOf(conversation.agent).turns?.serialized) {
-      return this.serially(id, () => this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt }, ref, references))
+      return this.serially(id, () => this.sendNow(id, text, imageIds, { queue, steer, writing, byUser, beforeSend, deliveryAttempt }, ref, references))
     }
-    return this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt }, ref, references)
+    return this.sendNow(id, text, imageIds, { queue, steer, writing, byUser, beforeSend, deliveryAttempt }, ref, references)
   }
 
   // An idle agent being let go as the user sends (an edited home restarting, a slot made for
@@ -3033,20 +4107,38 @@ export class ConversationService {
   // Whether such a message may still change which of the conversation's turns is its last.
   steerUnsettled(id: string): boolean { return this.chats.steerUnsettled(id) }
   turnReply(id: string, turn: { stageId: string; id: string }): string { return this.chats.turnReply(id, turn) }
+  turnQuiet(id: string, turn: { stageId: string; id: string }): boolean { return this.chats.turnQuiet(id, turn) }
   activeTurnRef(id: string): string | null { return this.chats.activeTurnRef(id) }
 
   // strict: into the running turn or not at all. writing: the members editing the directories it
   // shares, which the message tells its agent of.
-  private async sendNow(id: string, text: string, imageIds: readonly string[], how: { queue?: boolean; steer?: boolean; strict?: boolean; writing?: string[] | null; beforeSend?: () => void; deliveryAttempt?: string; retry?: { literalSlashPrompt: boolean } }, ref?: string, references?: ChatReference[]): Promise<void> {
+  private async sendNow(id: string, given: string, imageIds: readonly string[], how: { queue?: boolean; steer?: boolean; byUser?: boolean; strict?: boolean; writing?: string[] | null; beforeSend?: () => void; deliveryAttempt?: string; retry?: { literalSlashPrompt: boolean } }, ref?: string, references?: ChatReference[]): Promise<void> {
     this.gitSending.set(id, (this.gitSending.get(id) ?? 0) + 1)
     try {
       await this.gitGuard?.(this.get(id).projectPaths)
       if (ref && this.checkSentRef(id, ref, 0, true)) return
+      // The questions the user put aside, said once, ahead of everything else. A retry holds its own.
+      const again = how.retry ? splitUserQuestionNote(given) : { note: '', text: given }
+      const saidRuns = how.retry ? splitRoutineRunsNote(again.text) : { note: '', text: again.text }
+      const text = saidRuns.text
+      const dismissed = how.strict || again.note ? null : this.userQuestions?.dismissed(id) ?? null
+      const runs = how.strict || saidRuns.note ? null : this.runNotes?.unread(id) ?? null
+      // Named here, so that one taken back from the queue is known to have told nothing.
+      if (runs) ref ??= randomUUID()
       const note = this.switchNote(id)
-      // What its agent was edited to since the session it goes on with began (followingHome).
-      const update = this.homeUpdates.get(id)
-      // The handoff of a home renewed for its agent's edit, which this message carries (renewalHandoffs).
-      const renewal = how.strict || (how.retry && hasRenewedHomeNote(withoutWorkNote(text))) ? null : this.renewalHandoffs.get(id) ?? null
+      const context = how.strict || parseHandoffMessage(text) ? null : await this.pendingHelperContext(id)
+      const opened = context ? handoffMessage(context, text) : text
+      // A retry holds the notes it went with, the agent's under those of work, memory and writing.
+      const noted = how.retry ? withoutDelegationWritingNote(withoutMemoryUpdateNote(withoutWorkNote(text))) : ''
+      // What its agent is now, where its session was last told otherwise. A retry that says an
+      // older version is left as it is, and the message after it says this one.
+      const update = how.strict ? null : this.homeUpdate(id)
+      const said = Boolean(update && noted.startsWith(agentUpdateMessage(update.agent, '')))
+      const outdated = !said && hasAgentUpdateNote(noted)
+      // A renewed home or a returning leader carries its handoff with the first message.
+      const handoff = how.strict ? null : this.homeHandoff(id)
+      const handover = handoff && ((sent: string) => renewedHomeMessage(handoff.path, sent, handoff.reason))
+      const renewal = how.strict || hasRenewedHomeNote(noted) ? null : this.renewalHandoffs.get(id) ?? handover
       // Where what it handed out stands, when that changed since it was last told: before a turn of
       // its own, not into one running.
       const work = how.strict || (how.retry && hasWorkNote(text)) ? null : this.workNotes?.note(id) ?? null
@@ -3054,25 +4146,34 @@ export class ConversationService {
       const memory = how.strict || (how.retry && hasMemoryUpdateNote(withoutWorkNote(text))) ? null
         : await this.agentMemory?.changes?.(id).catch((error: unknown) => { console.error('[antumi-core] reading memory changes failed', error); return null }) ?? null
       const literal = how.retry?.literalSlashPrompt
-        ?? (note || update || renewal || work || memory || how.writing?.length ? isLiteralSlashPrompt(text, references) : undefined)
+        ?? (dismissed || runs || note || update || renewal || work || memory || how.writing?.length ? isLiteralSlashPrompt(text, references) : undefined)
       const prefix = note && branchSwitchMessage(note, '')
-      const switched = prefix && (!how.retry || !withoutAgentUpdateNote(withoutDelegationWritingNote(text)).startsWith(prefix)) ? prefix + text : text
-      const renewing = renewal ? renewedHomeMessage(renewal, switched) : switched
-      const updated = update && !(how.retry && hasAgentUpdateNote(withoutDelegationWritingNote(text))) ? agentUpdateMessage(update, renewing) : renewing
+      const switched = prefix && (!how.retry || !withoutAgentUpdateNote(withoutDelegationWritingNote(text)).startsWith(prefix)) ? prefix + opened : opened
+      const renewing = renewal ? renewal(switched) : switched
+      const updated = update && !said && !outdated ? agentUpdateMessage(update.agent, renewing) : renewing
       const written = how.writing?.length ? delegationWritingMessage(how.writing, updated) : updated
       const remembered = memory ? memoryUpdateMessage(memory.changes, written) : written
-      const message = work ? workNoteMessage(work.text, remembered) : remembered
+      const message = (dismissed?.note ?? again.note) + (runs?.note ?? saidRuns.note) + (work ? workNoteMessage(work.text, remembered) : remembered)
       const images = await this.chatImages(imageIds)
-      const placed = how.retry && message === text ? references : chatReferencesFor(text, message, references)
+      const placed = how.retry && message === given ? references : chatReferencesFor(given, message, references)
       // A message written to an agent being stopped would fail its turn when the process goes.
       const sessionId = this.store.get(id)?.sessionId
       how.beforeSend?.()
       if ((sessionId && this.stopping.has(sessionId)) || this.store.pendingLaunch(id)) throw new Rejection('chat-busy', '智能体正在启动或停止，请稍后再发送')
       if (sessionId) this.readied.delete(sessionId)
       if (how.strict) await this.chats.steerInto(id, message, images, ref, placed, how.deliveryAttempt, literal)
-      else await this.chats.send(id, message, images, how.queue, how.steer, ref, placed, how.deliveryAttempt, literal)
+      else {
+        // The client sends unqueued only when it saw the agent idle; a turn begun since (a
+        // delegation's result, an automation) would make the agent refuse it, so it waits instead.
+        const queue = how.queue || (how.byUser && !how.steer)
+        await this.chats.send(id, message, images, queue, how.steer, ref, placed, how.deliveryAttempt, literal)
+      }
+      if (how.byUser && !ref?.startsWith(QUESTION_REPLY_PREFIX)) this.userQuestions?.passOver(id, ref ?? this.chats.activeTurnRef(id))
+      dismissed?.told()
+      if (ref) runs?.told(ref)
       if (note) this.store.setSwitchedBranches(id, {})
-      if (update && this.homeUpdates.get(id) === update) this.homeUpdates.delete(id)
+      if (update && !outdated) update.told()
+      if (handoff && message.includes(handoff.path)) this.homeHandedOver(id, handoff.path)
       if (renewal && this.renewalHandoffs.get(id) === renewal) this.renewalHandoffs.delete(id)
       if (work) this.workNotes?.told(id, work.signature)
       if (memory) this.agentMemory?.told?.(id, memory.known)
@@ -3100,12 +4201,14 @@ export class ConversationService {
   // nothing is answered for them and a plan waiting stays theirs to approve.
   // lookOnly: the run is told to only look (LOOK_ONLY_NOTE), whatever its mode lets it do.
   // routine: the title of the routine it runs, named in the message for clients to show.
+  // held.wake: the agent's own wake-up (conversationRunRule): the mode it finds is left alone,
+  // whatever that is, a read-only one included.
   async runScheduled(id: string, text: string, images: readonly string[], mode: UnattendedMode, ready: () => Promise<unknown>, ref: string, references?: ChatReference[], idleOnly = false,
-    held?: { permission: ChatPermissionMode; reads?: 'only'; waits?: true }, lookOnly = false, routine?: string): Promise<void> {
+    held?: { permission: ChatPermissionMode; reads?: 'only'; waits?: true; wake?: true; told?: true }, lookOnly = false, routine?: string): Promise<void> {
     const conversation = this.get(id)
     if (isHelper(conversation)) throw new Rejection('chat-option-invalid', '小助手不能无人值守执行')
     // A run that only reads keeps the fence: it goes in the agent's read-only mode.
-    if (hasReadOnlyFence(conversation) && held?.reads !== 'only') throw new Rejection('chat-option-invalid', '只读会话不能无人值守执行')
+    if (hasReadOnlyFence(conversation) && held?.reads !== 'only' && !held?.wake) throw new Rejection('chat-option-invalid', '只读会话不能无人值守执行')
     checkUnattended(conversation.agent)
     const permission = held?.permission ?? await this.unattendedChatMode(conversation, mode)
     const requireIdle = () => {
@@ -3114,8 +4217,12 @@ export class ConversationService {
       }
     }
     if (idleOnly) requireIdle()
+    await this.leaveStaleLaunch(id)
     const run: UnattendedRun = held ? heldRun({ ...held, permission }) : { mode, permission }
-    const note = `${held?.waits ? UNATTENDED_WAITS_NOTE : UNATTENDED_NOTE}${lookOnly ? LOOK_ONLY_NOTE : ''}`
+    const note = held?.told ? '' : `${held?.wake ? WAKE_NOTE : held?.waits ? UNATTENDED_WAITS_NOTE : UNATTENDED_NOTE}${lookOnly ? LOOK_ONLY_NOTE : ''}`
+    // One the user booked here themselves they wait to hear of, and an automatic investigation's
+    // rules read what its agent says.
+    const mayBeQuiet = (routine !== undefined || (held?.wake === true && !held.told)) && !this.automaticInvestigation?.unattended?.(id)
     const plan = idleOnly || held?.waits ? null : this.waitingPlan(conversation)
     if (plan) {
       const rollback = this.installUnattended(id, run)
@@ -3125,7 +4232,7 @@ export class ConversationService {
         // stage was started allowing it.
         await this.chats.setOption(id, 'permissionMode', permission)
         if (text || images.length) {
-          const message = scheduledRunMessage(note, text, routine)
+          const message = scheduledRunMessage(note, text, routine, mayBeQuiet)
           await this.send(id, message, images, true, false, ref, chatReferencesFor(text, message, references))
         }
       } catch (error) { rollback(); throw error }
@@ -3137,10 +4244,10 @@ export class ConversationService {
     const state = stage ? this.chats.items(this.chatStage(conversation, stage)).findLast((item) => item.kind === 'state') : null
     // A queued run must not change the permissions of the turn ahead of it, nor start in a mode it
     // cannot see: it waits for the turn to end.
-    if (busy && (state?.kind !== 'state' || state.permissionMode !== permission) && !conversation.planOnly) {
+    if (busy && !held?.wake && (state?.kind !== 'state' || state.permissionMode !== permission) && !conversation.planOnly) {
       throw new Rejection('chat-busy', `the chat cannot switch to ${permission} while its agent works`)
     }
-    const switched = live && (busy || await this.chats.setOption(id, 'permissionMode', permission).then(() => true, () => false))
+    const switched = live && (busy || held?.wake || await this.chats.setOption(id, 'permissionMode', permission).then(() => true, () => false))
     // A stage that cannot switch (one started without bypass allowed, say) never works on in the
     // mode it had, which may allow more than the run: an idle one starts again in the run's, a busy
     // one is tried again later. A planning stage changes nothing whatever its mode.
@@ -3150,12 +4257,13 @@ export class ConversationService {
       await this.stop(id)
     }
     if (this.chats.activity(id) === null) {
-      this.store.setChatOptions(id, { permissionMode: permission, ...(mode === 'bypass' && !held && agentDescriptor(conversation.agent).capabilities.bypass ? { allowBypass: true } : {}) })
+      if (!held?.wake) this.store.setChatOptions(id, { permissionMode: permission, ...(mode === 'bypass' && !held && agentDescriptor(conversation.agent).capabilities.bypass ? { allowBypass: true } : {}) })
       await ready()
     }
-    const message = scheduledRunMessage(note, text || (images.length ? '' : SCHEDULED_GO_TEXT), routine)
+    const message = scheduledRunMessage(note, text || (images.length ? '' : SCHEDULED_GO_TEXT), routine, mayBeQuiet)
     const pending = this.scheduledPrompts.get(id) ?? new Map<string, UnattendedRun>()
-    pending.set(ref, run)
+    // An automatic investigation keeps its own rules, which also refuse what a read-only one may not do.
+    if (!held?.wake || !this.automaticInvestigation?.unattended?.(id)) pending.set(ref, run)
     this.scheduledPrompts.set(id, pending)
     try {
       await this.send(id, message, images, !idleOnly && !this.chats.idle(id), false, ref, chatReferencesFor(text, message, references), false, idleOnly ? requireIdle : undefined)
@@ -3188,6 +4296,7 @@ export class ConversationService {
   delegationReceipt(id: string, ref: string): ReturnType<typeof chatDeliveryStatus> {
     const conversation = this.get(id)
     for (const stage of this.store.stages(id).reverse()) {
+      if (stage.endedAt !== null && !this.chats.mayHaveMessage(stage.id, ref)) continue
       const receipt = this.chats.deliveryReceipt(this.chatStage(conversation, stage), ref)
       if (receipt !== null) return receipt
     }
@@ -3197,7 +4306,7 @@ export class ConversationService {
   sendDeliveryStatus(id: string, ref: string, attempt: string): NonNullable<ReturnType<typeof chatSendAttempt>> {
     this.get(id)
     for (const stage of this.store.stages(id).reverse()) {
-      const records = ChatLog.of(this.sessionsRoot, id, stage.id).read().records
+      const records = ChatLog.of(this.sessionsRoot, id, stage.id).deliveryRecords()
       const status = chatSendAttempt(records, ref, attempt)
       if (status !== null) return status
     }
@@ -3210,7 +4319,7 @@ export class ConversationService {
     let rejected = false
     for (const stage of stages) {
       if (executionOnly && (stage.planOnly || stage.startedAt < since)) continue
-      if (stage.endedAt !== null && stage.endedAt < since) continue
+      if (stage.endedAt !== null && (stage.endedAt < since || !this.chats.mayHaveMessage(stage.id, ref))) continue
       const chat = this.chatStage(conversation, stage)
       if (checkUncertain) this.chats.assertDelivery(chat, ref)
       if (this.chats.submitted(chat, ref)) return true
@@ -3225,7 +4334,7 @@ export class ConversationService {
     if (!conversation) return { state: 'cancelled' }
     let result: import('./source-updates').SourceDeliveryReceipt | null = null
     for (const stage of this.store.stages(id)) {
-      const records = ChatLog.of(this.sessionsRoot, id, stage.id).read().records
+      const records = ChatLog.of(this.sessionsRoot, id, stage.id).deliveryRecords()
       const delivery = chatDeliveryStatus(records, ref)
       if (delivery === 'undelivered') result = { state: 'failed' }
       else if (delivery !== null) result = { state: known === 'submitted' || delivery === 'submitted' ? 'submitted' : 'uncertain' }
@@ -3254,7 +4363,6 @@ export class ConversationService {
     const conversation = this.store.get(id)
     const stage = conversation ? this.store.stages(id).find((each) => each.id === stageId) : undefined
     const items = conversation && stage ? this.chats.items(this.chatStage(conversation, stage)) : []
-    this.rememberContext(id, items)
     return items
   }
 
@@ -3313,9 +4421,30 @@ export class ConversationService {
     if (requireQueued && this.chats.activity(id) === null) {
       throw new Rejection('chat-nothing-queued', 'the message is no longer waiting in the queue')
     }
-    this.chats.cancelQueued(id, ref, requireQueued)
+    // One taken back to edit must still wait in a running stage.
+    const left = requireQueued ? null : this.leftWaiting(conversation)
+    const dropped = [...this.chats.queuedMessages(id), ...(left ? this.chats.waitingIn(left) : [])].filter((entry) => ref === undefined || entry.ref === ref)
+    this.chats.cancelQueued(id, ref, requireQueued, left)
+    // The edit of its agent it was to tell never went: the next message says it.
+    const known = dropped.some((entry) => hasAgentUpdateNote(withoutDelegationWritingNote(withoutMemoryUpdateNote(withoutWorkNote(withoutRoutineRunsNote(withoutUserQuestionNote(entry.text))))))) ? this.store.homeTold(id) : null
+    if (known) this.store.setHomeTold(id, { ...known, lost: true })
+    this.runNotes?.untold(id, dropped.map((entry) => entry.ref))
     if (ref) this.scheduledPrompts.get(id)?.delete(ref)
     else this.scheduledPrompts.delete(id)
+  }
+
+  // The ended stage that keeps what waits while no agent runs, or until one starting has taken it
+  // over. Null with one running, or where one may be that core has not taken back yet. A stage whose
+  // start failed keeps nothing and is about to go.
+  private leftWaiting(conversation: Conversation): ChatStage | null {
+    const { id } = conversation
+    const launching = this.launching.has(id)
+    if (!launching && this.chats.activity(id) !== null) return null
+    const failed = this.store.pendingLaunch(id)?.stage.id
+    const stages = this.store.stages(id).filter((each) => each.id !== failed)
+    if (!launching && stages.at(-1)?.endedAt === null) return null
+    const stage = stages.findLast((each) => each.endedAt !== null)
+    return stage ? this.chatStage(conversation, stage) : null
   }
 
   async sendQueued(id: string, ref?: string, now = false): Promise<void> {
@@ -3333,25 +4462,24 @@ export class ConversationService {
     // itself (a form's redirect), which the gate is not there to stop; and there is no chat to ask
     // in, so asking would refuse it and leave the tab on a blank error page.
     if (!this.store.get(id)?.sessionId && !this.launching.has(id)) return Promise.resolve('allow')
-    const requestId = this.chats.ask(id, { kind: 'browser-host', host, url })
-    return new Promise((resolve, reject) => this.asks.set(requestId, {
-      resolve: (answer) => resolve(answer.choice === ALLOW_SITE_ALWAYS && answer.decision !== 'deny' ? ALLOW_SITE_ALWAYS : answer.decision),
-      reject
-    }))
+    return this.askInChat(id, { kind: 'browser-host', host, url })
+      .then((answer) => answer.choice === ALLOW_SITE_ALWAYS && answer.decision !== 'deny' ? ALLOW_SITE_ALWAYS : answer.decision)
   }
 
   // Asks the user, in the running chat, whether a command the agent wants may run in a terminal
   // of its own; the same card, and the same answers, as a site the browser would open.
   askTerminal(id: string, command: string, cwd: string): Promise<ChatDecision> {
-    const requestId = this.chats.ask(id, { kind: 'terminal-run', command, cwd })
-    return new Promise((resolve, reject) => this.asks.set(requestId, { resolve: (answer) => resolve(answer.decision), reject }))
+    return this.askInChat(id, { kind: 'terminal-run', command, cwd }).then((answer) => answer.decision)
   }
 
   // Asks the user, in the running chat, whether the agent may open the pull request it drafted
   // (its title, and branch → base); the same card and answers again.
   askPullRequest(id: string, title: string, detail: string): Promise<ChatDecision> {
-    const requestId = this.chats.ask(id, { kind: 'pull-request', title, detail })
-    return new Promise((resolve, reject) => this.asks.set(requestId, { resolve: (answer) => resolve(answer.decision), reject }))
+    return this.askInChat(id, { kind: 'pull-request', title, detail }).then((answer) => answer.decision)
+  }
+
+  private askInChat(id: string, ask: AntumiAsk): Promise<ChatAnswer> {
+    return new Promise((resolve, reject) => { this.chats.ask(id, ask, (requestId) => this.asks.set(requestId, { resolve, reject })) })
   }
 
   // A question of Antumi's answered as cancelled (the agent went, the stage was replayed) has
@@ -3395,7 +4523,11 @@ export class ConversationService {
 
   // Whether nobody watches the run it is in now: what its agent decides there, the user has not seen.
   isUnattended(id: string): boolean {
-    return this.unattended.has(id) || Boolean(this.automaticInvestigation?.unattended?.(id))
+    return Boolean(this.unattendedRun(id))
+  }
+
+  private unattendedRun(id: string): UnattendedRun | null {
+    return this.unattended.get(id) ?? this.automaticInvestigation?.unattended?.(id) ?? null
   }
 
   // The mode a run nobody watches starts a new chat of `agent` in, by what its model takes there.
@@ -3406,9 +4538,10 @@ export class ConversationService {
     const onProvider = Boolean(configured && providerEndpoint(configured, agent))
     const backend = await adapterOf(agent).resolveBackend?.(onProvider)
     // Whether it can allow everything takes no catalog: only auto hangs on the model.
-    if (mode === 'bypass' && startModes(agent, undefined, backend, onProvider).includes('bypass')) return 'bypass'
-    const models = (await this.chatCatalog(agent, onProvider ? providerId : undefined))?.models ?? []
-    const permission = unattendedPermission(agent, mode, startModes(agent, models.find((each) => model ? each.id === model : each.isDefault), backend, onProvider))
+    const bypass = agentBypassMode(agent)
+    if (mode === 'bypass' && startModes(agent, undefined, backend, onProvider).includes(bypass)) return bypass
+    const catalog = await this.chatCatalog(agent, onProvider ? providerId : undefined)
+    const permission = unattendedPermission(agent, mode, startModes(agent, this.catalogModel(agent, catalog, model, onProvider), backend, onProvider))
     if (!permission) throw new Rejection('chat-option-invalid', `${agent} has no mode an unattended run can work in`)
     return permission
   }
@@ -3422,8 +4555,8 @@ export class ConversationService {
     const onProvider = Boolean(configured && providerEndpoint(configured, agent))
     const backend = await adapterOf(agent).resolveBackend?.(onProvider)
     if (model === undefined || !needsCatalogForMode(agent, 'auto', backend, onProvider)) return startModes(agent, undefined, backend, onProvider)
-    const models = (await this.chatCatalog(agent, onProvider ? providerId : undefined).catch(() => null))?.models ?? []
-    return startModes(agent, models.find((each) => model ? each.id === model : each.isDefault), backend, onProvider)
+    const catalog = await this.chatCatalog(agent, onProvider ? providerId : undefined).catch(() => null)
+    return startModes(agent, this.catalogModel(agent, catalog, model, onProvider), backend, onProvider)
   }
 
   async interactiveRepairMode(agent: AgentKind): Promise<ChatPermissionMode> {
@@ -3470,18 +4603,21 @@ export class ConversationService {
   // An automatic investigation is such a run for as long as it owns its conversation, restarts included.
   private answerUnattended(conversationId: string, items: readonly ChatItem[]): void {
     if (!items.some((item) => item.kind === 'approval' || item.kind === 'question')) return
-    const run = this.unattended.get(conversationId) ?? this.automaticInvestigation?.unattended?.(conversationId)
+    const run = this.unattendedRun(conversationId)
     if (!run || run.waits) return
     for (const item of items) {
       if (item.kind !== 'approval' && item.kind !== 'question') continue
-      const answer = unattendedAnswer(item, run.mode, run.reads, run.reads && item.kind === 'approval' ? this.approvedCommand(conversationId, items, item) : null)
+      const answer = unattendedAnswer(item, run.mode, run.reads, run.reads && item.kind === 'approval' ? this.approvedCommand(conversationId, items, item) : null, this.readOnlyMcp.get(item.stageId), this.readOnlyShell(conversationId, item.stageId))
       const key = `${conversationId}:${item.stageId}:${item.requestId}`
       if (!answer || this.autoAnswered.has(key)) continue
       this.autoAnswered.add(key)
       if (item.kind === 'question') {
+        // A run that may leave the user its questions is told so, rather than only to assume.
+        const agent = this.store.stage(item.stageId)?.agent
+        if (agent && this.mayAskUser(conversationId)) answer.message = `${answer.message}${unattendedAskUserNote(adapterOf(agent).mcpToolName?.(ASK_USER_TOOL) ?? ASK_USER_TOOL)}`
         const timer = setTimeout(() => {
           this.heldQuestions.delete(key)
-          this.answerFor(conversationId, item.stageId, item.requestId, answer)
+          void this.answerFor(conversationId, item.stageId, item.requestId, answer)
         }, this.questionWaitMs)
         timer.unref()
         this.heldQuestions.set(key, timer)
@@ -3491,7 +4627,7 @@ export class ConversationService {
       const after = item.kind === 'approval' && isPlanApproval(item) && answer.decision !== 'deny' ? async () => {
         if (this.store.activeStage(conversationId)?.id === item.stageId) await this.chats.setOption(conversationId, 'permissionMode', run.permission)
       } : undefined
-      this.answerFor(conversationId, item.stageId, item.requestId, answer, after)
+      this.answerUnlessRefused(conversationId, items, item, answer, after)
     }
   }
 
@@ -3512,18 +4648,85 @@ export class ConversationService {
       if (this.autoAnswered.has(key)) continue
       this.autoAnswered.add(key)
       const choice = item.choices?.find((each) => each.decision === 'allow')
-      this.answerFor(conversationId, item.stageId, item.requestId, { decision: 'allow', ...(choice ? { choice: choice.id } : {}) })
+      this.answerUnlessRefused(conversationId, items, item, { decision: 'allow', ...(choice ? { choice: choice.id } : {}) })
     }
   }
 
-  // The full command an approval asks about, from its tool's card: its title holds only the first
-  // line. A card shows a command as the command, or, under a name an ACP dialect gave it, as JSON.
-  private approvedCommand(conversationId: string, items: readonly ChatItem[], approval: Extract<ChatItem, { kind: 'approval' }>): string | null {
+  // Asks the plugins watching for it about an approval the agent itself raised (not a plan, nor a
+  // use of Antumi's tools that Antumi allows anyway), and takes a refusal to the agent as the user's
+  // own would go, if nobody has answered by then. Null where none is asked; else whether one refused.
+  private askPlugins(conversationId: string, items: readonly ChatItem[], item: Approval): Promise<boolean> | null {
+    const key = `${conversationId}:${item.stageId}:${item.requestId}`
+    if (!this.beforeTool?.size || item.resolution !== null || isPlanApproval(item) || isAntumiRequest(item.requestId) || antumiToolAnswer(item) || this.pluginsAsked.has(key)) return null
+    // A call held for them before the agent asked was put to them then.
+    const noted = item.toolItemId ? this.chats.notedOn(conversationId, item.toolItemId) : undefined
+    const asked = noted ? (noted.length ? Promise.resolve({ refusedBy: null, notes: [...noted] }) : null)
+      : this.beforeTool.ask({ conversationId, ...approvalToolCall(item, this.toolOf(conversationId, items, item)) })
+    if (!asked) return null
+    this.pluginsAsked.add(key)
+    return asked.then((verdict) => this.takeVerdict(conversationId, item, verdict))
+  }
+
+  private async takeVerdict(conversationId: string, item: Approval, { refusedBy, notes }: ToolVerdict): Promise<boolean> {
+    const stage = { conversationId, stageId: item.stageId }
+    if (!refusedBy) {
+      if (notes.length) this.chats.remark(stage, item.requestId, { notes })
+      return false
+    }
+    if (!this.chats.remark(stage, item.requestId, { refusedBy })) return true
+    try { await this.respond(conversationId, item.requestId, { ...refusal(item, pluginDenial(refusedBy, item.title)), plugin: refusedBy.plugin }, item.stageId) }
+    catch (error) {
+      console.error(`[antumi-core] plugin ${refusedBy.plugin} refused a request, but the refusal did not go out: ${error instanceof Error ? error.message : String(error)}`)
+      // Still open, it is the user's to answer, and their answer their own.
+      this.chats.remark(stage, item.requestId, { refusedBy: undefined })
+    }
+    return true
+  }
+
+  // An answer of Antumi's own to an approval. An allow waits for the plugins asked about it, and
+  // goes only if none refuses; it is the same allow it would have been with no plugin.
+  private answerUnlessRefused(conversationId: string, items: readonly ChatItem[], item: Approval, answer: ChatAnswer, after?: () => Promise<unknown>): void {
+    const go = () => this.answerFor(conversationId, item.stageId, item.requestId, answer, after)
+    const asked = answer.decision === 'deny' ? null : this.askPlugins(conversationId, items, item)
+    if (!asked) { void go(); return }
+    const key = `${conversationId}:${item.stageId}:${item.requestId}`
+    this.heldAllows.add(key)
+    void asked.then((refused) => refused ? undefined : go()).finally(() => {
+      const waiting = this.awaitsPlugins(conversationId)
+      this.heldAllows.delete(key)
+      // Neither answer went out: the request is the user's after all, and nothing else would say so.
+      const current = waiting ? this.store.get(conversationId) : null
+      if (current) this.changed(current)
+    })
+  }
+
+  private awaitsPlugins(id: string): boolean {
+    if (this.heldAllows.size === 0) return false
+    const request = this.chats.request(id)
+    return request !== null && this.heldAllows.has(`${id}:${this.store.activeStage(id)?.id}:${request.requestId}`)
+  }
+
+  private toolOf(conversationId: string, items: readonly ChatItem[], approval: Approval): Extract<ChatItem, { kind: 'tool' }> | null {
     if (!approval.toolItemId) return null
     const stage = this.store.stages(conversationId).find((each) => each.id === approval.stageId)
     const tool = items.find((each) => each.id === approval.toolItemId)
       ?? (stage ? this.chats.items(this.chatStage(this.get(conversationId), stage)).find((each) => each.id === approval.toolItemId) : undefined)
-    if (tool?.kind !== 'tool' || tool.input === null) return null
+    return tool?.kind === 'tool' ? tool : null
+  }
+
+  // What a stage's read-only commands are judged by: the folders it works in, and its agent's shell.
+  private readOnlyShell(conversationId: string, stageId: string): ReadOnlyShell {
+    const stage = this.store.stages(conversationId).find((each) => each.id === stageId)
+    if (!stage) return {}
+    const { options } = this.chatStage(this.get(conversationId), stage)
+    return { roots: [options.cwd, ...options.extraDirs], nullInput: adapterOf(stage.agent).nullCommandInput }
+  }
+
+  // The full command an approval asks about, from its tool's card: its title holds only the first
+  // line. A card shows a command as the command, or, under a name an ACP dialect gave it, as JSON.
+  private approvedCommand(conversationId: string, items: readonly ChatItem[], approval: Approval): string | null {
+    const tool = this.toolOf(conversationId, items, approval)
+    if (!tool || tool.input === null) return null
     if (!tool.input.startsWith('{')) return tool.input
     try { return z.looseObject({ command: z.string() }).safeParse(JSON.parse(tool.input)).data?.command ?? null } catch { return null }
   }
@@ -3539,7 +4742,7 @@ export class ConversationService {
       const key = `${conversationId}:${item.stageId}:${item.requestId}`
       if (this.autoAnswered.has(key)) continue
       this.autoAnswered.add(key)
-      this.answerFor(conversationId, item.stageId, item.requestId, answer)
+      void this.answerFor(conversationId, item.stageId, item.requestId, answer)
     }
   }
 
@@ -3553,7 +4756,7 @@ export class ConversationService {
       const key = `${conversationId}:${item.stageId}:${item.requestId}`
       if (this.autoAnswered.has(key)) continue
       this.autoAnswered.add(key)
-      this.answerFor(conversationId, item.stageId, item.requestId, answer)
+      void this.answerFor(conversationId, item.stageId, item.requestId, answer)
     }
   }
 
@@ -3570,7 +4773,7 @@ export class ConversationService {
       const key = `${conversationId}:${item.stageId}:${item.requestId}`
       if (this.autoAnswered.has(key)) continue
       this.autoAnswered.add(key)
-      this.answerFor(conversationId, item.stageId, item.requestId, answer)
+      void this.answerFor(conversationId, item.stageId, item.requestId, answer)
     }
   }
 
@@ -3588,7 +4791,7 @@ export class ConversationService {
     for (const item of plans) {
       if (item.kind !== 'approval') continue
       this.autoAnswered.add(`${conversationId}:${item.stageId}:${item.requestId}`)
-      this.answerFor(conversationId, item.stageId, item.requestId, { decision: 'allow' }, () => this.chats.setOption(conversationId, 'permissionMode', mode))
+      void this.answerFor(conversationId, item.stageId, item.requestId, { decision: 'allow' }, () => this.chats.setOption(conversationId, 'permissionMode', mode))
     }
   }
   // Whether a task's conversation works for the conversation that handed the task out, and asks it.
@@ -3610,14 +4813,17 @@ export class ConversationService {
       item.kind === 'approval' && item.resolution === null && !this.autoAnswered.has(`${id}:${item.stageId}:${item.requestId}`))
   }
 
-  private answerFor(conversationId: string, stageId: string, requestId: string, answer: ChatAnswer, after?: () => Promise<unknown>): void {
-    void this.respond(conversationId, requestId, answer, stageId).then(after).catch((error: unknown) => {
+  private answerFor(conversationId: string, stageId: string, requestId: string, answer: ChatAnswer, after?: () => Promise<unknown>): Promise<unknown> {
+    return this.respond(conversationId, requestId, answer, stageId).then(after).catch((error: unknown) => {
       this.wire?.record(conversationId, stageId, [{ dir: 'note', text: JSON.stringify({ event: 'unattended-answer-failed', requestId, error: error instanceof Error ? error.message : String(error) }) }])
     })
   }
 
   pendingRemoteRequest(id: string, stageId: string, requestId: string): Extract<ChatItem, { kind: 'approval' | 'question' }> | null {
     const conversation = this.get(id)
+    if (isUserQuestion(requestId)) {
+      return this.userQuestions?.cards(id).find((card) => card.requestId === requestId && card.stageId === stageId) ?? null
+    }
     const stage = this.store.activeStage(id)
     if (!conversation.sessionId || stage?.id !== stageId) return null
     const item = this.chats.items(this.chatStage(conversation, stage)).find((item) =>
@@ -3626,6 +4832,8 @@ export class ConversationService {
   }
 
   async respond(id: string, requestId: string, answer: ChatAnswer, expectedStageId?: string): Promise<void> {
+    // Core's own, which takes no running agent.
+    if (isUserQuestion(requestId)) return this.userQuestions?.respond(id, requestId, answer)
     const active = this.store.activeStage(id)
     if (expectedStageId !== undefined && active?.id !== expectedStageId) throw new Rejection('chat-request-gone', 'the question belongs to an earlier stage')
     const key = `${id}:${active?.id}:${requestId}`
@@ -3651,7 +4859,18 @@ export class ConversationService {
       : undefined
     await this.chats.respond(id, requestId, answer)
     if (stage && this.store.activeStage(id)?.id !== stage.id) return
-    if (stage && adapterOf(stage.agent).turns?.denialAsMessage && answer.decision === 'deny' && answer.message) await this.chats.send(id, answer.message, [], true)
+    const turns = stage ? adapterOf(stage.agent).turns : undefined
+    if (answer.decision === 'deny' && answer.message) {
+      if (answer.plugin === undefined) {
+        const question = stage && turns?.questionDenialInReply && this.chats.items(this.chatStage(conversation, stage)).some((each) => each.kind === 'question' && each.requestId === requestId)
+        if (turns?.denialAsMessage && !question) await this.chats.send(id, answer.message, [], true)
+      } else if (!turns?.denialInReply) {
+        // An agent only told no would take it for the user's: it always hears whose it was and why.
+        const ref = randomUUID()
+        this.beforeTool?.sending(answer.plugin, id, ref)
+        await this.chats.send(id, answer.message, [], true, this.chats.steerable(id), ref)
+      }
+    }
     if (conversation.taskId && stage && item?.kind === 'approval' && isPlanApproval(item) && item.detail && answer.decision !== 'deny') {
       this.emit({ type: 'planApproved', taskId: conversation.taskId, plan: { markdown: item.detail, agent: stage.agent, stageId: stage.id, requestId } })
     }
@@ -3690,7 +4909,7 @@ export class ConversationService {
       await this.chats.interrupt(id)
       return
     }
-    if (this.launching.get(id)?.opening) {
+    if (this.launching.get(id)?.opening || this.launching.get(id)?.cancelRetry) {
       await this.stop(id)
       return
     }
@@ -3713,6 +4932,20 @@ export class ConversationService {
     await this.chats.stopBackground(id, itemId)
   }
 
+  // A plugin's card (chat.card) after what the conversation shows now, in its newest stage: for the
+  // user alone, so nothing starts, wakes or is sent to the agent. A conversation with no stage yet,
+  // or whose newest was taken back by an edit, has nowhere to show it.
+  async addPluginCard(id: string, card: { plugin: string; view: PluginView; fallback: string }): Promise<string> {
+    return this.serially(id, async () => {
+      const conversation = this.get(id)
+      const stage = this.store.stages(id).at(-1)
+      if (!stage || stage.rewoundAt != null) throw new Rejection('conversation-not-started', '这个会话还没有开始，没有地方放卡片；等用户发出第一条消息、会话开始后再试')
+      const itemId = `plugin-card:${randomUUID()}`
+      this.chats.addItem(this.chatStage(conversation, stage), { id: itemId, stageId: stage.id, revision: 1, at: Date.now(), kind: 'pluginCard', plugin: card.plugin, view: card.view, fallback: card.fallback })
+      return itemId
+    })
+  }
+
   async retryTurn(id: string, stageId: string, itemId: string, task?: { resume: () => Promise<unknown>; checkSend: () => void }, syncOnly = false): Promise<void> {
     await this.serially(id, async () => {
       const conversation = this.get(id)
@@ -3721,7 +4954,7 @@ export class ConversationService {
       if (!stage) throw new Rejection('stage-not-found', `no chat stage ${stageId}`)
       const origin = this.chatStage(conversation, stage)
       const log = ChatLog.of(this.sessionsRoot, id, stageId)
-      const { records } = log.read()
+      const records = log.deliveryRecords()
       const attempt = records.findLast((record) => record.dir === 'retry' && record.noticeId === itemId)
       const items = this.chats.items(origin)
       const notice = items.find((item) => item.id === itemId)
@@ -3799,8 +5032,9 @@ export class ConversationService {
   }
 
   // The newest chat stages' items, oldest first; `before` pages further back. With a limit, only
-  // the newest that many (limitChatPage).
-  chatPage(id: string, before?: string, limit?: number): { items: ChatItem[]; before: string | null; truncated?: boolean } {
+  // the newest that many (limitChatPage). beforeItem: stage `before` up to that item comes first,
+  // where a page cut that stage short goes on (resume).
+  chatPage(id: string, before?: string, limit?: number, beforeItem?: string): { items: ChatItem[]; before: string | null; truncated?: boolean; resume?: { stage: string; item: string } } {
     const conversation = this.get(id)
     const stages = this.store.stages(id)
     const until = before === undefined ? stages.length : stages.findIndex((stage) => stage.id === before)
@@ -3809,23 +5043,42 @@ export class ConversationService {
     const most = Math.min(limit ?? CHAT_PAGE_ITEMS, CHAT_PAGE_ITEMS)
     let count = 0
     let index = until
+    if (beforeItem !== undefined && index < stages.length) {
+      const items = this.chats.items(this.chatStage(conversation, stages[index]!))
+      const at = items.findIndex((item) => item.id === beforeItem)
+      if (at < 0) throw new Rejection('chat-item-not-found', `no chat item ${beforeItem} in stage ${before}`)
+      pages.push(items.slice(0, at))
+      count = at
+    }
     while (index > 0 && (pages.length === 0 || count < most)) {
       index--
       const items = this.chats.items(this.chatStage(conversation, stages[index]!))
-      this.rememberContext(id, items)
       pages.unshift(items)
       count += items.length
     }
-    if (limit === undefined || count <= limit) return { items: pages.flat(), before: index > 0 ? stages[index]!.id : null }
-    const cut = limitChatPage(pages, index, limit, (item) => item.kind === 'state')
-    return { items: cut.items, before: cut.first > 0 ? stages[cut.first]!.id : null, ...(cut.truncated ? { truncated: true } : {}) }
+    // What is left for the user stays on the newest page, however far back it was asked.
+    const cards = before === undefined ? this.userQuestions?.cards(id) ?? [] : []
+    const isCard = (item: ChatItem) => cards.some((card) => item.id === card.id && item.stageId === card.stageId)
+    const withCard = (items: ChatItem[]) => [...cards.filter((card) => !items.some((item) => item.id === card.id && item.stageId === card.stageId)), ...items]
+    if (limit === undefined || count <= limit) return { items: withCard(pages.flat()), before: index > 0 ? stages[index]!.id : null }
+    const cut = limitChatPage(pages, index, limit, (item) => item.kind === 'state' || isCard(item))
+    return {
+      items: withCard(cut.items), before: cut.first > 0 ? stages[cut.first]!.id : null,
+      ...(cut.resume ? { truncated: true, resume: { stage: stages[cut.first]!.id, item: cut.resume.id } } : {})
+    }
   }
 
   async stop(id: string): Promise<Conversation> {
     this.deferredOpenings.delete(id)
     const pending = this.launching.get(id)
     if (pending) {
-      const { opening } = pending
+      const { opening, cancelRetry } = pending
+      if (cancelRetry) {
+        pending.cancel ??= new Rejection('chat-start-cancelled', '智能体启动已取消')
+        cancelRetry()
+        await pending.finished
+        return this.get(id)
+      }
       if (!opening) throw new Rejection('conversation-running')
       opening.stop ??= this.stopAgent(opening.sessionId).then(() => opening.abort.abort()).catch((error: unknown) => {
         opening.stop = null
@@ -3845,6 +5098,19 @@ export class ConversationService {
     if (this.store.pendingLaunch(id)) throw new Rejection('chat-stop-timeout', '尚未确认智能体已停止，请重试')
     if (current.sessionId) await this.importHooks?.after(id)
     return this.get(id)
+  }
+
+  // Calls off a start still coming up, once it has ended: an agent already spawned stops as stop
+  // stops it, one yet to spawn is refused where it would. A chat not starting is left alone.
+  async cancelStart(id: string): Promise<void> {
+    const pending = this.launching.get(id)
+    if (!pending) return
+    if (pending.opening) {
+      await this.stop(id)
+      return
+    }
+    pending.cancel ??= new Rejection('chat-start-cancelled', '智能体启动已取消')
+    await pending.finished
   }
 
   private stopAgent(sessionId: string, grace?: CancelGrace, cancel?: () => Promise<void>): Promise<void> {
@@ -3896,6 +5162,17 @@ export class ConversationService {
     await this.remove(id)
   }
 
+  // Takes back a conversation whose create threw, for a caller other than the user: the record, and
+  // the folder made for it while that is empty. One whose agent runs after all is left alone.
+  async discardFailed(id: string): Promise<void> {
+    const current = this.store.get(id)
+    if (current?.sessionId && !this.store.pendingLaunch(id)) return
+    if (current) await this.delete(id)
+    const directory = path.join(this.sessionsRoot, id)
+    await rmdir(path.join(directory, 'workspace')).catch(() => {})
+    await rmdir(directory).catch(() => {})
+  }
+
   // Lets the images a deleted conversation used go, unless something else still refers to them.
   useAttachmentSweeper(sweeper: Pick<AttachmentSweeper, 'mentionedBy' | 'sweep'>): void {
     this.sweeper = sweeper
@@ -3929,6 +5206,16 @@ export class ConversationService {
       if (helper) await this.remove(helper.id)
       for (const child of this.store.children(id)) await this.remove(child.id)
       if (current.sessionId || this.store.pendingLaunch(id)) await this.stop(id)
+      // What the agent started on the home goes before the home does: a gateway still running under it would
+      // keep serving on the key this conversation started it with. One that will not come down keeps its home,
+      // since its files are still under it.
+      let released = true
+      const agents = new Set(this.store.stages(id).map((stage) => stage.agent))
+      // The agent the conversation runs on now, even where a failed start left no stage of its own behind.
+      agents.add(current.agent)
+      for (const agent of agents) {
+        if (!(await this.releaseLaunchHome(agent, id, this.store.latestStage(id, agent), 'delete'))) released = false
+      }
       // Read before the logs go: what else still refers to these is for the sweep to say.
       const mentioned = await this.sweeper?.mentionedBy(id).catch(() => null)
       const directory = path.join(this.sessionsRoot, id)
@@ -3936,6 +5223,7 @@ export class ConversationService {
       await rm(this.previewRoot(id).path, { recursive: true, force: true })
       await rm(path.join(directory, 'stages'), { recursive: true, force: true })
       await rm(path.join(directory, 'antigravity-provider'), { recursive: true, force: true })
+      if (released) await rm(path.join(directory, 'hermes-home'), { recursive: true, force: true })
       await rm(WireLog.directory(this.sessionsRoot, id), { recursive: true, force: true })
       // A confirmed exit may already be removing its launch files. Wait before trying to remove
       // their parent; a Windows sweep cannot tell that this known process has finished.
@@ -3964,18 +5252,22 @@ export class ConversationService {
     const said = message.role === 'user' ? this.userPart(conversation.id, message.text) : message.text
     const text = said.trim()
     if (!text) return
-    const saved = this.store.addMessage({
+    const value = {
       conversationId: conversation.id, stageId: stage.id, role: message.role, agent: stage.agent,
       text, eventKey: message.eventKey, complete: message.complete
-    })
-    if (!saved) return
+    }
+    if (message.eventKey.startsWith(BACKGROUND_ASSISTANT_PREFIX)) {
+      if (this.store.saveBackgroundReply(value)) this.changed(this.store.touch(conversation.id))
+      return
+    }
+    if (!this.store.addMessage(value)) return
     if (message.role === 'assistant' && message.complete) this.store.completePendingUsers(stage.id)
-    if (message.role === 'user' && !conversation.titleLocked && conversation.title === '新会话') {
+    if (message.role === 'user' && !conversation.titleLocked && conversation.title === UNNAMED_CONVERSATION) {
       // The user's own words name it, not Antumi's note of a branch switch before them.
       const titleText = plainTeamMentions(withoutMessageNotes(text))
-      const first = titleText.split(/\r?\n/).map((line) => line.trim().replace(/\s+/g, ' ')).find(Boolean)
-      if (first) {
-        this.changed(this.store.update(conversation.id, { title: [...first].slice(0, 40).join('') }))
+      const title = openingTitle(titleText)
+      if (title) {
+        this.changed(this.store.update(conversation.id, { title }))
         return
       }
     }
@@ -3993,7 +5285,9 @@ export class ConversationService {
   }
 
   handleExit(sessionId: string, exitCode: number | null): void {
-    this.chats.handleExit(sessionId, exitCode)
+    // On Windows taskkill /F exits with code 1; mask intentional stops so stderr diagnostics are not reported as crashes.
+    const stopped = this.stopping.has(sessionId)
+    this.chats.handleExit(sessionId, stopped ? null : exitCode)
     this.readied.delete(sessionId)
     const current = this.store.bySession(sessionId)
     const pending = current && this.store.pendingLaunch(current.id)?.stage
@@ -4002,10 +5296,12 @@ export class ConversationService {
       return
     }
     this.releaseLaunch(sessionId)
-    const stopped = this.stopping.has(sessionId)
     if (current) {
+      if (current.taskId) this.renewalHandoffs.delete(current.id)
       const stage = this.store.activeStage(current.id)
       if (stage?.sessionId === sessionId) this.store.endStage(stage.id, stopped ? null : exitCode)
+      if (stage) this.stageSignIns.delete(stage.id)
+      if (stage) this.readOnlyMcp.delete(stage.id)
       void this.importHooks?.after(current.id).catch((error: unknown) => console.error('[antumi-core] observing imported session failed:', error))
       this.changed(this.store.update(current.id, { sessionId: null }))
     }
@@ -4063,6 +5359,16 @@ export class ConversationService {
           const launched = { sessionsRoot: this.sessionsRoot, conversationId: conversation.id, stageId: stage.id }
           if (info.exited) await removeLaunch(launched).catch((error: unknown) => console.error(`[antumi-core] removing launch files of stage ${stage.id} failed`, error))
           else this.launches.set(info.sessionId, { ...launched, at: stage.startedAt })
+          // Only a deferred leader or team member handoff is named after its stage. The first message consumes it.
+          if (!info.exited && ((conversation.readOnlyByInstruction && this.squadLeader?.(conversation)) || conversation.squadRunId)
+            && this.store.maxSequence(conversation.id) === stage.receivedSequence) {
+            const file = path.join(this.sessionsRoot, conversation.id, 'handoffs', `${stage.id}.md`)
+            const saved = await stat(file).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error
+              return null
+            })
+            if (saved) this.renewalHandoffs.set(conversation.id, handoffMessage.bind(null, file))
+          }
           await this.chats.open(this.chatStage(conversation, stage), info.sessionId, this.store.chatOffset(stage.id), false)
           // A question left open across a restart has no browser navigation waiting on it now.
           if (!info.exited) this.chats.cancelAsks(conversation.id)
@@ -4077,6 +5383,7 @@ export class ConversationService {
     for (const stage of this.store.missingContextStages()) {
       try {
         const items = this.stageChatItems(stage.conversationId, stage.id)
+        this.rememberContext(stage.conversationId, items)
         if (!items.some((item) => item.kind === 'state')) this.store.setStageContext(stage.id, null)
       } catch (error) {
         console.error(`[antumi-core] restoring context of stage ${stage.id} failed`, error)
@@ -4155,6 +5462,26 @@ export class ConversationService {
     }
   }
 
+  // The parent's latest messages, as they stand when the helper is opened with them; its first
+  // message points its agent at them, as a handoff does (pendingHelperContext).
+  private async writeHelperContext(id: string, parent: Conversation): Promise<void> {
+    const file = this.helperContextPath(id)
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+    await writeFile(file, buildHelperContext(parent, this.store.latestMessages(parent.id, HELPER_CONTEXT_MESSAGES)), { mode: 0o600 })
+  }
+
+  private helperContextPath(id: string): string {
+    return path.join(this.sessionsRoot, id, 'handoffs', 'main-context.md')
+  }
+
+  // A helper opened with its parent's context, before its first message has gone.
+  private async pendingHelperContext(id: string): Promise<string | null> {
+    const conversation = this.store.get(id)
+    if (!conversation || !isHelper(conversation) || this.store.maxSequence(id) > 0) return null
+    const file = this.helperContextPath(id)
+    return await stat(file).then(() => file, () => null)
+  }
+
   private launchBusy(stageId: string): boolean {
     return this.preparing.has(stageId) || [...this.launches.values()].some((launched) => launched.stageId === stageId)
   }
@@ -4167,19 +5494,33 @@ export class ConversationService {
   }
 
   private withChat(conversation: Conversation): Conversation {
-    const turn = conversation.sessionId ? this.chats.activity(conversation.id) : null
+    const held = this.awaitsPlugins(conversation.id)
+    const turn = conversation.sessionId ? held ? 'running' : this.chats.activity(conversation.id) : null
     const chosen = this.store.chatOptions(conversation.id)
     const chatOptions = {
       permissionMode: chosen.permissionMode ?? null,
       model: chosen[conversation.agent]?.model ?? null,
       effort: chosen[conversation.agent]?.effort ?? null,
-      account: chosen[conversation.agent]?.account ?? null
+      account: chosen[conversation.agent]?.account ?? null,
+      ...(chosen[conversation.agent]?.serviceTier ? { serviceTier: chosen[conversation.agent]?.serviceTier } : {})
+    }
+    // So a handoff menu shows what another agent would take over on, and leaves it be.
+    const agentChoices: Record<string, { account?: string; serviceTier?: string }> = {}
+    for (const agent of Object.keys(chosen)) {
+      if (!isAgentKind(agent) || agent === conversation.agent) continue
+      const account = this.keptAccount(conversation.id, agent, chosen)
+      const serviceTier = chosen[agent]?.serviceTier
+      if (account || serviceTier) agentChoices[agent] = { ...(account ? { account } : {}), ...(serviceTier ? { serviceTier } : {}) }
     }
     // A suggestion is for the idle composer; one the settings turned off since is not shown.
-    const suggestion = turn === 'idle' && this.promptSuggestions ? this.chats.suggestion(conversation.id) : null
-    const request = turn ? this.chats.request(conversation.id) : null
+    const suggestion = turn === 'idle' && this.promptSuggestions[conversation.agent] ? this.chats.suggestion(conversation.id) : null
+    const userQuestion = this.userQuestions?.request(conversation.id) ?? null
+    const request = turn && !held ? this.chats.request(conversation.id) ?? userQuestion : null
     const doing = turn === 'running' ? this.chats.doing(conversation.id) : null
-    const betweenTurns = turn === 'running' && this.chats.betweenTurns(conversation.id)
+    const silentSince = turn === 'running' ? this.chats.silentSince(conversation.id) : null
+    const stuckSince = turn === 'running' ? this.chats.stuckSince(conversation.id) : null
+    // Also while it awaits: a background subagent may ask after the turn that sent it has ended.
+    const betweenTurns = (turn === 'running' || turn === 'awaiting') && this.chats.betweenTurns(conversation.id)
     const starting = this.launching.has(conversation.id) || this.configurationChanges.has(conversation.id)
     const activeKey = turn && turn !== 'idle' && !betweenTurns && !starting ? this.chats.interruptTurnKey(conversation.id) : null
     // Managed calls, teams and startup cancellation keep their existing stop workflows.
@@ -4191,16 +5532,22 @@ export class ConversationService {
     return {
       ...conversation, providerChangePending,
       ...(this.delegationStatus ? { delegation: this.delegationStatus(conversation.id) } : {}),
-      ...(this.delegationDelivery ? { delegationDelivery: this.delegationDelivery.status(conversation.id) } : {}),
+      ...(this.delegationDelivery ? {
+        delegationDelivery: this.delegationDelivery.status(conversation.id),
+        delegationWaiting: this.delegationDelivery.waitingStatus?.(conversation.id) ?? null
+      } : {}),
       ...(preparing ? { preparing } : {}),
       starting,
       lastTurn: this.chats.lastTurn(conversation.id),
       chat: turn ? {
         turn, ...(interruptTurnKey ? { interruptTurnKey } : {}), ...(turn !== 'idle' ? { turnStartedAt: this.chats.turnStartedAt(conversation.id) } : {}),
+        ...(silentSince !== null ? { silentSince } : {}),
+        ...(stuckSince !== null ? { stuckSince } : {}),
         ...(suggestion ? { suggestion } : {}),
         ...(request ? { request } : {}), ...(doing ? { doing } : {}), ...(betweenTurns ? { betweenTurns } : {})
       } : null,
-      chatOptions, route
+      ...(userQuestion ? { userQuestion } : {}),
+      chatOptions, agentChoices, route
     }
   }
 
@@ -4235,7 +5582,7 @@ function quickProviderOf(decision: RouteDecision): QuickProvider | undefined {
   const { route, apiKey } = decision
   // The user may keep these off a provider whose accounts must not see more than the agent sends.
   if (route.smallJobs === 'account') return undefined
-  if (route.smallJobs === 'off') throw new Rejection('model-provider-small-jobs-off', `服务商「${route.name}」设置了不做标题、翻译这类小任务`)
+  if (route.smallJobs === 'off') throw new Rejection('model-provider-small-jobs-off', `模型服务商「${route.name}」设置了不做标题、翻译这类小任务`)
   return { endpoint: { wire: route.wire, baseUrl: route.baseUrl, anthropic: route.anthropic }, apiKey, model: route.smallModel, routeKey: route.key, headers: route.headers ?? {} }
 }
 

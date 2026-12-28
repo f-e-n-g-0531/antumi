@@ -1,13 +1,42 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentUsage, UsageWindow } from '@antumi/protocol'
-import { elapsedPercent, spendNote, subscriptionText, walletText, windowLabel } from './usage-format'
+import { elapsedPercent, sharedWindowModel, spendNote, subscriptionText, walletText, windowLabel } from './usage-format'
 
 const window = (kind: UsageWindow['kind'], model: string | null = null): UsageWindow => ({ kind, model, usedPercent: 9, windowMinutes: 1, resetsAt: null })
 
 describe('windowLabel', () => {
   it('names each window by its period, and a model-specific one by its model too', () => {
-    expect([window('session'), window('weekly'), window('weekly', 'Opus'), window('monthly'), window('monthly', 'API')].map(windowLabel)).toEqual(['5h', '本周', 'Opus 本周', '本月', 'API 本月'])
-    expect([window('daily'), window('daily', 'Gemini Pro')].map(windowLabel)).toEqual(['今天', 'Gemini Pro 今天'])
+    expect([window('session'), window('weekly'), window('weekly', 'Opus'), window('monthly'), window('monthly', 'API')].map((entry) => windowLabel(entry))).toEqual(['5h', '本周', 'Opus 本周', '本月', 'API 本月'])
+    expect([window('daily'), window('daily', 'Gemini Pro')].map((entry) => windowLabel(entry))).toEqual(['今天', 'Gemini Pro 今天'])
+  })
+
+  it('handles a model on every kind and drops a trailing slash', () => {
+    expect([window('session', 'opencode-go/'), window('weekly', 'opencode-go/'), window('monthly', 'opencode-go/')].map((entry) => windowLabel(entry))).toEqual([
+      'opencode-go 5h', 'opencode-go 本周', 'opencode-go 本月'
+    ])
+    expect(windowLabel(window('weekly', 'opencode-go/'), true)).toBe('本周')
+  })
+})
+
+describe('sharedWindowModel', () => {
+  it('is true only for several windows sharing one non-empty model', () => {
+    const go = [window('session', 'opencode-go/'), window('weekly', 'opencode-go/'), window('monthly', 'opencode-go/')]
+    expect(sharedWindowModel(go)).toBe(true)
+    expect(sharedWindowModel([window('session', 'opencode-go/')])).toBe(false)
+    expect(sharedWindowModel([window('session', 'opencode-go/'), window('weekly')])).toBe(false)
+    expect(sharedWindowModel([window('session', 'Opus'), window('weekly', 'Sonnet')])).toBe(false)
+    expect(sharedWindowModel([window('session', ''), window('weekly', '')])).toBe(false)
+  })
+
+  it('gives a window known only by its length that length, where it is not the usual one of its kind', () => {
+    const known = (kind: UsageWindow['kind'], windowMinutes: number, model: string | null = null) => windowLabel({ ...window(kind, model), windowMinutes, kindFromLength: true })
+    expect([known('session', 300), known('session', 300, 'Large'), known('session', 90), known('session', 90, 'Large'), known('session', 180)]).toEqual(['5h', 'Large 5h', '1 小时 30 分', 'Large 1 小时 30 分', '3 小时'])
+    expect([known('daily', 1440), known('daily', 4320), known('weekly', 10_080), known('weekly', 20_160)]).toEqual(['今天', '3 天', '本周', '14 天'])
+    expect([28, 30, 31].map((days) => known('monthly', days * 1440))).toEqual(['本月', '本月', '本月'])
+  })
+
+  it('calls a window what its service calls it, with its model', () => {
+    expect([window('monthly'), window('monthly', 'Large')].map((each) => windowLabel({ ...each, kindFromLength: true, label: '加量包' }))).toEqual(['加量包', 'Large 加量包'])
   })
 })
 

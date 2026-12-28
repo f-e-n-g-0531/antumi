@@ -1,17 +1,17 @@
 import { z } from 'zod'
 import { addedPatch, browserToolKind, CONTEXT_COMPACTED, editPatch, takeImageMarkers, type ChatDiff, type ChatImage, type ChatItem, type ChatModel, type ChatModelRequest, type ChatOption, type ChatTurnActivity, type ChatTurnState, type ModelTokens } from '@antumi/protocol'
-import { createRequestDraft, finalizeRequestDraft, recordVisibleText, visibleOutputTokens, type RequestDraft } from '../../turn-requests'
+import { createRequestDraft, finalizeRequestDraft, recordOutput, recordToolOutput, recordVisibleText, visibleOutputTokens, type RequestDraft } from '../../turn-requests'
 import { offeredCommand } from '../../agent-commands'
 import { AntumiRequests } from '../../antumi-requests'
 import { describeBrowserTool, showBrowserInput } from '../../browser-tools'
 import { withoutCost } from '../../model-metering'
 import { messageText, steerRefusedText, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatRecord, type ChatStageOptions, type StageMessage } from '../../chat-driver'
-import { ChatItems, clip } from '../../chat-items'
+import { ChatItems, clip, clipInput } from '../../chat-items'
 import { ChatQueue } from '../../chat-queue'
 import { StageState } from '../../chat-stage-state'
 import { keepImageBlocks, markKeptImages, stripImageBytes } from '../../image-frames'
 import { Rejection } from '../../rejection'
-import { PLAN_NOTE, PLAN_RUN, PLAN_SAVED, planContinue } from '../../plan-replies'
+import { PLAN_NOTE, PLAN_RUN, PLAN_SAVED, isPlanRun, planContinue, planLanguage } from '../../plan-replies'
 import { piStartMode } from './pi-command'
 import { parsePiModelId, PiModel, piModelId, piModels } from './pi-models'
 import { isPiMode, PI_MODE_COMMAND, type PiMode } from './pi-modes'
@@ -51,7 +51,7 @@ const ToolEvent = z.looseObject({
   result: z.looseObject({ content: z.array(z.unknown()).optional(), structuredContent: z.unknown().optional(), details: z.unknown().optional() }).optional(),
   isError: z.boolean().optional()
 })
-const UiRequest = z.looseObject({ id: z.string(), method: z.string(), message: z.string().optional(), notifyType: z.string().optional() })
+const UiRequest = z.looseObject({ id: z.string(), method: z.string(), title: z.string().optional(), message: z.string().optional(), options: z.array(z.string()).catch([]).optional(), notifyType: z.string().optional(), timeout: z.number().optional() })
 const CompactionEnd = z.looseObject({ result: z.unknown().optional(), aborted: z.boolean().optional(), errorMessage: z.string().optional() })
 const Settled = z.looseObject({ aborted: z.boolean().optional() })
 const TextBlock = z.looseObject({ type: z.literal('text'), text: z.string() })
@@ -122,7 +122,7 @@ function toolInput(name: string, args: Record<string, unknown>): string | null {
   if (['read', 'edit', 'write', 'grep', 'find', 'ls'].includes(name)) return null
   const browser = browserToolKind(name)
   if (browser && !showBrowserInput(browser)) return null
-  return Object.keys(args).length ? clip(JSON.stringify(args, null, 2), 4000) : null
+  return Object.keys(args).length ? clipInput(name, args) : null
 }
 
 // What an edit or a write changes, from its arguments: Pi's edit replaces oldText with newText, or
@@ -164,6 +164,9 @@ export class PiRpc implements ChatDriver {
   private readonly steering = new Map<string, Steer>()
   // Plans waiting for the user, by request id, until a message answers them.
   private readonly plans = new Map<string, string>()
+  // Extension dialogs shown as chat items, by their Antumi request id, and Pi's id back to it.
+  private readonly ui = new Map<string, { piId: string; deadline: number | null }>()
+  private readonly uiPi = new Map<string, string>()
   private stateRead = false
   private modelsRead = false
   private models: PiModel[] = []
@@ -207,6 +210,7 @@ export class PiRpc implements ChatDriver {
     else if (record.dir === 'answer') {
       // A plan put aside (see waitingPlans); any other answer is to Antumi's own question.
       if (this.plans.has(record.requestId)) this.resolvePlan(record.requestId, record.resolution, null, record.at)
+      else if (this.ui.has(record.requestId)) this.resolveExtension(record.requestId, { cancelled: true }, record.at)
       else this.antumi.apply(record)
     } else if (record.dir === 'exit') {
       this.exited = true
@@ -214,6 +218,7 @@ export class PiRpc implements ChatDriver {
       if (!this.ready() && this.options.resume && /session/i.test(record.stderr) && /not found|no such|does not exist|ENOENT/i.test(record.stderr)) this.lost = true
       this.finish(this.stopping ? 'interrupted' : 'failed', this.startError ?? (record.stderr.trim() || 'Pi 进程已退出'), record.at)
       for (const requestId of [...this.plans.keys()]) this.resolvePlan(requestId, 'cancelled', null, record.at)
+      this.cancelExtensions(record.at)
     }
     this.publishOptions()
     this.state.set({ queued: this.queue.first, queue: this.queue.view, steerable: this.canSteer() })
@@ -238,16 +243,16 @@ export class PiRpc implements ChatDriver {
   failure(): string | null { return this.startError ?? (this.exited && !this.stateRead ? 'Pi 进程已退出' : null) }
   sessionLost(): boolean { return this.lost }
   activeTurnRef(): string | null { return this.turn?.ref ?? null }
-  activity(): ChatTurnActivity { return this.antumi.pending || (!this.turn && this.plans.size) ? 'awaiting' : this.turn || this.changing() ? 'running' : 'idle' }
+  activity(): ChatTurnActivity { return this.antumi.pending || this.ui.size || (!this.turn && this.plans.size) ? 'awaiting' : this.turn || this.changing() ? 'running' : 'idle' }
   providerSessionId(): string | null { return this.persisted ? this.sessionFile : null }
   canSteer(): boolean { return Boolean(this.turn) && !this.stopping }
-  queuedToSend() { return this.ready() && !this.turn && !this.changing() ? this.queue.next() : null }
+  queuedToSend() { return this.ready() && !this.turn && !this.ui.size && !this.changing() ? this.queue.next() : null }
   takeTurnRequests(): Array<{ turn: string; requests: ChatModelRequest[] }> { const taken = this.turnRequests; this.turnRequests = []; return taken }
   takeMessages(): StageMessage[] { const taken = this.messages; this.messages = []; return taken }
   waitingPlans(): string[] { return this.turn ? [] : [...this.plans.keys()] }
 
   explainFailure(stderr: string): string | null {
-    if (/No API key found/i.test(stderr)) return '没有可用的模型：在终端运行 pi，用 /login 登录模型服务商，或设置服务商的 API key'
+    if (/No API key found/i.test(stderr)) return '没有可用的模型：在终端运行 pi，用 /login 登录模型服务商，或设置模型服务商的 API key'
     if (/unknown (option|flag)|--mode/i.test(stderr)) return `这个 Pi 版本不支持 Antumi 的启动参数，请升级 Pi`
     return null
   }
@@ -313,23 +318,37 @@ export class PiRpc implements ChatDriver {
   }
 
   respond(requestId: string, answer: ChatAnswer): unknown[] {
+    const ui = this.ui.get(requestId)
+    if (ui) {
+      const item = this.items.get(requestId)
+      if (item?.kind === 'approval') return [{ type: 'extension_ui_response', id: ui.piId, confirmed: answer.decision === 'allow' }]
+      const choice = answer.answers?.choice?.[0] ?? answer.choice
+      const option = item?.kind === 'question' ? item.questions[0]?.options.find((option) => option.id === choice) : undefined
+      if (answer.decision === 'deny') return [{ type: 'extension_ui_response', id: ui.piId, cancelled: true }]
+      if (!option) throw new Rejection('chat-option-invalid', '请选择 Pi 提供的选项')
+      return [{ type: 'extension_ui_response', id: ui.piId, value: option.label }]
+    }
     if (!this.plans.has(requestId)) throw new Rejection('chat-request-gone', '这个请求已结束')
     if (this.turn) throw new Rejection('chat-busy', 'Pi 正在处理上一条消息')
     // Keeping it for later, or sending it back, is one more turn in plan mode; carrying it out is
-    // the next turn, in the mode picked for it.
-    if (answer.saved) return [this.prompt(this.next('prompt'), PLAN_SAVED, []).wire]
-    if (answer.decision === 'deny') return [this.prompt(this.next('prompt'), planContinue(answer.message), []).wire]
+    // the next turn, in the mode picked for it. Either may leave the mode picked since.
+    const plan = this.planText(requestId)
+    const switchTo = (mode: string) => ({ id: this.next('option'), type: 'prompt', message: `/${PI_MODE_COMMAND} ${mode}` })
+    const after = (message: string) => ({ id: `pi-prompt-${this.serial + 2}`, type: 'prompt', message })
+    const planOn = (text: string) => this.mode === 'plan' ? [this.prompt(this.next('prompt'), text, []).wire] : [switchTo('plan'), after(`${PLAN_NOTE}\n\n${text}`)]
+    if (answer.saved) return planOn(PLAN_SAVED[planLanguage(plan)])
+    if (answer.decision === 'deny') return planOn(planContinue(answer.message, plan))
     if (this.options.planOnly || this.options.readOnly) throw new Rejection('plan-only', '此阶段只能规划，请先保存计划')
     const mode = answer.mode ?? (answer.decision === 'allowForSession' ? 'acceptEdits' : 'ask')
     if (mode === 'plan' || !this.permissionModes().includes(mode)) throw new Rejection('chat-option-invalid', `Pi 不能在 ${mode} 模式执行计划`)
-    const switched = { id: this.next('option'), type: 'prompt', message: `/${PI_MODE_COMMAND} ${mode}` }
-    const run = { id: `pi-prompt-${this.serial + 2}`, type: 'prompt', message: PLAN_RUN }
-    return [switched, run]
+    return [switchTo(mode), after(PLAN_RUN[planLanguage(plan)])]
   }
 
   interrupt(): unknown[] {
-    if (!this.turn) throw new Rejection('chat-idle', '没有正在执行的回合')
-    return [{ id: this.next('abort'), type: 'abort' }]
+    if (!this.turn && !this.ui.size) throw new Rejection('chat-idle', '没有正在执行的回合')
+    const cancelled = [...this.ui.values()].map(({ piId }) => ({ type: 'extension_ui_response', id: piId, cancelled: true }))
+    // Abort before releasing a tool hook that is waiting for an extension dialog.
+    return this.turn ? [{ id: this.next('abort'), type: 'abort' }, ...cancelled] : cancelled
   }
 
   logged(frame: unknown): unknown | null {
@@ -378,7 +397,15 @@ export class PiRpc implements ChatDriver {
     const parsed = Command.safeParse(raw)
     if (!parsed.success) return
     const frame = parsed.data
-    if (frame.type === 'extension_ui_response' && frame.id) { this.owed.delete(frame.id); return }
+    if (frame.type === 'extension_ui_response' && frame.id) {
+      this.owed.delete(frame.id)
+      const requestId = this.uiPi.get(frame.id)
+      if (requestId) {
+        const answer = z.looseObject({ confirmed: z.boolean().optional(), value: z.string().optional(), cancelled: z.boolean().optional() }).safeParse(raw).data
+        this.resolveExtension(requestId, answer ?? { cancelled: true }, at)
+      }
+      return
+    }
     if (!frame.id) return
     this.sentIds.add(frame.id)
     this.requests.set(frame.id, frame)
@@ -392,7 +419,7 @@ export class PiRpc implements ChatDriver {
     const eventRef = ref ?? `pi:${this.turns + 1}`
     this.turns++
     this.queue.sent(ref)
-    this.answerPlans(at)
+    this.answerPlans(at, message)
     this.open(eventRef, frame.id, message, images, at)
   }
 
@@ -404,11 +431,17 @@ export class PiRpc implements ChatDriver {
     this.messages.push({ role: 'user', text: messageText(message, images), eventKey: `chat:${ref}:user`, complete: false })
   }
 
-  // A message answers the plans waiting by the mode it goes in: plan keeps planning, any other
-  // carries them out.
-  private answerPlans(at: number): void {
+  // A message in plan mode keeps planning, and the plan's own run message carries it out; any other
+  // leaves the plans waiting.
+  private answerPlans(at: number, message: string): void {
+    if (this.mode !== 'plan' && !isPlanRun(message)) return
     const resolution = this.mode === 'plan' ? 'denied' : this.mode === 'ask' ? 'allowed' : 'allowedForSession'
     for (const requestId of [...this.plans.keys()]) this.resolvePlan(requestId, resolution, this.mode === 'plan' ? null : this.mode, at)
+  }
+
+  private planText(requestId: string): string | null {
+    const item = this.items.get(this.plans.get(requestId) ?? '')
+    return item?.kind === 'approval' ? item.detail : null
   }
 
   private resolvePlan(requestId: string, resolution: 'allowed' | 'allowedForSession' | 'denied' | 'cancelled', mode: PiMode | null, at: number): void {
@@ -416,6 +449,51 @@ export class PiRpc implements ChatDriver {
     this.plans.delete(requestId)
     const item = itemId ? this.items.get(itemId) : undefined
     if (item?.kind === 'approval') this.items.put({ ...item, resolution, ...(mode ? { mode } : {}) }, at)
+  }
+
+  requestDeadlines(): { requestId: string; at: number }[] {
+    return [...this.ui].flatMap(([requestId, { deadline }]) => deadline === null ? [] : [{ requestId, at: deadline }])
+  }
+
+  private resolveExtension(requestId: string, answer: { confirmed?: boolean; value?: string; cancelled?: boolean }, at: number): void {
+    const ui = this.ui.get(requestId)
+    if (!ui) return
+    this.ui.delete(requestId)
+    this.uiPi.delete(ui.piId)
+    const item = this.items.get(requestId)
+    if (item?.kind === 'approval') {
+      const resolution = answer.cancelled || answer.confirmed === undefined ? 'cancelled' : answer.confirmed ? 'allowed' : 'denied'
+      this.items.put({ ...item, resolution }, at)
+    } else if (item?.kind === 'question') {
+      const value = answer.cancelled ? undefined : answer.value
+      const choice = item.questions[0]?.options.find((option) => option.label === value)?.id ?? value
+      this.items.put({ ...item, answers: choice === undefined ? null : { choice: [choice] }, resolution: choice === undefined ? 'cancelled' : 'answered' }, at)
+    }
+  }
+
+  private cancelExtensions(at: number): void {
+    for (const requestId of this.ui.keys()) this.resolveExtension(requestId, { cancelled: true }, at)
+  }
+
+  private askExtension(request: z.infer<typeof UiRequest>, at: number): void {
+    const requestId = `pi-ui:${request.id}`
+    const deadline = request.timeout ? at + Math.max(1, request.timeout) : null
+    this.ui.set(requestId, { piId: request.id, deadline })
+    this.uiPi.set(request.id, requestId)
+    if (request.method === 'confirm') {
+      this.items.put({
+        id: requestId, kind: 'approval', requestId, tool: 'pi-extension', title: request.title ?? '确认',
+        detail: request.message ?? null, toolItemId: null, decisions: ['allow', 'deny'], resolution: null
+      }, at)
+      return
+    }
+    const title = request.title ?? '选择'
+    const options = (request.options ?? []).map((label, index) => ({ id: String(index), label, description: null }))
+    this.items.put({
+      id: requestId, kind: 'question', requestId,
+      questions: [{ id: 'choice', header: title, question: title, options, multiSelect: false, freeTextField: false }],
+      answers: null, resolution: null
+    }, at)
   }
 
   private receive(raw: unknown, at: number): void {
@@ -502,6 +580,7 @@ export class PiRpc implements ChatDriver {
       case 'extension_ui_request': {
         const request = UiRequest.safeParse(raw).data
         if (!request) return
+        if (!this.stopping && (request.method === 'confirm' || (request.method === 'select' && request.options?.length))) { this.askExtension(request, at); return }
         if (DIALOGS.has(request.method)) this.owed.set(request.id, { type: 'extension_ui_response', id: request.id, cancelled: true })
         else if (request.method === 'notify' && request.message) this.items.notice(request.notifyType === 'error' ? 'error' : request.notifyType === 'warning' ? 'warning' : 'info', request.message, at)
         return
@@ -525,7 +604,7 @@ export class PiRpc implements ChatDriver {
       const error = response.error ?? `Pi 拒绝了 ${response.command}`
       if (id === HANDSHAKE.state || id === HANDSHAKE.models) { this.startError = `Pi ${response.command}: ${error}`; return }
       if (id === HANDSHAKE.commands) return
-      if (initial && request.type === 'set_model' && this.onProviderModel('model')) { this.startError = `Pi 没能切到服务商的模型：${error}`; return }
+      if (initial && request.type === 'set_model' && this.onProviderModel('model')) { this.startError = `Pi 没能切到模型服务商的模型：${error}`; return }
       if (initial) { this.items.notice('warning', `Pi 未采用保存的${request.type === 'set_model' ? '模型' : ' effort'}：${error}`, at); this.nextInitial(at); return }
       const mode = this.options.lockdown ? null : modeCommand(request)
       if (mode) {
@@ -589,7 +668,7 @@ export class PiRpc implements ChatDriver {
         const steer = this.steering.get(id)
         if (steer) { this.steered(id, null, at, disposition === 'started'); return }
         // A command Pi ran itself, without the model: the turn is over.
-        if (disposition === 'handled' && this.turn?.request === id) this.finish('completed', null, at)
+        if (disposition === 'handled' && this.turn?.request === id) this.finish(this.stopping ? 'interrupted' : 'completed', null, at)
         return
       }
     }
@@ -622,7 +701,7 @@ export class PiRpc implements ChatDriver {
   private afterHandshake(at: number): void {
     if (!this.stateRead || !this.modelsRead || this.catalogOnly) return
     if (!this.model && this.models.length === 0) {
-      this.startError = '没有可用的模型：在终端运行 pi，用 /login 登录模型服务商，或设置服务商的 API key'
+      this.startError = '没有可用的模型：在终端运行 pi，用 /login 登录模型服务商，或设置模型服务商的 API key'
       return
     }
     const preferred = this.options.preferred ?? {}
@@ -647,7 +726,7 @@ export class PiRpc implements ChatDriver {
         this.initial.set(id, this.change(choice.option, choice.value, id))
         return
       } catch {
-        if (this.onProviderModel(choice.option)) { this.startError = `Pi 没有提供服务商的模型 ${choice.value}`; return }
+        if (this.onProviderModel(choice.option)) { this.startError = `Pi 没有提供模型服务商的模型 ${choice.value}`; return }
         this.items.notice('warning', `Pi 未采用保存的 ${choice.option === 'model' ? '模型' : 'effort'}: ${choice.value}`, at)
       }
     }
@@ -688,11 +767,20 @@ export class PiRpc implements ChatDriver {
     turn.sawStream = true
     const event = update.assistantMessageEvent
     if (event.type === 'text_delta') {
-      if (turn.currentRequest) recordVisibleText(turn.currentRequest, event.delta ?? '', at)
+      if (turn.currentRequest) {
+        recordVisibleText(turn.currentRequest, event.delta ?? '', at)
+        recordOutput(turn.currentRequest, at)
+      }
     } else if (event.type === 'thinking_start' || event.type === 'thinking_delta') {
-      if (turn.currentRequest) turn.currentRequest.hadThinking = true
+      if (turn.currentRequest) {
+        turn.currentRequest.hadThinking = true
+        recordOutput(turn.currentRequest, at)
+      }
     } else if (event.type === 'toolcall_start' || event.type === 'toolcall_delta') {
-      if (turn.currentRequest) turn.currentRequest.hadToolCall = true
+      if (turn.currentRequest) {
+        turn.currentRequest.hadToolCall = true
+        recordToolOutput(turn.currentRequest, at)
+      }
     }
     if (event.type === 'text_delta' || event.type === 'thinking_delta') {
       const kind = event.type === 'text_delta' ? 'assistant' : 'reasoning'
@@ -728,21 +816,18 @@ export class PiRpc implements ChatDriver {
     if (message.stopReason === 'error' && !this.stopping) turn.error = message.errorMessage?.trim() || message.diagnostics?.find((entry) => entry.error)?.error?.message?.trim() || 'Pi 请求失败'
     else if (message.stopReason) turn.error = null
     const rawBlocks = Array.isArray(message.content) ? message.content : []
-    const hadToolCall = Boolean(turn.currentRequest?.hadToolCall) || message.stopReason === 'toolUse' || rawBlocks.some((block) => block.type === 'toolCall')
-    const hadThinking = Boolean(turn.currentRequest?.hadThinking) || rawBlocks.some((block) => block.type === 'thinking')
-    const outputTokens = visibleOutputTokens({
-      totalOutput: message.usage?.output,
-      thinkingTokens: message.usage?.reasoning,
-      hadThinking,
-      hadToolCall
-    })
-    if (turn.sawStream) {
-      turn.requests.push({
-        startedAt: turn.currentRequest?.startedAt ?? null,
-        firstTextAt: turn.currentRequest?.firstTextAt ?? null,
-        streamEndedAt: turn.currentRequest?.streamEndedAt ?? null,
-        outputTokens
+    if (turn.sawStream || message.usage) {
+      const draft = turn.currentRequest ?? createRequestDraft(null)
+      draft.hadToolCall ||= message.stopReason === 'toolUse' || rawBlocks.some((block) => block.type === 'toolCall')
+      draft.hadThinking ||= rawBlocks.some((block) => block.type === 'thinking')
+      draft.reportedOutputTokens = message.usage?.output
+      draft.outputTokens = visibleOutputTokens({
+        totalOutput: message.usage?.output,
+        thinkingTokens: message.usage?.reasoning,
+        hadThinking: draft.hadThinking,
+        hadToolCall: draft.hadToolCall
       })
+      turn.requests.push(finalizeRequestDraft(draft))
     }
     turn.currentRequest = null
     const usage = message.usage
@@ -818,6 +903,7 @@ export class PiRpc implements ChatDriver {
     const turn = this.turn
     if (!turn) return
     for (const item of this.items.list()) if ((item.kind === 'assistant' || item.kind === 'reasoning') && item.streaming) this.items.put({ ...item, streaming: false }, at)
+    this.cancelExtensions(at)
     this.items.settleTools(state === 'failed' ? 'failed' : 'interrupted', at)
     if (turn.sawStream && turn.currentRequest) {
       turn.requests.push(finalizeRequestDraft(turn.currentRequest))

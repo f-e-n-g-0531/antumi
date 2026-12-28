@@ -27,7 +27,7 @@ function bootstrap(kind: AgentKind, options: ChatStageOptions): ChatRecord[] {
     const model = JSON.stringify(['test', 'model'])
     const configs = [
       { id: 'model', category: 'model', name: 'Model', currentValue: model, options: [{ value: model, name: 'Test model' }] },
-      { id: 'antumi.permissionMode', category: 'mode', name: 'Mode', currentValue: 'ask', options: DSH_MODES.map((value) => ({ value, name: value })) }
+      { id: 'antumi.permissionMode', category: 'mode', name: 'Mode', currentValue: 'workspace-write', options: DSH_MODES.map((value) => ({ value, name: value })) }
     ]
     due()
     receive({ id: 'dsh-init', result: { protocolVersion: 1, _meta: { antumiDshRuntime: DSH_RUNTIME_VERSION } } })
@@ -88,9 +88,9 @@ describe('provider agents share reliable failure handling', () => {
       await host.send(stage.conversationId, 'first')
       daemon.emit(sessionId, { id: 'antumi-turn-1', result: { turn: { id: 'turn-1' } } })
       await host.send(stage.conversationId, 'steer', [], false, true, 'steer')
-      expect(ChatLog.of(root, stage.conversationId, stage.stageId).read().records.filter((record) => record.dir === 'receipt' && record.ref === 'steer')).toEqual([])
+      expect([...ChatLog.of(root, stage.conversationId, stage.stageId).records()].filter((record) => record.dir === 'receipt' && record.ref === 'steer')).toEqual([])
       daemon.emit(sessionId, { id: 'antumi-steer-1', error: { code: -32600, message: 'no active turn' } })
-      const records = ChatLog.of(root, stage.conversationId, stage.stageId).read().records
+      const records = [...ChatLog.of(root, stage.conversationId, stage.stageId).records()]
       expect(records.filter((record) => record.dir === 'undelivered' && record.ref === 'steer')).toMatchObject([{ requeued: true }])
       host.forget(sessionId, stage.stageId)
       await host.open(stage, sessionId, 0, true)

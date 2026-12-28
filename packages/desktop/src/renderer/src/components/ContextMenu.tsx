@@ -4,7 +4,8 @@ import { CheckIcon, ChevronRightIcon } from './icons'
 import { useOccludesBrowser } from '../browser-occlusion'
 
 // origin: what the menu was opened on, so that only a scroll moving it closes the menu.
-export type MenuPoint = { x: number; y: number; origin?: Element }
+// flipY: where the menu should end if it opens upwards, clear of its button.
+export type MenuPoint = { x: number; y: number; flipY?: number; origin?: Element }
 
 // Opened from the keyboard (context-menu key, Shift+F10) there is no pointer, so it opens under the row.
 export function menuPoint(event: MouseEvent<HTMLElement>, anchor = event.currentTarget): MenuPoint {
@@ -29,7 +30,7 @@ export function originScrollers(origin: Nested | null | undefined): ReadonlySet<
 }
 
 const EDGE = 8
-const ITEMS = ':scope > [role^="menuitem"]:not(:disabled), :scope > [data-menu-scroll] > [role^="menuitem"]:not(:disabled), :scope > :not([role="menu"]) > [data-menu-group] > [role^="menuitem"]:not(:disabled)'
+const ITEMS = ':scope > [role^="menuitem"]:not(:disabled), :scope > [data-menu-scroll] > [role^="menuitem"]:not(:disabled), :scope > .menu-row > [role^="menuitem"]:not(:disabled), :scope > :not([role="menu"]) > [data-menu-group] > [role^="menuitem"]:not(:disabled)'
 
 // IME candidate selection uses ArrowDown/ArrowUp/Escape; the menu must not steal them mid-composition.
 export function shouldHandleMenuKey(event: { isComposing?: boolean; keyCode?: number }): boolean {
@@ -53,7 +54,8 @@ export function placeContextMenu(
   const x = align === 'end'
     ? Math.min(Math.max(EDGE, at.x - width), viewport.width - width - EDGE)
     : at.x + width > viewport.width - EDGE ? Math.max(EDGE, at.x - width) : at.x
-  const y = above || at.y + height > viewport.height - EDGE ? Math.max(EDGE, at.y - height - (above ? 4 : 0)) : at.y
+  const bottom = above ? at.y - 4 : at.flipY ?? at.y
+  const y = above || at.y + height > viewport.height - EDGE ? Math.max(EDGE, bottom - height) : at.y
   return { x, y }
 }
 
@@ -89,6 +91,36 @@ export function liftMenuPopover(element: {
 
 export function menuItems<T = HTMLElement>(menu: { querySelectorAll(selector: string): Iterable<T> }): T[] {
   return [...menu.querySelectorAll(ITEMS)]
+}
+
+// A single-key menu shortcut fires only on plain keystrokes outside text inputs.
+export function shortcutTarget<T extends { dataset: { menuShortcut?: string } }>(
+  items: readonly T[],
+  event: { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; isComposing?: boolean; keyCode?: number },
+  activeTag?: string | null
+): T | null {
+  if (!shouldHandleMenuKey(event) || event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return null
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return null
+  const key = event.key.toLowerCase()
+  return items.find((item) => item.dataset.menuShortcut === key) ?? null
+}
+
+// Where the keyboard starts in a menu: in one that opens on a choice, at the one made, as a select does.
+export function firstFocused<T extends { getAttribute(name: string): string | null }>(items: readonly T[]): T | undefined {
+  const chosen = items.find((item) => item.getAttribute('role') === 'menuitemradio' && item.getAttribute('aria-checked') === 'true')
+  return items[0]?.getAttribute('role') === 'menuitemradio' && chosen ? chosen : items[0]
+}
+
+// The item a key goes to from the one at `current` (-1: from none), round the ends with the arrows;
+// null for a key that is not the menu's.
+export function menuKeyTarget(key: string, current: number, count: number): number | null {
+  switch (key) {
+    case 'ArrowDown': return (current + 1) % count
+    case 'ArrowUp': return current < 0 ? count - 1 : (current - 1 + count) % count
+    case 'Home': return 0
+    case 'End': return count - 1
+    default: return null
+  }
 }
 
 // The items of whichever menu (or open submenu) holds the focus.
@@ -143,7 +175,7 @@ export function ContextMenu({ at, align = 'start', above = false, anchor, trigge
       setPlace(placeContextMenu(at, align, above, size, { width: clientWidth, height: clientHeight }))
     }
     position()
-    const first = element.querySelector<HTMLElement>('[data-menu-search]') ?? element.querySelector<HTMLElement>(ITEMS)
+    const first = element.querySelector<HTMLElement>('[data-menu-search]') ?? firstFocused(menuItems<HTMLElement>(element))
     first?.focus()
     const observer = new ResizeObserver(position)
     observer.observe(element)
@@ -165,13 +197,21 @@ export function ContextMenu({ at, align = 'start', above = false, anchor, trigge
         event.preventDefault()
         if (opener instanceof HTMLElement) opener.focus()
         onClose()
-      } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && panel.current) {
-        event.preventDefault()
+      } else if (panel.current) {
+        // In a search field these two are the caret's.
+        if ((event.key === 'Home' || event.key === 'End') && document.activeElement?.matches('input, textarea')) return
         const items = focusedMenuItems(panel.current)
-        const current = items.findIndex((item) => item === document.activeElement)
-        const step = event.key === 'ArrowDown' ? 1 : -1
-        const next = current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length
-        items[next]?.focus()
+        const next = menuKeyTarget(event.key, items.findIndex((item) => item === document.activeElement), items.length)
+        if (next !== null) {
+          event.preventDefault()
+          items[next]?.focus()
+          return
+        }
+        const match = shortcutTarget(items, event, document.activeElement?.tagName)
+        if (match) {
+          event.preventDefault()
+          match.click()
+        }
       }
     }
     document.addEventListener('pointerdown', onPointerDown, true)
@@ -221,26 +261,32 @@ export function ContextMenu({ at, align = 'start', above = false, anchor, trigge
   )
 }
 
-export function MenuItem({ label, icon, hint, danger, disabled, onSelect }: {
+export function MenuItem({ label, icon, hint, shortcut, danger, disabled, onSelect }: {
   label: string
   // Before the label; a menu gives every item one or none, so the labels line up.
   icon?: ReactNode
   hint?: string | null
+  // Single-key menu shortcut shown at the right and triggered while this menu is open.
+  shortcut?: string
   danger?: boolean
   disabled?: boolean
   onSelect: () => void
 }) {
+  const key = shortcut?.trim().slice(0, 1).toUpperCase() || null
   return (
     <button
       type="button"
       role="menuitem"
       className={danger ? 'menu-item menu-item-danger' : 'menu-item'}
+      data-menu-shortcut={key ? key.toLowerCase() : undefined}
+      aria-keyshortcuts={key ?? undefined}
       disabled={disabled}
       onClick={onSelect}
     >
       {icon && <span className="menu-item-icon">{icon}</span>}
       <span className="menu-item-title">{label}</span>
       {hint && <span className="menu-item-path">{hint}</span>}
+      {key && <kbd className="menu-item-shortcut">{key}</kbd>}
     </button>
   )
 }
@@ -372,9 +418,10 @@ export function MenuSubmenu({ label, icon, value, disabled, open, onOpen, onClos
 }
 
 // A setting turned on and off from the menu; the menu stays open, so the change shows behind it.
-export function MenuCheckboxItem({ label, checked, onSelect }: { label: string; checked: boolean; onSelect: () => void }) {
+export function MenuCheckboxItem({ label, icon, checked, disabled, onSelect }: { label: string; icon?: ReactNode; checked: boolean; disabled?: boolean; onSelect: () => void }) {
   return (
-    <button type="button" role="menuitemcheckbox" aria-checked={checked} className="menu-item" onClick={onSelect}>
+    <button type="button" role="menuitemcheckbox" aria-checked={checked} className="menu-item" disabled={disabled} onClick={onSelect}>
+      {icon && <span className="menu-item-icon">{icon}</span>}
       <span className="menu-item-title">{label}</span>
       {checked && (
         <span className="menu-check">

@@ -1,9 +1,9 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { GlobalResets } from '@antumi/protocol'
 import { globalResetText } from '../usage-format'
 import { GlobalResetList } from './UsageBar'
+import { renderToStaticMarkup } from '../test-host'
 
 vi.hoisted(() => {
   vi.stubGlobal('window', { antumi: undefined, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} })
@@ -52,5 +52,14 @@ describe('GlobalResetList', () => {
     expect(html).toContain('非官方消息')
     expect(html).toContain('href="https://limitreset.net"')
     expect(html).toContain('href="https://codex-resets.com"')
+  })
+
+  it('credits only who told of these, where core says', () => {
+    const source = { name: 'Claude Reset', url: 'https://claude-reset.com/?ref=gh-antumi' }
+    const html = renderToStaticMarkup(createElement(GlobalResetList, { resets: { ...quiet, sources: [source] }, now }))
+    expect(html).toContain('href="https://claude-reset.com/?ref=gh-antumi"')
+    expect(html).toContain('数据来自 <a')
+    expect(html).not.toContain('limitreset.net')
+    expect(html).not.toContain('codex-resets.com')
   })
 })

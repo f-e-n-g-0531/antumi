@@ -425,6 +425,44 @@ describe('ACP agents that run a little off the standard', () => {
     }
   })
 
+  it('pairs a matching formOtherSuffix field titled Other, while leaving unrelated string fields off', () => {
+    const driver = openedWith({ ...plain, formQuestions: true, formOtherSuffix: '_other' })
+    prompt(driver)
+    receive(driver, { id: 77, method: 'elicitation/create', params: { mode: 'form', message: 'Pick one', requestedSchema: { properties: {
+      q1: { type: 'string', title: 'Color', oneOf: [{ const: '1', title: 'Red', description: 'Warm' }] },
+      q1_other: { type: 'string', title: 'Other' },
+      q2: { type: 'string', title: 'Size', oneOf: [{ const: '1', title: 'S' }] },
+      q2_other: { type: 'string', title: 'Notes' }
+    } } } })
+    const asked = items(driver, 'question')[0]!
+    expect(asked.questions).toMatchObject([
+      { id: 'q1', freeTextField: 'q1_other', options: [{ id: '1', label: 'Red', description: 'Warm' }] },
+      { id: 'q2', freeTextField: false }
+    ])
+    expect(driver.respond(asked.requestId, { decision: 'allow', answers: { q1_other: ['Green'], q2: ['1'] } })).toEqual([
+      { jsonrpc: '2.0', id: 77, result: { action: 'accept', content: { q1_other: 'Green', q2: '1' } } }
+    ])
+  })
+
+  it('pairs <title> (other) custom fields from OpenCode-style forms and preserves option descriptions', () => {
+    const driver = openedWith({ ...plain, formQuestions: true, formFieldDescriptions: true, formOtherSuffix: '_custom' })
+    prompt(driver)
+    receive(driver, { id: 78, method: 'elicitation/create', params: { mode: 'form', message: 'Questions', requestedSchema: { properties: {
+      q0: { type: 'string', title: 'Package manager', description: 'Which package manager?', oneOf: [{ const: 'pnpm', title: 'pnpm', description: 'Fast' }] },
+      q0_custom: { type: 'string', title: 'Package manager (other)', description: 'Type your own answer' },
+      q1: { type: 'array', description: 'Which tools?', items: { anyOf: [{ const: 'lint', title: 'Lint', description: 'ESLint' }] } },
+      q1_custom: { type: 'string', title: 'q1 (other)', description: 'Add your own answer' },
+      q2: { type: 'string', title: 'Mode', description: 'Which mode?', oneOf: [{ const: 'a', title: 'A' }] },
+      q2_custom: { type: 'string', title: 'Mode (other)', description: 'Unrelated note' }
+    } } } })
+    const asked = items(driver, 'question')[0]!
+    expect(asked.questions).toEqual([
+      { id: 'q0', header: 'Package manager', question: 'Which package manager?', options: [{ id: 'pnpm', label: 'pnpm', description: 'Fast' }], multiSelect: false, freeTextField: 'q0_custom' },
+      { id: 'q1', header: '', question: 'Which tools?', options: [{ id: 'lint', label: 'Lint', description: 'ESLint' }], multiSelect: true, freeTextField: 'q1_custom' },
+      { id: 'q2', header: 'Mode', question: 'Which mode?', options: [{ id: 'a', label: 'A', description: null }], multiSelect: false, freeTextField: false }
+    ])
+  })
+
   it('opens past a config option of a kind it cannot read, rather than calling the session invalid', () => {
     const driver = openedWith(plain)
     expect(driver.failure()).toBeNull()
@@ -484,7 +522,17 @@ describe('ACP agents that run a little off the standard', () => {
     due(driver)
     receive(driver, { id: 'plain-session', error: { code: -32000, message: 'Authentication required' } })
     expect(driver.failure()).toBe('Plain 未登录，请先在终端里登录后重试')
+    expect(driver.permanentFailure()).toBe(true)
   })
+
+  it('marks an incompatible ACP protocol as a permanent start failure', () => {
+    const driver = new AcpDriver(plain, 'stage', OPTIONS)
+    due(driver)
+    receive(driver, { id: 'plain-init', result: { protocolVersion: 'nope' } })
+    expect(driver.failure()).toBe('Plain ACP 协议版本不兼容，请升级 CLI')
+    expect(driver.permanentFailure()).toBe(true)
+  })
+
 
   it('names an untitled approval after the call it announced, and shows a subagent’s brief once it streams in', () => {
     const driver = openedWith(plain)
@@ -523,6 +571,66 @@ describe('ACP agents that run a little off the standard', () => {
     update(driver, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CI is green' }, parent: 'task' })
     expect(items(driver, 'tool')).toMatchObject([{ id: 'tool:task', metrics: { tools: 1 } }])
     expect(items(driver, 'assistant')).toEqual([])
+  })
+
+  it('leaves unmarked dialects alone and isolates child controls before interpreting their text', () => {
+    const frame = { method: 'session/update', params: { sessionId: 'session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' }, _meta: { 'opencode/child-session': {} } } } }
+    const driver = openedWith(plain)
+    prompt(driver)
+    receive(driver, frame)
+    expect(items(driver, 'assistant')[0]?.text).toBe('hello')
+    const scoped = openedWith({ ...plain, childSession: () => null, modeUpdate: () => 'plan' })
+    prompt(scoped)
+    receive(scoped, frame)
+    expect(items(scoped, 'assistant')).toEqual([])
+    expect(items(scoped, 'state')[0]?.permissionMode).toBe('ask')
+  })
+
+  it('does not fail a new turn when an earlier tool reports a late runtime error', () => {
+    const driver = openedWith({ ...plain, backgroundUpdates: true, toolRuntimeError: () => ({ summary: 'failed', detail: 'old failure' }) })
+    prompt(driver)
+    update(driver, { sessionUpdate: 'tool_call', toolCallId: 'old', status: 'completed' })
+    receive(driver, { id: 'plain-prompt-1', result: { stopReason: 'end_turn' } })
+    prompt(driver)
+    update(driver, { sessionUpdate: 'tool_call_update', toolCallId: 'old', status: 'failed' })
+    receive(driver, { id: 'plain-prompt-2', result: { stopReason: 'end_turn' } })
+    expect(items(driver, 'tool')).toMatchObject([{ status: 'failed' }])
+    expect(items(driver, 'turn')[1]).toMatchObject({ state: 'completed', error: null })
+    expect(items(driver, 'notice')).toEqual([])
+    expect(driver.takeTurnRequests()).toHaveLength(1)
+  })
+
+  it('accepts background questions only on an opted-in session and waits for the answer', () => {
+    const dialect = { ...plain, requests: { question: 'ask' } }
+    const request = { id: 2, method: 'ask', params: { sessionId: 'session', toolCallId: 'q', questions: [{ id: 'one', prompt: 'Which?' }] } }
+    const standard = openedWith(dialect)
+    receive(standard, request)
+    update(standard, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'idle' } })
+    expect(items(standard, 'assistant')).toEqual([])
+    expect(due(standard)).toMatchObject([{ result: { outcome: { outcome: 'cancelled' } } }])
+    const driver = openedWith({ ...dialect, backgroundUpdates: true })
+    receive(driver, { ...request, id: 1, params: { ...request.params, sessionId: 'other' } })
+    expect(due(driver)).toMatchObject([{ id: 1, result: { outcome: { outcome: 'cancelled' } } }])
+    receive(driver, request)
+    driver.apply({ dir: 'queue', at: 3, ref: 'later', text: 'queued' })
+    expect(driver.activity()).toBe('awaiting')
+    expect(() => driver.send('overtake')).toThrow(expect.objectContaining({ reason: 'chat-busy' }))
+    expect(driver.queuedToSend()).toBeNull()
+    const [question] = items(driver, 'question')
+    for (const frame of driver.respond(question!.requestId, { decision: 'allow', answers: { one: ['a'] } })) driver.apply({ dir: 'out', at: 4, frame })
+    expect(driver.queuedToSend()).toMatchObject({ ref: 'later' })
+    expect(items(driver, 'question')).toMatchObject([{ resolution: 'answered', answers: { one: ['a'] } }])
+  })
+
+  it('applies read-only and reference protections to background permission requests', () => {
+    for (const options of [{ ...OPTIONS, readOnly: true }, { ...OPTIONS, references: ['/refs'] }]) {
+      const driver = openedWith({ ...plain, backgroundUpdates: true, readOnlyMode: 'ask' }, options)
+      update(driver, { sessionUpdate: 'tool_call', toolCallId: 'file', kind: 'edit', rawInput: { path: '/refs/docs.md' } })
+      receive(driver, { id: 1, method: 'session/request_permission', params: { sessionId: 'session', toolCall: { toolCallId: 'file' }, options: [{ optionId: 'no', name: 'Reject', kind: 'reject_once' }] } })
+      expect(due(driver)).toMatchObject([{ result: { outcome: { outcome: 'selected', optionId: 'no' } } }])
+      expect(items(driver, 'approval')).toMatchObject([{ resolution: 'denied', detail: expect.stringContaining('/refs/docs.md') }])
+      expect(driver.activity()).toBe('idle')
+    }
   })
 
   it('refuses, before it goes, a prompt longer than the line its transport reads', () => {
@@ -1090,5 +1198,182 @@ describe('ACP takeover edge cases', () => {
     })
     expect(due(defaultDriver)).toEqual([])
     expect(items(defaultDriver, 'approval')[0]).toMatchObject({ resolution: null })
+  })
+
+  it('exposes efforts from modelMeta for non-current models, prefers live thought_level and keeps modelMeta across config_option_update', () => {
+    const dialect: AcpDialect = {
+      ...plain,
+      modelMeta: (meta) => {
+        const parsed = z.looseObject({
+          rate: z.string().optional(),
+          window: z.number().optional(),
+          efforts: z.array(z.string()).optional()
+        }).safeParse(meta).data
+        return { costRate: parsed?.rate ?? null, contextWindow: parsed?.window ?? null, ...(parsed?.efforts ? { efforts: parsed.efforts } : {}) }
+      }
+    }
+    const driver = new AcpDriver(dialect, 'stage', OPTIONS)
+    due(driver)
+    receive(driver, { id: 'plain-init', result: { protocolVersion: 1 } })
+    due(driver)
+    receive(driver, {
+      id: 'plain-session',
+      result: {
+        sessionId: 'session',
+        modes,
+        configOptions: [
+          {
+            id: 'model', name: 'Model', category: 'model', currentValue: 'm1',
+            options: [{ value: 'm1', name: 'Model 1' }, { value: 'm2', name: 'Model 2' }, { value: 'm3', name: 'Model 3' }]
+          },
+          {
+            id: 'thought_level', name: 'Thought', category: 'thought_level', currentValue: 'enabled',
+            options: [{ value: 'high', name: 'High' }, { value: 'enabled', name: 'Default' }]
+          }
+        ],
+        models: {
+          currentModelId: 'm1',
+          availableModels: [
+            { modelId: 'm1', name: 'Model 1', _meta: { rate: 'x1', window: 200_000, efforts: ['high'] } },
+            { modelId: 'm2', name: 'Model 2', _meta: { rate: 'x2', window: 1_000_000, efforts: ['low', 'high'] } },
+            { modelId: 'm3', name: 'Model 3' }
+          ]
+        }
+      }
+    })
+    expect(items(driver, 'state').at(-1)?.models).toEqual([
+      expect.objectContaining({ id: 'm1', costRate: 'x1', contextWindow: 200_000, efforts: ['high', 'enabled'] }),
+      expect.objectContaining({ id: 'm2', costRate: 'x2', contextWindow: 1_000_000, efforts: ['low', 'high'] }),
+      expect.objectContaining({ id: 'm3', efforts: [] })
+    ])
+
+    // A follow-up config_option_update omits models._meta; previously read metadata stays intact.
+    receive(driver, {
+      method: 'session/update',
+      params: {
+        sessionId: 'session',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'model', name: 'Model', category: 'model', currentValue: 'm1',
+              options: [{ value: 'm1', name: 'Model 1' }, { value: 'm2', name: 'Model 2' }, { value: 'm3', name: 'Model 3' }]
+            },
+            {
+              id: 'thought_level', name: 'Thought', category: 'thought_level', currentValue: 'high',
+              options: [{ value: 'high', name: 'High' }, { value: 'enabled', name: 'Default' }]
+            }
+          ]
+        }
+      }
+    })
+    expect(items(driver, 'state').at(-1)?.models).toEqual([
+      expect.objectContaining({ id: 'm1', costRate: 'x1', contextWindow: 200_000, efforts: ['high', 'enabled'] }),
+      expect.objectContaining({ id: 'm2', costRate: 'x2', contextWindow: 1_000_000, efforts: ['low', 'high'] }),
+      expect.objectContaining({ id: 'm3', efforts: [] })
+    ])
+
+    // Legacy models-only responses (without a model entry in configOptions) also expose modelMeta efforts.
+    const legacy = new AcpDriver(dialect, 'stage', OPTIONS)
+    due(legacy)
+    receive(legacy, { id: 'plain-init', result: { protocolVersion: 1 } })
+    due(legacy)
+    receive(legacy, {
+      id: 'plain-session',
+      result: {
+        sessionId: 'session',
+        modes,
+        models: {
+          currentModelId: 'm1',
+          availableModels: [
+            { modelId: 'm1', name: 'Model 1', _meta: { efforts: ['high'] } },
+            { modelId: 'm2', name: 'Model 2', _meta: { efforts: ['low', 'high'] } }
+          ]
+        }
+      }
+    })
+    expect(items(legacy, 'state').at(-1)?.models.map((model) => [model.id, model.efforts])).toEqual([
+      ['m1', []],
+      ['m2', ['low', 'high']]
+    ])
+  })
+
+  it('selects the largest context window a model offers after a model switch, once', () => {
+    const config = (model: string, window?: { current: string; options: unknown[] }) => ({
+      configOptions: [
+        { id: 'model', name: 'Model', category: 'model', currentValue: model, options: [{ value: 'hy4', name: 'Hy4' }, { value: 'deepseek', name: 'DeepSeek' }] },
+        ...(window ? [{ id: 'context_window', name: 'Context Window', category: 'context_window', currentValue: window.current, options: window.options }] : [])
+      ]
+    })
+    const driver = new AcpDriver(plain, 'stage', OPTIONS)
+    due(driver)
+    receive(driver, { id: 'plain-init', result: { protocolVersion: 1 } })
+    due(driver)
+    receive(driver, { id: 'plain-session', result: { sessionId: 'session', modes, ...config('hy4') } })
+    expect(driver.ready()).toBe(true)
+    expect(due(driver)).toEqual([])
+    const switchFrame = driver.setOption('model', 'deepseek')[0]
+    driver.apply({ dir: 'out', at: 3, frame: switchFrame })
+    receive(driver, { id: Request.parse(switchFrame).id, result: config('deepseek', { current: '300000', options: ['300000', '1000000'] }) })
+    expect(driver.ready()).toBe(false)
+    const [context] = due(driver)
+    expect(context).toMatchObject({ method: 'session/set_config_option', params: { sessionId: 'session', configId: 'context_window', value: '1000000' } })
+    expect(String(context!.id)).not.toContain('initial-')
+    receive(driver, { id: context!.id, result: config('deepseek', { current: '1000000', options: ['300000', '1000000'] }) })
+    expect(driver.ready()).toBe(true)
+    expect(due(driver)).toEqual([])
+    receive(driver, { method: 'session/update', params: { sessionId: 'session', update: { sessionUpdate: 'config_option_update', ...config('deepseek', { current: '1000000', options: ['300000', '1000000'] }) } } })
+    expect(due(driver)).toEqual([])
+  })
+
+  it('warns once when the larger context window is refused and retries after a model switch', () => {
+    const config = (model: string, context: { current: string } | null) => ({
+      configOptions: [
+        { id: 'model', name: 'Model', category: 'model', currentValue: model, options: [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] },
+        ...(context ? [{ id: 'context_window', name: 'Context Window', category: 'context_window', currentValue: context.current, options: [{ value: '300000', name: '300K' }, { value: '1000000', name: '1M' }] }] : [])
+      ]
+    })
+    const driver = new AcpDriver(plain, 'stage', OPTIONS)
+    due(driver)
+    receive(driver, { id: 'plain-init', result: { protocolVersion: 1 } })
+    due(driver)
+    receive(driver, { id: 'plain-session', result: { sessionId: 'session', modes, ...config('a', null) } })
+    const switchTo = (model: string, context: { current: string } | null, at: number) => {
+      const frame = driver.setOption('model', model)[0]
+      driver.apply({ dir: 'out', at, frame })
+      receive(driver, { id: Request.parse(frame).id, result: config(model, context) })
+    }
+    switchTo('b', { current: '300000' }, 3)
+    const [first] = due(driver)
+    expect(first).toMatchObject({ params: { configId: 'context_window', value: '1000000' } })
+    receive(driver, { id: first!.id, error: { code: -32603, message: 'not supported' } })
+    expect(driver.failure()).toBeNull()
+    expect(driver.ready()).toBe(true)
+    expect(items(driver, 'notice').at(-1)).toMatchObject({ level: 'warning', text: expect.stringContaining('上下文窗口') })
+    receive(driver, { method: 'session/update', params: { sessionId: 'session', update: { sessionUpdate: 'config_option_update', ...config('b', { current: '300000' }) } } })
+    expect(due(driver)).toEqual([])
+    switchTo('a', null, 4)
+    switchTo('b', { current: '300000' }, 5)
+    const [second] = due(driver)
+    expect(second).toMatchObject({ params: { configId: 'context_window', value: '1000000' } })
+    expect(String(second!.id)).not.toBe(String(first!.id))
+  })
+  it('waits for the turn to end before choosing the context window of a model switched mid-turn', () => {
+    const config = (model: string, window: boolean) => ({
+      configOptions: [
+        { id: 'model', name: 'Model', category: 'model', currentValue: model, options: [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] },
+        ...(window ? [{ id: 'context_window', name: 'Context Window', category: 'context_window', currentValue: '300000', options: ['300000', '1000000'] }] : [])
+      ]
+    })
+    const driver = new AcpDriver(plain, 'stage', OPTIONS)
+    due(driver)
+    receive(driver, { id: 'plain-init', result: { protocolVersion: 1 } })
+    due(driver)
+    receive(driver, { id: 'plain-session', result: { sessionId: 'session', modes, ...config('a', false) } })
+    driver.apply({ dir: 'out', at: 3, frame: driver.send('hello').logged })
+    receive(driver, { method: 'session/update', params: { sessionId: 'session', update: { sessionUpdate: 'config_option_update', ...config('b', true) } } })
+    expect(due(driver)).toEqual([])
+    receive(driver, { id: 'plain-prompt-1', result: { stopReason: 'end_turn' } })
+    expect(due(driver)).toEqual([expect.objectContaining({ method: 'session/set_config_option', params: expect.objectContaining({ configId: 'context_window', value: '1000000' }) })])
   })
 })

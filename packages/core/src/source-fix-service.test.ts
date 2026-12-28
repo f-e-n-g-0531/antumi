@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AutoInvestigationConfig, Conversation, NO_WRITEBACK_OPTIONS, SourceSnapshot, type PullRequestCheck, type PullRequestLink, type PullRequestReview, type SourceDelivery, type SourceReport, type SourceTaskProposal, type SourceTransitions, type SourceWrite, type Task, type WritebackOptions } from '@antumi/protocol'
+import { AutoInvestigationConfig, Conversation, leftOpen, NO_WRITEBACK_OPTIONS, SourceSnapshot, type PullRequestCheck, type PullRequestLink, type PullRequestReview, type SourceDelivery, type SourceReport, type SourceTaskProposal, type SourceTransitions, type SourceWrite, type Task, type WritebackOptions } from '@antumi/protocol'
 import { InvestigationRun } from './source-investigation-store'
 import { OBSERVE_LIMIT_MS, SourceFixService, type FixContext } from './source-fix-service'
 import { SourceFixStore, type Reopen } from './source-fix-store'
@@ -72,20 +72,30 @@ let accepted: string[]
 let acceptFails: boolean
 // What the next delivery fails with, once.
 let delivering: Error | null
+// What the next start fails with, until it is cleared.
+let startFails: Error | null
 // Antumi's latest write of the issue's status.
 let statusWrite: { pending: boolean; key: string; result: string | null } | null
+
+// A question its agent left the user, and an answer to one on its way.
+let asked: Conversation['userQuestion']
+let answering: boolean
+// A wake-up its agent booked still to come, and one it was let go for that was cancelled.
+let waking: boolean
+let calledOff: boolean
 
 const testDependencies = (): ConstructorParameters<typeof SourceFixService>[1] => ({
   candidates: () => candidates,
   allowed: () => allowed,
   taskReport: () => report,
   task: (taskId) => tasks.get(taskId),
-  conversation: (task) => task.conversationId ? Conversation.parse({ id: task.conversationId, title: task.title, titleLocked: true, agent: 'codex', workspacePath: '/wt', projectPaths: ['/wt'], managedWorkspace: false, sessionId: session, createdAt: 1, updatedAt: 1, chat: { turn }, ...(starting ? { starting: true } : {}) }) : null,
+  conversation: (task) => task.conversationId ? Conversation.parse({ id: task.conversationId, title: task.title, titleLocked: true, agent: 'codex', workspacePath: '/wt', projectPaths: ['/wt'], managedWorkspace: false, sessionId: session, createdAt: 1, updatedAt: 1, chat: { turn }, userQuestion: asked, ...(starting ? { starting: true } : {}) }) : null,
   capacity: () => capacity,
   validate: async () => {},
   prepare: async () => { duringPrepare?.(); return { source, snapshot, facts } },
   create: async (_run, context: FixContext, task, link) => tasks.create(task.title, { agent: task.agent, details: task.details, launch: { model: task.model ?? null, effort: task.effort ?? null, modelProvider: task.modelProvider ?? null }, dependsOn: task.dependsOn, source: context.source, sourceSnapshot: context.snapshot, repos: task.repos.map((repo) => ({ path: repo.path, worktreePath: null, branch: null, startRef: repo.startRef ?? null, start: null, reference: repo.reference ?? false })) }, legacy ? { id: link.id, write: link.write } : link),
   start: async (task) => {
+    if (startFails) throw startFails
     started.push(task.id)
     if (task.sourceInvestigationConversationId) {
       if (!task.conversationId) tasks.adoptInvestigation(task.id, task.sourceInvestigationConversationId, null)
@@ -94,6 +104,9 @@ const testDependencies = (): ConstructorParameters<typeof SourceFixService>[1] =
     tasks.update(task.id, { status: 'running' })
   },
   receipt: (task) => task.conversationId ? receipt : null,
+  answering: () => answering,
+  leftOpen: () => leftOpen({ asks: asked != null, wakes: waking }),
+  wakeCalledOff: () => calledOff,
   revision: async () => revision,
   check: async () => { sequence.push('check'); duringCheck?.(); return checks },
   repair: async (_task, _text, ref) => { sent.push(ref); turn = 'running'; if (report) report = { ...report, updatedAt: report.updatedAt + 1 } },
@@ -148,10 +161,49 @@ beforeEach(() => {
   report = { text: 'Fixed the redirect.', updatedAt: 3, outcome: 'delivered' }
   events = new SourceRunEvents(path.join(dir, 'core.db'))
   clock = 0; unreadable = false; writesSettled = true; dryRun = false; sharedCounts = false; reopened = []; reopening = true; pullLinks = []; tracked = true; accepted = []; acceptFails = false; statusWrite = null; delivering = null; stoppedTurns = []; session = 'session'; onStop = null; resumed = []; resumeFails = false; starting = false; onResume = null
-  capacity = true; turn = 'running'; receipt = null; revision = 'commit-1'; checks = []; delivered = 0; started = []; sent = []; sequence = []; duringCheck = null; duringPrepare = null
+  capacity = true; turn = 'running'; receipt = null; revision = 'commit-1'; checks = []; delivered = 0; started = []; sent = []; sequence = []; duringCheck = null; duringPrepare = null; startFails = null
+  asked = null; answering = false; waking = false; calledOff = false
   service = make()
 })
 afterEach(async () => { await service.close(); events.close(); db.close(); tasks.close(); rmSync(dir, { recursive: true, force: true }) })
+
+it('holds delivery on a question left for the user, its agent let go or not, until the answer arrives', async () => {
+  await open()
+  asked = { requestId: 'ask-user:1', kind: 'question', tool: null, title: '?', decisions: [], open: 1, async: true }
+  for (const running of ['session', null]) {
+    session = running; turn = 'idle'
+    await service.tick()
+    expect(store.get(id)).toMatchObject({ state: 'waiting-user', awaitsAnswer: true })
+  }
+  asked = null; answering = true
+  await service.tick()
+  expect(store.get(id)?.state).toBe('working')
+  expect(delivered).toBe(0)
+  answering = false; session = 'session'
+  await service.tick()
+  expect(delivered).toBe(1)
+})
+
+it("holds delivery for its agent's wake-up, and goes by the work there is once that is over or cancelled", async () => {
+  await open()
+  waking = true
+  for (const running of ['session', null]) {
+    session = running; turn = 'idle'
+    await service.tick()
+    expect(store.get(id)?.state).toBe('working')
+  }
+  expect(delivered).toBe(0)
+  waking = false; calledOff = true
+  await service.tick()
+  expect(delivered).toBe(1)
+})
+
+it('leaves a task to the user whose agent is gone though its wake-up came', async () => {
+  await open()
+  session = null
+  await service.tick()
+  expect(store.get(id)).toMatchObject({ state: 'waiting-user', message: '任务会话已退出，请打开任务继续' })
+})
 
 it('creates one source-linked task atomically, refuses a second, and resumes after a restart', async () => {
   const task = await open()
@@ -227,6 +279,35 @@ it('creates the task at once and starts it when its agent has room', async () =>
   expect(started).toEqual([task.id])
 })
 
+it('keeps a pending task across a restart until the source can confirm its settings', async () => {
+  capacity = false
+  const task = await open()
+  await service.close()
+  store = new SourceFixStore(path.join(dir, 'core.db'))
+  service = make()
+  capacity = true
+  allowed = null
+  await service.tick()
+  expect(store.get(id)).toMatchObject({ taskId: task.id, state: 'preparing' })
+  expect(started).toEqual([])
+  allowed = true
+  await service.tick()
+  await service.tick()
+  expect(started).toEqual([task.id])
+  expect(store.get(id)?.state).toBe('working')
+})
+
+it('keeps waiting when the first start meets a route that is still shutting down', async () => {
+  startFails = new Rejection('provider-route-busy')
+  const task = await open()
+  expect(started).toEqual([])
+  expect(store.get(id)).toMatchObject({ state: 'preparing' })
+  startFails = null
+  await service.tick()
+  expect(started).toEqual([task.id])
+  expect(store.get(id)?.state).toBe('working')
+})
+
 it('reserves one task when two proposals arrive together', async () => {
   candidates = [{ ...run(), status: 'running' }]
   const [first, duplicate] = await Promise.allSettled([service.create(run(), proposal), service.create(run(), proposal)])
@@ -269,6 +350,39 @@ it('stops automation when the user takes over the reserved investigation', async
   await service.tick()
   expect(started).toEqual([])
   expect(store.get(id)?.state).toBe('handed-over')
+})
+
+it('waits through member turns, returns failed checks to the team and submits only after it finishes', async () => {
+  let state: 'running' | 'paused' | 'review' = 'running'
+  service = new SourceFixService(store, { ...testDependencies(), squadState: () => state })
+  const task = await open()
+  tasks.update(task.id, { squadId: randomUUID() })
+  turn = 'idle'
+  await service.tick()
+  session = null
+  await service.tick()
+  expect(store.get(id)?.state).toBe('working')
+  expect(sequence).toEqual([])
+
+  state = 'paused'
+  await service.tick()
+  await service.tick()
+  expect(store.get(id)?.state).toBe('waiting-user')
+  state = 'running'
+  await service.tick()
+  expect(store.get(id)?.state).toBe('working')
+  state = 'review'
+  checks = ['lint failed']
+  await service.tick()
+  expect(resumed).toEqual([task.id])
+  expect(sent).toEqual([`source-fix-check:${id}:1`])
+  expect(sequence).toEqual(['check'])
+  checks = []
+  turn = 'idle'
+  session = null
+  await service.tick()
+  expect(sequence).toEqual(['check', 'check', 'pr', 'review'])
+  expect(started).toEqual([task.id])
 })
 
 it('checks before opening a PR and enters review only after delivery', async () => {
@@ -1105,6 +1219,21 @@ describe('after the handover', () => {
     expect(store.get(id)).toMatchObject({ state: 'waiting-user', message: '没能把返工交给 Agent：消息还没有送出' })
   })
 
+  it('waits out a provider route that is still coming down without counting it', async () => {
+    await handedToQa()
+    reopening = new Rejection('provider-route-busy')
+    await issue('Reopened', 'doing')
+    for (let pass = 0; pass < 5; pass++) await service.tick()
+    expect(reopened).toHaveLength(6)
+    expect(store.get(id)).toMatchObject({ state: 'working', reopen: { tries: 0 }, message: '等待执行 Agent 空出位置，再把返工交给它' })
+    // Once the agent is free the rework goes out, on the try it had been waiting on.
+    reopening = true
+    await service.tick()
+    expect(reopened).toHaveLength(7)
+    expect(store.get(id)).toMatchObject({ state: 'working', message: '事项被打回，正在返工' })
+    expect(store.get(id)?.reopen).toBeUndefined()
+  })
+
   it('stops a rework whose issue is handed elsewhere as it runs, as any running task', async () => {
     await handedToQa()
     await issue('Reopened', 'doing')
@@ -1138,6 +1267,8 @@ describe('after the handover', () => {
     expect(tasks.get(task.id)?.status).toBe('running')
     expect(store.get(id)).toMatchObject({ state: 'working', cycle: 1, message: 'PR #1 要求修改的评审已交回 Agent（这个 PR 第 1 次）', notice: { kind: 'handed-back' } })
     expect(service.taskRun(task.id)).toBe(id)
+    // Not for PullRequestWatcher to wake as well.
+    expect([service.followsPulls(task.id), service.followsPulls('another')]).toEqual([true, false])
     await redelivered()
     expect(delivered).toBe(2)
     // The same review, still on the pull request, is not handed back again.

@@ -1,9 +1,8 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StateCreator } from 'zustand'
 import { DiscussionPreset, createRpcClient, type ChatCatalog, type ModelProvider, type RpcConnection } from '@antumi/protocol'
-import { useCore } from '../core-store'
+import { useWindow } from '../window-store'
 import { setLocale } from '../i18n'
 import { DEFAULT_PREFERENCES, usePreferences } from '../preferences'
 import { AgentsPageHeader } from './AgentsPageHeader'
@@ -13,6 +12,7 @@ import {
   resolveMemberModelState
 } from './DiscussionMemberModelPicker'
 import { PresetEditor, presetEditorHeaderBack } from './DiscussionPresets'
+import { testCore, renderToStaticMarkup } from '../test-host'
 
 vi.hoisted(() => {
   const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
@@ -62,11 +62,12 @@ const sampleProvider: ModelProvider = {
 
 beforeEach(() => {
   send.mockClear()
-  useCore.setState({
-    ...useCore.getInitialState(),
+  testCore.setState({
+    ...testCore.getInitialState(),
     connection: 'connected',
     rpc: connection(['discussion-formats', 'discussion-requirements', 'discussion-model-providers', 'discussion-presets'])
   }, true)
+  useWindow.setState(useWindow.getInitialState(), true)
   usePreferences.setState(DEFAULT_PREFERENCES, true)
   setLocale('zh-CN')
 })
@@ -208,6 +209,7 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
 
   it('displays exact saved model IDs with warning tone rather than falling back to default label', () => {
     const loadingHtml = renderToStaticMarkup(createElement(DiscussionMemberModelPicker, {
+      agent: 'claude',
       member: { model: 'claude-3-retired' },
       catalog: undefined,
       provider: null,
@@ -219,6 +221,7 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
     expect(loadingHtml).not.toContain('默认模型')
 
     const providerGoneHtml = renderToStaticMarkup(createElement(DiscussionMemberModelPicker, {
+      agent: 'claude',
       member: { modelProvider: 'missing-provider', model: 'relay-model-x' },
       catalog: undefined,
       provider: null,
@@ -227,9 +230,10 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
     }))
     expect(providerGoneHtml).toContain('relay-model-x')
     expect(providerGoneHtml).toContain('data-tone="warning"')
-    expect(providerGoneHtml).toContain('这个服务商已删除或不再服务该 Agent')
+    expect(providerGoneHtml).toContain('这个模型服务商已删除或不再服务该 Agent')
 
     const catalogDownHtml = renderToStaticMarkup(createElement(DiscussionMemberModelPicker, {
+      agent: 'claude',
       member: { model: 'saved-model-offline' },
       catalog: null,
       provider: null,
@@ -242,6 +246,7 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
     expect(catalogDownHtml).not.toContain('>默认模型<')
 
     const retiredHtml = renderToStaticMarkup(createElement(DiscussionMemberModelPicker, {
+      agent: 'claude',
       member: { model: 'claude-3-retired', effort: 'high' },
       catalog: sampleCatalog,
       provider: null,
@@ -266,7 +271,7 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
       createdAt: 1,
       updatedAt: 2
     })
-    useCore.setState({ discussionPresets: [stored] })
+    testCore.setState({ discussionPresets: [stored] })
 
     renderToStaticMarkup(createElement(PresetEditor, {
       preset: stored,
@@ -275,7 +280,7 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
       onSaved: () => {}
     }))
     expect(send).not.toHaveBeenCalled()
-    expect(useCore.getState().discussionPresets[0]?.members[0]?.model).toBe('claude-3-retired')
+    expect(testCore.getState().discussionPresets[0]?.members[0]?.model).toBe('claude-3-retired')
 
     const cleared = applyMemberModelChoice(
       { model: 'claude-3-retired', effort: 'high' },
@@ -297,5 +302,20 @@ describe('DiscussionMemberModelPicker invalid, missing-provider, unverified, and
       sampleCatalog
     )
     expect(choseOpus).toEqual({ model: 'claude-opus-4-5', effort: undefined })
+  })
+
+  it('displays configured defaultSelection when member has no explicit model override', () => {
+    const html = renderToStaticMarkup(createElement(DiscussionMemberModelPicker, {
+      agent: 'claude',
+      member: {},
+      catalog: sampleCatalog,
+      provider: null,
+      providersSupported: true,
+      defaultSelection: { model: 'claude-opus-4-5', effort: 'high' },
+      onChange: () => {}
+    }))
+    expect(html).toContain('Opus 4.5')
+    expect(html).toContain('高')
+    expect(html).not.toContain('Sonnet 4.5')
   })
 })

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { AgentKind } from './agent'
 import { ModelTokens } from './model-cost'
-import { UsageWindow, type AgentUsage } from './usage'
+import { UsageWindow, windowExhausted, type AgentUsage } from './usage'
 import { ScheduledQuotaReset, scheduledQuotaReset } from './quota-resets'
 
 export const UsageEvent = ModelTokens.extend({
@@ -9,7 +9,15 @@ export const UsageEvent = ModelTokens.extend({
   at: z.number(), session: z.string().nullable(), turn: z.string().nullable(), cwd: z.string().nullable(),
   source: z.enum(['antumi', 'external']), origin: z.enum(['transcript', 'live', 'quick', 'warmup', 'cursor']),
   costKind: z.enum(['reported', 'estimated']).nullable(),
-  precision: z.enum(['request', 'session']).default('request'), startedAt: z.number().optional()
+  precision: z.enum(['request', 'session']).default('request'), startedAt: z.number().optional(),
+  // A live turn known to hold that turn's own usage: those recorded before, for some agents, hold
+  // the session's running total.
+  ownTurn: z.literal(true).optional(),
+  // Left without a cost on purpose, on a model provider's plan: never estimated from list prices.
+  unpriced: z.literal(true).optional(),
+  // One day's use of a model, as a proxy in front of the agent added it up: counted only for a day
+  // (its own, YYYY-MM-DD) the ledger has nothing else of that agent.
+  proxied: z.object({ day: z.string(), requests: z.number().int().nonnegative() }).optional()
 })
 export type UsageEvent = z.infer<typeof UsageEvent>
 export const UsageFilter = z.object({
@@ -17,7 +25,9 @@ export const UsageFilter = z.object({
     try { new Intl.DateTimeFormat('en', { timeZone: zone }); return true } catch { return false }
   }),
   agent: AgentKind.optional(), account: z.string().nullable().optional(), identity: z.string().nullable().optional(), model: z.string().nullable().optional(),
-  source: z.enum(['antumi', 'external']).optional()
+  source: z.enum(['antumi', 'external']).optional(),
+  // A project of UsageHistory.projects, null for what belongs to none.
+  project: z.string().nullable().optional()
 })
 export type UsageFilter = z.infer<typeof UsageFilter>
 export const UsageTotals = z.object({
@@ -31,10 +41,14 @@ export const UsageScanStatus = z.object({
 export type UsageScanStatus = z.infer<typeof UsageScanStatus>
 export const UsageHistory = z.object({
   totals: UsageTotals,
+  // As many days before these; absent when the ledger does not reach back over all of them.
+  previous: UsageTotals.optional(),
   unallocated: UsageTotals,
   days: z.array(UsageTotals.extend({ day: z.string() })),
   models: z.array(UsageTotals.extend({ agent: AgentKind, model: z.string().nullable() })),
   accounts: z.array(UsageTotals.extend({ agent: AgentKind, account: z.string().nullable(), identity: z.string().nullable() })),
+  // By repository, its worktrees and subfolders included, or by folder outside one.
+  projects: z.array(UsageTotals.extend({ project: z.string().nullable() })).optional(),
   sessions: z.array(UsageTotals.extend({ agent: AgentKind, session: z.string().nullable(), cwd: z.string().nullable(), at: z.number() })),
   scan: UsageScanStatus
 })
@@ -54,7 +68,7 @@ export function forecastUsage(usage: AgentUsage, window: z.infer<typeof UsageWin
   const base = { agent: usage.agent, account: usage.account ?? 'default', window, percentPerHour: null, runsOutAt: null, beforeReset: false,
     ...(planned ? { scheduledReset: planned } : {}) }
   if (usage.status !== 'ok' || now - usage.updatedAt > 30 * 60_000 || window.resetsAt === null || window.resetsAt <= now) return { ...base, basis: 'stale' }
-  if (window.usedPercent >= 100) return { ...base, basis: 'recent', runsOutAt: now, beforeReset: true }
+  if (window.usedPercent >= 100) return windowExhausted(window) ? { ...base, basis: 'recent', runsOutAt: now, beforeReset: true } : { ...base, basis: 'insufficient' }
   const recent = samples.filter((sample) => sample.at >= now - 3600_000 && sample.at <= now && sample.reset === window.resetsAt)
   const first = recent[0], last = recent.at(-1)
   let rate: number | null = null

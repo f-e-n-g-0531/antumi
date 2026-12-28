@@ -1,8 +1,8 @@
 import { t } from '../i18n'
-import { createContext, useContext } from 'react'
+import { createContext, useContext, type Context } from 'react'
 import type { AgentKind, ChatItem, Conversation, SourceUpdateTarget } from '@antumi/protocol'
 import type { PlanItem } from '../chat-state'
-import { showBrowserPanel, showConversationChanges, showConversationPlan, showInspectorFile } from '../core-store'
+import { showBrowserPanel, showConversationChanges, showConversationPlan, showInspectorFile } from '../window-store'
 import { insideProjects, locateInspectorFile, type ChatEdit } from '../inspector-file'
 import type { BranchTarget } from './BranchStatus'
 import { continueConversation } from './ConversationActions'
@@ -12,6 +12,8 @@ import { continueConversation } from './ConversationActions'
 export type ChatSurface = {
   // Which inspector the chat's side panel is: a task's or a free conversation's.
   inspector: 'task' | 'conversation'
+  // The chat may open no side panel, so files are not previewed from it.
+  noSidePanel?: boolean
   sourceUpdates?: SourceUpdateTarget
   // The side panel on a plan (by item key; null for the newest), or on the changes.
   showPlan(key: string | null): void
@@ -32,7 +34,8 @@ export type ChatSurface = {
   sendBlocker: string | null
   handoffPlan?: (item: PlanItem) => void
   // Where a squad's leader planned the task: starts the squad on the plan, the leader leading it.
-  squadStart?: { name: string; start(item: PlanItem): Promise<void> }
+  squadStart?: { id: string; name: string; start(item: PlanItem): Promise<void> }
+  planSaveReason?: 'dependencies' | 'teamUnavailable'
   // Keeps a plan for later, where the chat may only plan; null elsewhere.
   savePlan: ((item: PlanItem) => Promise<void>) | null
   // A word on a plan the chat's owner kept, or null.
@@ -48,7 +51,12 @@ export type ChatSurface = {
   edit?: ((item: Extract<ChatItem, { kind: 'user' }>) => void) | null
 }
 
-export const ChatSurfaceContext = createContext<ChatSurface | null>(null)
+// A hot update in development can run this module again while an open chat keeps providing the
+// context it made first; a new one would leave the chat's re-run items reading nothing, and
+// throwing. The first context is kept across updates; a build runs the module once.
+const kept: Context<ChatSurface | null> | undefined = import.meta.hot?.data.chatSurface
+export const ChatSurfaceContext = kept ?? createContext<ChatSurface | null>(null)
+if (import.meta.hot) import.meta.hot.data.chatSurface = ChatSurfaceContext
 
 export function useChatSurface(): ChatSurface {
   const surface = useContext(ChatSurfaceContext)
@@ -86,6 +94,7 @@ export function conversationSurface(conversation: Conversation, handoff: ((agent
 export function readOnlySurface(conversation: Conversation): ChatSurface {
   return {
     ...conversationSurface(conversation),
+    noSidePanel: true,
     showPlan: () => {},
     showChanges: () => {},
     showFileChange: () => {},

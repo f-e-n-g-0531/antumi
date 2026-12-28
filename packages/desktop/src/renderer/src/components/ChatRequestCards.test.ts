@@ -1,11 +1,11 @@
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import type { ChatItem } from '@antumi/protocol'
+import { Conversation, type ChatItem } from '@antumi/protocol'
 import { ChatApprovalCard, ChatQuestionCard, ChatRequestLine } from './ChatRequestCards'
+import { renderToStaticMarkup } from '../test-host'
 
 const saved = vi.hoisted(() => ({ agentProfiles: {} as Record<string, { id: string; name: string }> }))
-vi.mock('../core-store', () => ({ perform: vi.fn(), useCore: (select: (state: typeof saved) => unknown) => select(saved) }))
+vi.mock('../core-store', () => ({ usePerform: () => vi.fn(), useCore: (select: (state: typeof saved) => unknown) => select(saved) }))
 vi.mock('../appearance', () => ({ isDarkTheme: () => false, onThemeChange: () => () => {} }))
 
 type ApprovalItem = Extract<ChatItem, { kind: 'approval' }>
@@ -23,6 +23,13 @@ describe('approval card', () => {
     const html = render()
     expect(html).toContain('子 Agent 的请求：Not in allowlist: rg')
     expect(html).toContain(`<pre>${command.replace('&&', '&amp;&amp;')}</pre>`)
+  })
+  it('shows plugins\' notes on the card, and a plugin\'s refusal apart from the user\'s own', () => {
+    const said = { plugin: 'acme.guard', name: '守门', text: '会改写远端历史' }
+    expect(renderToStaticMarkup(createElement(ChatApprovalCard, { conversationId: 'conversation', item: { ...approval, notes: [said] }, tool: undefined }))).toContain('插件「守门」提示：会改写远端历史')
+    const line = (item: ApprovalItem) => renderToStaticMarkup(createElement(ChatRequestLine, { item }))
+    expect(line({ ...approval, resolution: 'denied', refusedBy: said })).toContain('插件「守门」拒绝了：会改写远端历史')
+    expect(line({ ...approval, resolution: 'denied' })).toContain('已拒绝')
   })
   it('names a call to Antumi\'s tools as the timeline does, not by the agent\'s title for it', () => {
     const input = JSON.stringify({ agent: 'claude', instruction: '计算 1+2', ref: 'calc-1-plus-2' })
@@ -155,6 +162,18 @@ it('offers only one-time approval for the helper, without suggesting a permissio
   expect(html).not.toContain('换个权限模式')
 })
 
+it('explains a held team result instead of saying the agent has not paused', () => {
+  const item: Extract<ChatItem, { kind: 'question' }> = {
+    id: 'q:1', stageId: 'stage', revision: 1, at: 0, kind: 'question', requestId: 'question', async: true,
+    questions: [{ id: 'q', header: '', question: 'Publish?', options: [], multiSelect: false }],
+    answers: null, resolution: null
+  }
+  const render = (resultHeld: boolean) => renderToStaticMarkup(createElement(ChatQuestionCard, { conversationId: 'member', item, resultHeld }))
+  expect(render(false)).toContain('Agent 没停下来等')
+  expect(render(true)).toContain('等待你回答，结果尚未交给队长')
+  expect(render(true)).not.toContain('Agent 没停下来等')
+})
+
 it('keeps skipping available without advertising Escape in a popup that uses it to collapse', () => {
   const item: Extract<ChatItem, { kind: 'question' }> = {
     id: 'q:1', stageId: 'stage', revision: 1, at: 0, kind: 'question', requestId: 'question',
@@ -181,4 +200,17 @@ it.each([false, 'choice__other'] as const)('keeps the form controls within the s
   expect(html).toContain('不回答')
   const receipt = renderToStaticMarkup(createElement(ChatRequestLine, { item: { ...item, answers: { choice__other: ['First'] }, resolution: 'answered' } }))
   expect(receipt.includes('data-typed="true"')).toBe(Boolean(freeTextField))
+})
+
+it('tells a delegated member\'s card where its mode is set, not to switch one it has no picker for', () => {
+  const item: ApprovalItem = { ...approval, choices: [{ id: 'once', decision: 'allow', grants: [] }, { id: 'deny', decision: 'deny', grants: [] }] }
+  const own = renderToStaticMarkup(createElement(ChatApprovalCard, { conversationId: 'conversation', item, tool: undefined }))
+  expect(own).toContain('换个权限模式')
+  const member = Conversation.parse({
+    id: '11111111-1111-4111-8111-111111111111', title: 'm', titleLocked: false, agent: 'codex', projectPaths: ['/p'], workspacePath: '/p', managedWorkspace: false, sessionId: null, createdAt: 0, updatedAt: 0,
+    parentConversationId: '22222222-2222-4222-8222-222222222222', agentCallId: '33333333-3333-4333-8333-333333333333', chatOptions: { permissionMode: 'acceptEdits', model: null, effort: null }
+  })
+  const html = renderToStaticMarkup(createElement(ChatApprovalCard, { conversationId: member.id, item, tool: undefined, conversation: member }))
+  expect(html).not.toContain('换个权限模式')
+  expect(html).toContain('在委派时定下')
 })

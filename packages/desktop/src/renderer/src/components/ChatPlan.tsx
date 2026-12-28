@@ -2,6 +2,7 @@ import { getLocale, localized, t, tr } from '../i18n'
 import { useCallback, useEffect, useState, useRef, type KeyboardEvent } from 'react'
 import { itemKey, type PlanItem } from '../chat-state'
 import { composeFeedback, removeQuote, setQuoteNote, setQuotes, useQuotes } from '../chat-quotes'
+import { downloadMarkdown } from '../download-markdown'
 import { planMarkdownFilename } from '../plan-markdown'
 import { QuoteCards } from './ChatQuoteCards'
 import { PlanComments } from './PlanComments'
@@ -11,8 +12,10 @@ import { TranslateButton, useTranslated } from './TranslateButton'
 import { useResponder } from './ChatRequestCards'
 import { ChatPicker } from './ChatPicker'
 import { SchedulePicker } from './SchedulePicker'
-import { perform, useCore, usePlanModesSupported, useSchedulesSupported } from '../core-store'
-import { setPreference, usePreferences, type Preferences } from '../preferences'
+import { useCore, usePlanModesSupported, useSchedulesSupported, usePerform, useHostKey } from '../core-store'
+import { useWindow } from '../window-store'
+import { planRunMode, type PlanRunMode as RunMode } from '../plan-run-mode'
+import { PLAN_RUN_MODES, setPreference, usePreferences } from '../preferences'
 import { ContextMenu, type MenuPoint } from './ContextMenu'
 import { CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon } from './icons'
 import { createSchedule } from '../schedules'
@@ -21,6 +24,7 @@ import { agentDescriptor, hasReadOnlyFence, type AgentKind } from '@antumi/proto
 
 // Approving later, once the quota is back: an empty scheduled message approves the plan waiting.
 function SchedulePlanButton({ conversationId }: { conversationId: string }) {
+  const host = useHostKey()
   const [open, setOpen] = useState(false)
   const close = useCallback(() => setOpen(false), [])
   return (
@@ -31,7 +35,7 @@ function SchedulePlanButton({ conversationId }: { conversationId: string }) {
           align="end"
           title={t('ChatPlan.scheduleApprovalOfThisPlan')}
           note={t('ChatPlan.approveAndStartWhenDueWithoutWaitingFor')}
-          onSchedule={async (notBefore) => (await createSchedule({ kind: 'conversation', conversationId, text: '' }, notBefore)) !== null}
+          onSchedule={async (notBefore) => (await createSchedule(host, { kind: 'conversation', conversationId, text: '' }, notBefore)) !== null}
           onClose={close}
         />
       )}
@@ -50,9 +54,6 @@ const RESOLUTION: Record<NonNullable<PlanItem['resolution']>, string> = localize
   cancelled: t('ChatPlan.notExecuted')
 }))
 
-// The permission modes a plan can be carried out in, in the order the menu offers them.
-type RunMode = Preferences['planRunMode']
-const RUN_MODES: readonly RunMode[] = ['auto', 'acceptEdits', 'ask', 'bypass']
 const RUN_MODE: Record<RunMode, { label: string; hint: string }> = localized(() => ({
   auto: { label: t('ChatPlan.automaticMode'), hint: t('ChatPlan.runSafeActionsDirectlyAskBeforeRiskyOnes') },
   acceptEdits: { label: t('ChatPlan.acceptEditsAutomatically'), hint: t('ChatPlan.editFilesDirectlyAskBeforeRunningCommands') },
@@ -61,7 +62,7 @@ const RUN_MODE: Record<RunMode, { label: string; hint: string }> = localized(() 
 }))
 
 function isRunMode(mode: string): mode is RunMode {
-  return RUN_MODES.some((each) => each === mode)
+  return PLAN_RUN_MODES.some((each) => each === mode)
 }
 
 function status(plan: PlanItem): string {
@@ -145,19 +146,20 @@ const CHOICE_LABEL: Record<Exclude<PlanChoice, 'revise' | 'squad'>, string> = lo
   run: t('ChatPlan.implementPlan_396'),
   allow: t('ChatPlan.implementPlanAskBeforeEditingFilesOrRunning'),
   allowForSession: t('ChatPlan.implementPlanAcceptFileEditsAutomatically'),
-  save: t('ChatPlan.savePlanFirstExecuteAfterDependenciesFinish'),
+  save: t('ChatPlan.savePlan'),
   stop: t('ChatPlan.stopWithoutExecuting')
 }))
 const SUBMIT_LABEL: Record<PlanChoice, string> = localized(() => ({ run: t('ChatPlan.execute'), allow: t('ChatPlan.execute'), allowForSession: t('ChatPlan.execute'), squad: t('ChatPlan.startSquadDevelopment'), save: t('ChatPlan.savePlan'), revise: t('ChatPlan.continuePlanning'), stop: t('ChatPlan.stop') }))
 const PREVIEW_LINES = 12
 
 export function ChatPlanCard({ conversationId, item, modes }: { conversationId: string; item: PlanItem; modes: readonly string[] }) {
+  const perform = usePerform()
   const surface = useChatSurface()
   const { busy, respond } = useResponder(conversationId, item.requestId)
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
   const [open, setOpen] = useState(false)
-  const { savePlan, squadStart } = surface
+  const { savePlan, squadStart, planSaveReason } = surface
   // Not in a routine's chat, whose follow-ups nobody is told of (ChatComposer).
   const routine = useCore((s) => Boolean(s.conversations[conversationId]?.routineId || s.conversations[conversationId]?.helperOf))
   const agent = useCore((s) => s.conversations[conversationId]?.agent ?? 'claude')
@@ -166,12 +168,22 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
     return conversation ? hasReadOnlyFence(conversation) : false
   })
   const schedulable = useSchedulesSupported() && agentDescriptor(agent).capabilities.unattended && !fenced && !savePlan && !routine
-  const runModes = RUN_MODES.filter((mode) => (item.runModes ?? modes).includes(mode))
-  const picked = usePreferences((s) => s.planRunMode)
-  const runMode: RunMode = runModes.includes(picked) ? picked : runModes.includes('auto') ? 'auto' : runModes[0] ?? 'ask'
-  const modesSupported = usePlanModesSupported() && runModes.length > 0
+  const offeredRunModes = item.runModes ?? modes
+  const nativeRunMode = offeredRunModes.length === 1 && offeredRunModes[0] === 'workspace-write' ? 'workspace-write' : null
+  const { modes: runModes, mode: runMode } = planRunMode(usePreferences((s) => s.planRunMode), offeredRunModes)
+  const modesSupported = usePlanModesSupported() && (runModes.length > 0 || nativeRunMode !== null)
   const choices: PlanChoice[] = squadStart ? (savePlan ? ['squad', 'save', 'revise', 'stop'] : ['squad', 'revise', 'stop']) : savePlan ? ['save', 'revise', 'stop'] : modesSupported ? ['run', 'revise', 'stop'] : ['allow', 'allowForSession', 'revise', 'stop']
-  const [choice, setChoice] = useState<PlanChoice>(choices[0] ?? 'revise')
+  // Only an untouched card follows a new default. Never substitute another action on Enter.
+  const [selected, setSelected] = useState<{ action: PlanChoice; squadId?: string } | null>()
+  const setChoice = (action: PlanChoice) => setSelected({ action, squadId: action === 'squad' ? squadStart?.id : undefined })
+  const choice = selected === undefined ? choices[0] : selected?.action
+  const squadChanged = selected?.action === 'squad' && selected.squadId !== squadStart?.id
+  if (squadChanged || (choice && !choices.includes(choice))) setSelected(null)
+  const keepChoice = () => {
+    if (selected === undefined && choice) setChoice(choice)
+  }
+  const saveLabel = squadStart || planSaveReason === 'teamUnavailable' ? t('ChatPlan.savePlanFirstAssignToSquadLater')
+    : planSaveReason === 'dependencies' ? t('ChatPlan.savePlanFirstExecuteAfterDependenciesFinish') : t('ChatPlan.savePlan')
   const noteInput = useRef<HTMLInputElement>(null)
   const preview = useRef<HTMLDivElement>(null)
   const long = (item.detail ?? '').split('\n').length > PREVIEW_LINES
@@ -179,7 +191,7 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
   const key = itemKey(item)
   // One translation for the plan, wherever it shows (the inspector's plan tab too).
   const translated = useTranslated(conversationId, planTranslationKey(key), item.detail ?? '', true, preview)
-  const inView = useCore((s) => surface.inspector === 'task'
+  const inView = useWindow((s) => surface.inspector === 'task'
     ? s.inspectorOpen && s.taskInspectorTab === 'plan' && (s.taskInspectorPlan === null || s.taskInspectorPlan === key)
     : s.conversationInspectorOpen && s.conversationInspectorTab === 'plan' && (s.conversationPlan === null || s.conversationPlan === key))
   // Comments made on the plan, and passages quoted from the chat, go back with it to keep planning.
@@ -195,7 +207,7 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
     setSaving(false)
   }
   const submit = async () => {
-    if (busy || saving) return
+    if (busy || saving || !choice) return
     if (choice === 'stop') {
       await stop()
     } else if (choice === 'squad') {
@@ -213,7 +225,7 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
       if (await respond('deny', message ? { message } : {}) && commented) setQuotes(conversationId, [])
     } else if (choice === 'run') {
       // The decision too, for what reads only that: asking is allow, anything freer goes ahead.
-      await respond(runMode === 'ask' ? 'allow' : 'allowForSession', { mode: runMode })
+      await respond(nativeRunMode || runMode === 'ask' ? 'allow' : 'allowForSession', { mode: nativeRunMode ?? runMode })
     } else {
       await respond(choice)
     }
@@ -238,20 +250,21 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
       }
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      const at = choices.indexOf(choice)
+      const at = choice ? choices.indexOf(choice) : event.key === 'ArrowDown' ? -1 : 0
       const next = choices[(at + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length]
       if (next) pick(next)
       if (next !== 'revise') noteInput.current?.blur()
     }
   }
   return (
-    <div className="chat-request chat-plan" data-waiting onKeyDown={onKeyDown}>
+    <div className="chat-request chat-plan" data-waiting onFocusCapture={keepChoice} onPointerDownCapture={keepChoice} onKeyDown={onKeyDown}>
       <div className="chat-request-title">{tr('ChatPlan.planAwaitingYourApproval', { value1: inView
           ? <span className="chat-plan-aside">{t('ChatPlan.fullPlanOnTheRight')}</span>
           : <button type="button" className="link-button" onClick={() => surface.showPlan(key)}>{t('ChatPlan.viewFullPlanInInspector')}</button>, value2: surface.handoffPlan && <button type="button" className="link-button" disabled={busy || saving} onClick={() => surface.handoffPlan?.(item)}>{t('ChatPlan.assignToSquad')}</button>, value3: schedulable && <SchedulePlanButton conversationId={conversationId} />, value4: !inView && translated.foreign && <TranslateButton translated={translated} what={t('ChatPlan.thisPlan')} /> })}</div>
       {squadStart
         ? <p className="chat-request-detail muted">{tr('ChatPlan.afterApprovalTheLeaderAssignsWorkToMembers', { value1: squadStart.name })}</p>
-        : savePlan && <p className="chat-request-detail muted">{t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen')}</p>}
+        : savePlan && planSaveReason && <p className="chat-request-detail muted">{planSaveReason === 'dependencies'
+          ? t('ChatPlan.dependenciesAreUnfinishedSaveThePlanNowThen') : t('ChatPlan.teamUnavailable')}</p>}
       {item.detail && !inView && (
         <div className="chat-plan-preview" ref={preview} data-clipped={(long && !open) || undefined}>
           <ChatMarkdown text={translated.shown} />
@@ -292,7 +305,7 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
                 onChange={(event) => setNote(event.target.value)}
               />
             ) : (
-              <span>{each === 'squad' ? t('ChatPlan.assignPlanTo', { value1: squadStart?.name ?? t('ChatPlan.squad') }) : each === 'save' && squadStart ? t('ChatPlan.savePlanFirstAssignToSquadLater') : CHOICE_LABEL[each]}</span>
+              <span>{each === 'squad' ? t('ChatPlan.assignPlanTo', { value1: squadStart?.name ?? t('ChatPlan.squad') }) : each === 'save' ? saveLabel : CHOICE_LABEL[each]}</span>
             )}
           </div>
         ))}
@@ -300,10 +313,14 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
       <div className="chat-approve-footer">
         <span className="chat-approve-hint">{t('ChatPlan.numberKeysToSelectEnterToSubmitEsc')}</span>
         {choice === 'run'
-          ? <RunModeButton modes={runModes} mode={runMode} disabled={busy || saving} onRun={() => void submit()} agent={agent} />
+          ? nativeRunMode
+            ? <button type="button" className="button primary" disabled={busy || saving} onClick={() => void submit()}>
+              {tr('ChatPlan.run', { value1: modeLabel(agent, nativeRunMode), value2: <kbd>↵</kbd> })}
+            </button>
+            : <RunModeButton modes={runModes} mode={runMode} disabled={busy || saving} onRun={() => void submit()} agent={agent} />
           : (
-            <button type="button" className="button primary" disabled={busy || saving} onClick={() => void submit()}>
-              {SUBMIT_LABEL[choice]}<kbd>↵</kbd>
+            <button type="button" className="button primary" disabled={busy || saving} aria-disabled={!choice} onClick={() => void submit()}>
+              {choice ? <>{SUBMIT_LABEL[choice]}<kbd>↵</kbd></> : t('ChatPlan.chooseAgain')}
             </button>
           )}
       </div>
@@ -314,15 +331,6 @@ export function ChatPlanCard({ conversationId, item, modes }: { conversationId: 
 // A plan's translation, apart from a reply's under the same conversation.
 function planTranslationKey(key: string): string {
   return `plan:${key}`
-}
-
-function downloadMarkdown(filename: string, markdown: string): void {
-  const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 function PlanMarkdownActions({ markdown, filename }: { markdown: string; filename: string }) {
@@ -390,7 +398,7 @@ export function ChatPlanView({ conversationId, plans, selected, onSelect, note =
         {plan.detail && <PlanMarkdownActions markdown={plan.detail} filename={planMarkdownFilename(plan.detail, version, plans.length)} />}
       </div>
       {conversationId && plan.detail && comments > 0 && (
-        <p className="chat-plan-view-hint">{tr('ChatPlan.comments', { comments: comments, value2: plan.resolution === null ? t('ChatPlan.chooseContinuePlanningBelowToSendThemTo') : t('ChatPlan.inTheComposerSendThemSoAgentCan') })}</p>
+        <p className="chat-plan-view-hint">{t(plan.resolution === null ? 'ChatPlan.commentsToContinuePlanning' : 'ChatPlan.commentsInComposer', { comments: comments })}</p>
       )}
       {plan.detail
         ? <div className="chat-plan-body" ref={body}><ChatMarkdown text={translated.shown} /></div>

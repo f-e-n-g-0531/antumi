@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { agentDescriptor } from './agents'
-import { MAX_SQUAD_MEMBERS, Squad, SquadFields, agentSupportsSquadPlanning, agentSupportsReadOnly, checkSquadStart, squadMemberMode, squadMemberOwnMode, squadModes, squadReadOnlyIssues, squadTeamMode, squadTeamModes } from './squad'
-import type { AgentKind } from './agent'
+import { Squad, SquadFields, agentSupportsSquadPlanning, agentSupportsReadOnly, checkSquadStart, squadMemberMode, squadMemberOwnMode, squadModes, squadReadOnlyIssues, squadTakesMode, squadTeamMode, squadTeamModes } from './squad'
+import { AGENT_KINDS, type AgentKind } from './agent'
 import { AgentProfile } from './agent-profile'
 import type { ChatPermissionMode } from './chat'
 import { startModes } from './unattended-permission'
 import { Task } from './task'
 import { checkScheduleTask } from './schedule'
 import { rpcSchemas } from './rpc'
+import { MOBILE_METHODS } from './mobile-access'
 
 const id = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`
 const fields = () => ({ name: 'Delivery', leaderId: id(1), members: [
@@ -16,24 +17,45 @@ const fields = () => ({ name: 'Delivery', leaderId: id(1), members: [
   { id: id(3), name: 'Review', agent: 'cursor' as const, capability: 'readOnly' as const }
 ] })
 describe('squad contracts', () => {
-  it('holds up to eight members, the lead included', () => {
+  it('changes only a run member’s model and effort, with an explicit reset to defaults', () => {
+    const params = rpcSchemas['squads.setMemberModel'].params
+    const pick = { id: id(4), memberId: id(1), model: 'flash', effort: null }
+    expect(params.parse({ ...pick, model: ' flash ', agent: 'codex', permissionMode: 'bypass', modelProvider: id(5) })).toEqual(pick)
+    expect(params.parse({ ...pick, model: null })).toEqual({ ...pick, model: null })
+    expect(params.safeParse({ ...pick, model: ' ' }).success).toBe(false)
+    expect(params.safeParse({ ...pick, effort: undefined }).success).toBe(false)
+  })
+
+  it('hands a member’s work to another agent with an optional route, kept off phones', () => {
+    const params = rpcSchemas['squads.handoffMember'].params
+    expect(params.parse({ id: id(4), agent: 'cursor' })).toEqual({ id: id(4), agent: 'cursor' })
+    const route = { id: id(4), agent: 'codex', note: '额度用完了', model: 'gpt', effort: null, permissionMode: 'acceptEdits', modelProvider: null }
+    expect(params.parse(route)).toEqual(route)
+    expect(params.safeParse({ id: id(4), agent: 'nobody' }).success).toBe(false)
+    expect(params.safeParse({ id: id(4) }).success).toBe(false)
+    expect(Object.keys(MOBILE_METHODS)).not.toContain('squads.handoffMember')
+  })
+
+  it('holds any number of members from two, the lead included', () => {
     const roster = (count: number) => [
       { id: id(1), name: 'Lead', agent: 'claude' as const, capability: 'readOnly' as const },
       ...Array.from({ length: count - 1 }, (_, index) => ({ id: id(index + 2), name: `Dev ${index + 1}`, agent: 'codex' as const, capability: 'develop' as const }))
     ]
-    expect(MAX_SQUAD_MEMBERS).toBe(8)
-    expect(SquadFields.safeParse({ ...fields(), members: roster(8) }).success).toBe(true)
-    expect(SquadFields.safeParse({ ...fields(), members: roster(9) }).success).toBe(false)
+    expect(SquadFields.safeParse({ ...fields(), members: roster(2) }).success).toBe(true)
+    expect(SquadFields.safeParse({ ...fields(), members: roster(30) }).success).toBe(true)
     expect(SquadFields.safeParse({ ...fields(), members: roster(1) }).success).toBe(false)
   })
   it('supports repeated agent kinds with distinct roles and rejects invalid rosters', () => {
     const squad = fields()
     expect(SquadFields.parse(squad).members[0]?.role).toBe('')
     expect(SquadFields.safeParse({ ...squad, leaderId: id(9) }).success).toBe(false)
-    expect(SquadFields.safeParse({ ...squad, leaderId: id(2) }).success).toBe(false)
-    expect(SquadFields.safeParse({ ...squad, members: squad.members.map((member) => ({ ...member, capability: 'readOnly' })) }).success).toBe(false)
     expect(SquadFields.safeParse({ ...squad, members: [squad.members[0], squad.members[0], squad.members[1]] }).success).toBe(false)
     expect(SquadFields.safeParse({ ...squad, members: [squad.members[0], { ...squad.members[1], name: 'lead' }] }).success).toBe(false)
+  })
+  it('lets the user decide whether the leader edits and whether anyone develops', () => {
+    const squad = fields()
+    expect(SquadFields.safeParse({ ...squad, leaderId: id(2) }).success).toBe(true)
+    expect(SquadFields.safeParse({ ...squad, members: squad.members.map((member) => ({ ...member, capability: 'readOnly' })) }).success).toBe(true)
   })
   it.each(['gemini', 'codebuddy', 'kimi'] as const)('requires %s to work as a developer', (agent) => {
     expect(agentSupportsReadOnly(agent)).toBe(false)
@@ -54,16 +76,13 @@ describe('squad contracts', () => {
     expect(agentSupportsSquadPlanning('claude', null)).toBe(true)
   })
 
-  it('loads legacy squads and reports an unsupported lead before the other read-only members', () => {
+  it('loads legacy squads and reports read-only members without read-only support, never the lead', () => {
     const squad = Squad.parse({ ...fields(), id: id(4), archivedAt: null, createdAt: 0, updatedAt: 0, members: [
       { id: id(3), name: 'Review', agent: 'kimi', capability: 'readOnly' },
       { id: id(2), name: 'Build', agent: 'antigravity', capability: 'develop' },
       { id: id(1), name: 'Lead', agent: 'gemini', capability: 'readOnly' }
     ] })
-    expect(squadReadOnlyIssues(squad)).toEqual([
-      { memberId: id(1), memberName: 'Lead', agent: 'gemini', leader: true },
-      { memberId: id(3), memberName: 'Review', agent: 'kimi', leader: false }
-    ])
+    expect(squadReadOnlyIssues(squad)).toEqual([{ memberId: id(3), memberName: 'Review', agent: 'kimi' }])
   })
 
   it('offers the intersection of development modes without promoting permissions', () => {
@@ -71,7 +90,8 @@ describe('squad contracts', () => {
     expect(squadModes(squad)).toEqual(['ask', 'acceptEdits'])
     expect(squadModes(squad, true)).toContain('bypass')
     const mixed = { ...squad, members: [...squad.members, { ...squad.members[1]!, id: id(4), agent: 'cursor' as const }] }
-    expect(squadModes(mixed, true)).toEqual(['ask'])
+    expect(squadModes(mixed, true)).toEqual(['ask', 'bypass'])
+    expect(squadModes(mixed)).toEqual(['ask'])
   })
   it('blocks unfinished dependencies, running reassignment and scheduled squad execution', () => {
     const task = Task.parse({ id: 't', title: 'Task', details: '', status: 'pending', repos: [{ path: '/p', branch: null, worktreePath: null }], dependsOn: [], agent: 'claude', squadId: id(5), createdAt: 0, updatedAt: 0 })
@@ -88,12 +108,13 @@ describe('squad contracts', () => {
     // Nothing picked (a team saved before): bypass, else the careful unattended mode, else asking.
     expect(squadMemberMode(member('claude'), startModes('claude', undefined))).toBe('bypass')
     expect(squadMemberMode(member('kiro'), startModes('kiro', undefined))).toBe('acceptEdits')
-    expect(squadMemberMode(member('cursor'), startModes('cursor', undefined))).toBe('ask')
+    expect(squadMemberMode(member('cursor'), startModes('cursor', undefined))).toBe('bypass')
+    expect(squadMemberMode(member('cursor'), startModes('cursor', undefined).filter((mode) => mode !== 'bypass'))).toBe('ask')
     expect(squadMemberMode(member('claude'), startModes('claude', undefined).filter((mode) => mode !== 'bypass'))).toBe('acceptEdits')
     // Its own pick, and the team's from an older client for one without, as far as its agent goes.
     expect(squadMemberMode(member('claude', 'ask'), startModes('claude', undefined), 'bypass')).toBe('ask')
     expect(squadMemberMode(member('claude'), startModes('claude', undefined), 'ask')).toBe('ask')
-    expect(squadMemberMode(member('cursor'), startModes('cursor', undefined), 'bypass')).toBe('ask')
+    expect(squadMemberMode(member('cursor'), startModes('cursor', undefined).filter((mode) => mode !== 'bypass'), 'bypass')).toBe('auto')
     expect(squadMemberMode(member('claude', 'bypass'), ['ask', 'acceptEdits', 'plan'])).toBe('acceptEdits')
     // The saved agent's mode is the user's word, over the pick in the team.
     const profile = AgentProfile.parse({ id: id(9), name: 'Careful', agent: 'claude', capability: 'develop', permissions: { mode: 'ask' }, createdAt: 0, updatedAt: 0, archivedAt: null })
@@ -103,11 +124,45 @@ describe('squad contracts', () => {
     expect(squadMemberMode({ ...member('claude', 'acceptEdits'), profile: unset }, startModes('claude', undefined))).toBe('acceptEdits')
   })
 
+  it('settles a DeepSeek Harness developer in its own modes, never wider than the one named', () => {
+    const dsh = (permissionMode?: ChatPermissionMode | null) => ({ agent: 'dsh' as const, permissionMode })
+    const offered = startModes('dsh', undefined)
+    const careful = offered.filter((mode) => mode !== 'danger-full-access')
+    expect(squadMemberMode(dsh(), offered)).toBe('danger-full-access')
+    expect(squadMemberMode(dsh('workspace-write'), offered, 'bypass')).toBe('workspace-write')
+    expect(squadMemberMode(dsh('danger-full-access'), offered)).toBe('danger-full-access')
+    // Without leave to it, and as a team saved before named them.
+    expect(squadMemberMode(dsh('danger-full-access'), careful)).toBe('workspace-write')
+    expect(squadMemberMode(dsh('bypass'), offered)).toBe('danger-full-access')
+    expect(squadMemberMode(dsh('ask'), offered)).toBe('workspace-write')
+    // It starts in no auto of its own: the next one down, whoever named it.
+    const profile = AgentProfile.parse({ id: id(9), name: 'Auto', agent: 'dsh', capability: 'develop', permissions: { mode: 'auto' }, createdAt: 0, updatedAt: 0, archivedAt: null })
+    expect(squadMemberMode({ ...dsh('bypass'), profile }, offered)).toBe('workspace-write')
+    expect(squadMemberMode(dsh(), offered, 'auto')).toBe('workspace-write')
+    // Another agent takes it by what it stands for, as after a handoff.
+    expect(squadMemberMode({ agent: 'codex', permissionMode: 'workspace-write' }, startModes('codex', undefined))).toBe('ask')
+  })
+
+  it('gives an agent with nothing as narrow as the mode named the narrowest it has', () => {
+    expect(squadMemberMode({ agent: 'trae', permissionMode: 'ask' }, startModes('trae', undefined), 'bypass')).toBe('acceptEdits')
+  })
+
+  it('has every agent start a developer in a mode a team takes', () => {
+    for (const agent of AGENT_KINDS) {
+      const offered = startModes(agent, undefined).filter((mode) => squadTakesMode(mode, true))
+      expect(offered, agent).toContain(squadMemberMode({ agent }, offered))
+    }
+    expect(['workspace-write', 'danger-full-access', 'read-only', 'plan', 'dontAsk'].filter((mode) => squadTakesMode(mode))).toEqual(['workspace-write'])
+    expect(squadTakesMode('danger-full-access', true)).toBe(true)
+  })
+
   it('starts or switches a team to any working mode, and names its widest developer\'s where none is', () => {
     expect(squadTeamModes()).toEqual(['ask', 'acceptEdits', 'auto'])
     expect(squadTeamModes(true)).toContain('bypass')
     expect(squadTeamMode(['ask', 'bypass', 'acceptEdits'])).toBe('bypass')
     expect(squadTeamMode([])).toBe('ask')
+    expect(squadTeamMode(['workspace-write', 'danger-full-access'])).toBe('bypass')
+    expect(squadTeamMode(['workspace-write'])).toBe('ask')
   })
 
   it('reads a member\'s mode tolerantly', () => {

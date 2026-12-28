@@ -1,14 +1,20 @@
 import { stripAnsi } from './ansi-text'
+import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { agentDescriptor, ANTUMI_REQUEST_PREFIX, isAntumiRequest, type AgentKind, type ChatReference, type ChatImage, type ChatItem, type ChatOption, type ChatQueued, type ChatTurnActivity, type Conversation, type ConversationDoing, type ConversationRequest, type FileRewind } from '@antumi/protocol'
+import { agentDescriptor, isPlanApproval, isUserQuestion, ANTUMI_REQUEST_PREFIX, BACKGROUND_ASSISTANT_PREFIX, CONTEXT_COMPACTED, isAntumiRequest, isQuietReply, type AgentKind, type ChatReference, type ChatImage, type ChatItem, type ChatModelRequest, type ChatOption, type ChatQueued, type ChatTurnActivity, type Conversation, type ConversationDoing, type ConversationRequest, type FileRewind, type PluginRemark } from '@antumi/protocol'
 import type { AttachmentStore } from './attachment-store'
-import { NO_FILES_TO_REWIND, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatRecord, type ChatStageOptions, type StageMessage } from './chat-driver'
+import { NO_FILES_TO_REWIND, QUESTION_REPLY_PREFIX, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatRecord, type ChatStageOptions, type HeldCall, type StageMessage } from './chat-driver'
 import { ChatLog, type LoggedRecord } from './chat-log'
-import { stderrExcerpt, type ChatStartSnapshot } from './chat-start-report'
+import { ChatStageSnapshot, summarize, type StageSummary } from './chat-stage-snapshot'
+import { recentFrames, stderrExcerpt, type ChatStartSnapshot } from './chat-start-report'
 import { canRestoreChatQueueEntry, chatDeliveryStatus } from './chat-delivery-status'
-import { clip, turnReply } from './chat-items'
+import { clip, turnReply, turnReplyItem, userSteered } from './chat-items'
+import type { ToolVerdict } from './plugin-before-tool'
+import { pluginDenial } from './plugin-tool-call'
 import type { AntumiAsk, AntumiResolution } from './antumi-requests'
 import { adapterOf } from './agents'
+import type { AgentAdapter, TurnRequestContext } from './agents/agent-adapter'
+import { canEnrichRequestOutput } from './turn-requests'
 import type { SessionHost } from './daemon-client'
 import { LineFramer } from './line-framer'
 import { Rejection } from './rejection'
@@ -21,7 +27,13 @@ const STDERR_TAIL_CHARS = 8 * 1024
 const STDERR_HEAD_CHARS = 4 * 1024
 // Ended stages kept rebuilt in memory, most recently read last.
 const HISTORY_CACHE = 20
+const MESSAGE_INDEX_CACHE = 4096
 const SILENCE_NOTICE_MS = 5 * 60_000
+// A turn of an agent that reports its frames (ChatDriver.turnSignal) is stuck when none of its
+// frames arrive for noticeMs: a live turn streams updates, while a stalled request sends none.
+// A foreground tool may run quietly, so it gets longer, but not forever: one waiting for input
+// never ends. sleptMs: how late a timer fires before it means the computer slept.
+export const STUCK_TIMING = { noticeMs: 10 * 60_000, toolNoticeMs: 30 * 60_000, sleptMs: 60_000 }
 // How a message sent into a turn for it alone (steerInto) is waited on. settleMs: how long a turn
 // that took one is held as maybe not the last, once it ends: Claude says nothing of a message it
 // read too late and runs it as a turn of its own right after. answerMs: how long an agent that
@@ -30,7 +42,16 @@ export const STEER_TIMING = { settleMs: 3000, answerMs: 30_000 }
 
 // ended: the stage is over in the store (its agent is gone), not merely not taken over yet.
 // cutAt: what it showed from then on was taken back by an edit (ConversationStage.rewoundAt).
-export type ChatStage = { conversationId: string; stageId: string; agent: AgentKind; options: ChatStageOptions; ended?: boolean; cutAt?: number | null }
+export type ChatStage = {
+  conversationId: string
+  stageId: string
+  agent: AgentKind
+  options: ChatStageOptions
+  ended?: boolean
+  cutAt?: number | null
+  accountHome?: string
+  route?: { providerId: string; baseUrl: string } | null
+}
 
 // Where a chat stage's news goes: to the clients watching it, and into the conversation's records.
 export type ChatSink = {
@@ -44,6 +65,11 @@ export type ChatSink = {
   // The provider session (Claude session, Codex thread) the stage turned out to run.
   provider(stage: ChatStage, providerSessionId: string): void
   activity(conversationId: string): void
+  // The agent compacted its context just now; not told of one the stage's log already held.
+  compacted?(stage: ChatStage): void
+  // Whether nobody waits on the answer of this turn, so that it may have nothing to say
+  // (isQuietReply): asks, where a question is left for the user, which they are told of all the same.
+  unanswered?(stage: ChatStage, turnId: string): { asks: boolean } | null
   // How far the stage's output has been read, for picking up after a restart.
   offset(stageId: string, end: number): void
   // The agent's account limits, as it reported them while running.
@@ -53,6 +79,11 @@ export type ChatSink = {
   // The owner may undo prompt-scoped state if the write fails.
   prompt?(stage: ChatStage, ref: string): void | (() => void)
   sessionLost?(stage: ChatStage, sessionId: string): void
+  // Whether a request of an ended stage is a question left for the user (ask_user) and still open:
+  // core holds those, so the agent's end does not close them.
+  leftOpen?(conversationId: string, requestId: string): boolean
+  // What plugins say of a call the agent holds; null at once where none is asked.
+  held?(stage: ChatStage, call: HeldCall): Promise<ToolVerdict> | null
 }
 
 // A turn of an agent whose turns stall (AgentAdapter.turns.firstFrameTimeoutMs), traced to the
@@ -68,6 +99,14 @@ type TurnWatch = {
   timer: ReturnType<typeof setTimeout> | null
 }
 
+type StuckWatch = {
+  ref: string
+  // When the turn last sent a frame (or when watching began, for a turn that sent none yet).
+  lastDataAt: number
+  noticed: boolean
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 type Live = ChatStage & {
   sessionId: string
   driver: ChatDriver
@@ -76,7 +115,7 @@ type Live = ChatStage & {
   // Until the daemon's buffer has been read, live output waits here.
   attached: boolean
   queued: Array<{ offset: number; data: string }>
-  exitedEarly: { code: number } | null
+  exitedEarly: { code: number | null } | null
   stderr: string
   stderrHead: string
   // All the stderr seen since the process started; null for one core attached to partway.
@@ -86,6 +125,8 @@ type Live = ChatStage & {
   turnStartedAt: number | null
   lastTurn: NonNullable<Conversation['lastTurn']> | null
   settledTurns: Set<string>
+  // The compactions already told of (ChatSink.compacted).
+  compactions: Set<string>
   suggestion: string | null
   // The open requests while the turn awaits them, by id, as last told to the sink.
   requests: string
@@ -99,8 +140,12 @@ type Live = ChatStage & {
   lastActive: number
   // A process this stage just started: the stderr it wrote before core attached goes to the wire log too.
   freshStderr: boolean
+  requestExpiry?: { at: number; timer: ReturnType<typeof setTimeout> }
   watch: TurnWatch | null
-  silence: { ref: string; timer: ReturnType<typeof setTimeout>; noticed: boolean } | null
+  silentSince: number | null
+  silence: { ref: string; timer: ReturnType<typeof setTimeout>; noticed: boolean; since: number } | null
+  stuckSince: number | null
+  stuck: StuckWatch | null
   pendingReceipts: Set<string>
   // Messages sent into a turn for it alone that the agent has neither taken nor refused yet, by
   // ref, with when each went.
@@ -110,6 +155,12 @@ type Live = ChatStage & {
   steerSettleUntil: number
   // Whether such a message was still unsettled, as last told to the sink.
   steering: boolean
+  // Held calls plugins are being asked about, by request id, and what they noted on those they let
+  // through, by tool item: the approval one may still raise shows it, and asks them nothing again.
+  asking: Set<string>
+  noted: Map<string, PluginRemark[]>
+  // Serializes async Adapter.turnRequests enrichment calls on this stage.
+  turnMetricsQueue: Promise<void>
 }
 
 // Where the raw traffic goes, for the user to debug with; it records nothing while switched off.
@@ -122,6 +173,7 @@ export function createDriver(stage: ChatStage): ChatDriver {
 const ignore = () => {}
 
 type OpenRequest = Extract<ChatItem, { kind: 'approval' | 'question' }>
+type Approval = Extract<ChatItem, { kind: 'approval' }>
 
 function betweenTurns(driver: ChatDriver): boolean {
   return driver.betweenTurns?.() ?? false
@@ -136,7 +188,8 @@ function openRequests(driver: ChatDriver): OpenRequest[] {
   return driver.items.list().filter((item): item is OpenRequest => (item.kind === 'approval' || item.kind === 'question') && item.resolution === null)
 }
 
-// The call a running turn is on, its latest first; else what the agent says it is doing.
+// The call a running turn is on, its latest first; else what the agent says it is doing, else the
+// step it marked in progress for this turn.
 function doingOf(driver: ChatDriver): ConversationDoing | null {
   const items = driver.items.list()
   for (let index = items.length - 1; index >= 0; index--) {
@@ -144,18 +197,47 @@ function doingOf(driver: ChatDriver): ConversationDoing | null {
     if (item?.kind === 'tool' && item.status === 'running') return { tool: item.name, title: clip(item.title, 200) }
   }
   const state = items.find((item) => item.kind === 'state')
-  return state?.kind === 'state' && state.activity ? { tool: null, title: clip(state.activity, 200) } : null
+  if (state?.kind === 'state' && state.activity) return { tool: null, title: clip(state.activity, 200) }
+  const ref = driver.activeTurnRef?.()
+  const todos = ref ? driver.items.get(`todos:${ref}`) : undefined
+  if (todos?.kind === 'todos') {
+    const step = todos.todos.find((todo) => todo.status === 'in_progress')
+    const title = step ? (step.activeForm?.trim() || step.content.trim()) : ''
+    if (title) return { tool: null, title: clip(title, 200) }
+  }
+  return null
 }
+
+const isCompaction = (item: ChatItem) => item.kind === 'notice' && item.text === CONTEXT_COMPACTED
 
 function asksOf(driver: ChatDriver): OpenRequest[] {
   return driver.asking?.() ?? []
+}
+
+function requestsChanged(before: readonly ChatModelRequest[], after: readonly ChatModelRequest[]): boolean {
+  if (before.length !== after.length) return true
+  return before.some((req, index) => {
+    const next = after[index]
+    return !next
+      || req.startedAt !== next.startedAt
+      || req.firstTextAt !== next.firstTextAt
+      || req.streamEndedAt !== next.streamEndedAt
+      || req.outputTokens !== next.outputTokens
+      || req.reportedOutputTokens !== next.reportedOutputTokens
+      || req.generationMs !== next.generationMs
+      || req.tpsUnavailable !== next.tpsUnavailable
+  })
 }
 
 // Drives the chat-mode agents core has running: feeds each one's output to its driver, sends what
 // the driver or the user asks for, and keeps the stage's log.
 export class ChatHost {
   private readonly lives = new Map<string, Live>()
-  private readonly history = new Map<string, ChatDriver>()
+  // An ended stage's replay, and the one up to its edit (cutAt) when it has one.
+  private readonly history = new Map<string, { driver: ChatDriver; cut?: { at: number; driver: ChatDriver } }>()
+  private readonly messageIds = new Map<string, Set<string>>()
+  // Ended stages read from their snapshots, which need no driver.
+  private readonly summaries = new Map<string, StageSummary>()
   // What a stage looked like when its start failed, by the rejection that said so.
   private readonly startFailures = new WeakMap<Error, ChatStartSnapshot>()
 
@@ -166,7 +248,9 @@ export class ChatHost {
     private readonly attachments: Pick<AttachmentStore, 'fileOf'>,
     private readonly sink: ChatSink,
     private readonly now: () => number = Date.now,
-    private readonly wire: WireTap | null = null
+    private readonly wire: WireTap | null = null,
+    // The user's startup timeout for an agent in milliseconds; unset keeps its adapter's default.
+    private readonly startTimeoutOverride: (agent: AgentKind) => number | undefined = () => undefined
   ) {}
 
   owns(sessionId: string): boolean {
@@ -192,21 +276,27 @@ export class ChatHost {
     }
     const log = ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId)
     const driver = createDriver(stage)
-    const { records, end } = log.read()
-    records.forEach((record) => driver.apply(record))
-    driver.takeTurnRequests?.()
+    let end = consumed
+    let lastActive: number | undefined
     const pendingReceipts = new Set<string>()
-    for (const record of records) {
-      if (record.dir === 'out' && record.ref) pendingReceipts.add(record.ref)
-      else if (record.dir === 'receipt' || record.dir === 'undelivered') pendingReceipts.delete(record.ref)
+    const steers = new Map<string, number>()
+    for (const record of log.records()) {
+      driver.apply(record)
+      lastActive = record.at
+      if (record.dir === 'in' && record.end !== undefined) end = Math.max(end, record.end)
+      if (record.dir === 'out' && record.ref) {
+        pendingReceipts.add(record.ref)
+        if (record.strict) steers.set(record.ref, record.at)
+      } else if (record.dir === 'receipt' || record.dir === 'undelivered') pendingReceipts.delete(record.ref)
     }
-    const steers = new Map(records.flatMap((record) => record.dir === 'out' && record.strict && record.ref ? [[record.ref, record.at] as const] : []))
+    driver.replayed?.()
+    driver.takeTurnRequests?.()
     const live: Live = {
       ...stage,
       sessionId,
       driver,
       log,
-      framer: new LineFramer(Math.max(consumed, end)),
+      framer: new LineFramer(end),
       attached: false,
       queued: [],
       exitedEarly: null,
@@ -218,24 +308,31 @@ export class ChatHost {
       turnStartedAt: null,
       lastTurn: null,
       settledTurns: new Set(driver.items.list().filter((item) => item.kind === 'turn').map((item) => item.id)),
+      compactions: new Set(driver.items.list().filter(isCompaction).map((item) => item.id)),
       suggestion: driver.suggestion?.() ?? null,
       requests: '',
       doing: '',
       betweenTurns: false,
       provider: null,
       started: null,
-      lastActive: records.at(-1)?.at ?? this.now(),
-      freshStderr: records.length === 0,
+      lastActive: lastActive ?? this.now(),
+      freshStderr: lastActive === undefined,
       watch: null,
+      silentSince: null,
       silence: null,
+      stuckSince: null,
+      stuck: null,
       pendingReceipts,
       steers,
       steered: false,
       steerSettleUntil: 0,
-      steering: false
+      steering: false,
+      asking: new Set(),
+      noted: new Map(),
+      turnMetricsQueue: Promise.resolve()
     }
     this.lives.set(sessionId, live)
-    this.history.delete(stage.stageId)
+    this.invalidateHistory(stage.stageId)
     const started = waitForStart
       ? new Promise<void>((resolve, reject) => { live.started = { resolve, reject } })
       : null
@@ -249,18 +346,32 @@ export class ChatHost {
     // The chat appeared: a client that listed the conversation before now holds it without one,
     // and flush() tells only of a change from what the log replayed.
     this.sink.activity(stage.conversationId)
-    if (started) await this.withinStartTimeout(live, started, adapterOf(stage.agent).startTimeoutMs ?? START_TIMEOUT_MS)
+    if (started) await this.withinStartTimeout(live, started, this.startTimeoutOverride(stage.agent) ?? adapterOf(stage.agent).startTimeoutMs ?? START_TIMEOUT_MS)
   }
 
   // Drops a stage that never got going without logging its end.
   forget(sessionId: string, stageId: string): void {
     const live = this.lives.get(sessionId)
-    if (live) { this.clearSilence(live); this.clearWatchTimer(live) }
+    if (live) {
+      this.clearSilence(live)
+      this.clearStuck(live)
+      this.clearWatchTimer(live)
+      if (live.requestExpiry) clearTimeout(live.requestExpiry.timer)
+    }
     this.lives.delete(sessionId)
-    this.history.delete(stageId)
+    this.invalidateHistory(stageId)
   }
 
-  invalidateHistory(stageId: string): void { this.history.delete(stageId) }
+  invalidateHistory(stageId: string): void {
+    this.history.delete(stageId)
+    this.summaries.delete(stageId)
+    this.messageIds.delete(stageId)
+  }
+
+  // Negative lookup only. A hit still needs the driver's delivery and rewind checks.
+  mayHaveMessage(stageId: string, ref: string): boolean {
+    return this.messageIds.get(stageId)?.has(`u:${ref}`) ?? true
+  }
 
   // Reads what the daemon holds past what the stage has seen: on open, and again after the
   // connection to the daemon dropped and output went by unseen.
@@ -291,6 +402,15 @@ export class ChatHost {
       live.queued.push({ offset, data })
       return true
     }
+    // The daemon dropped a connection that fell behind and its agent went on: read what it still
+    // holds first, as reading past the hole would leave that out for good.
+    if (live.framer.missing(offset)) {
+      live.attached = false
+      live.queued.push({ offset, data })
+      // Failing, the connection is gone again, and the next one reads it (reconcile).
+      void this.catchUp(live).catch((error: unknown) => console.error('[antumi-core] reading missed output failed', error))
+      return true
+    }
     this.feed(live, offset, data)
     this.pump(live)
     this.flush(live)
@@ -314,7 +434,7 @@ export class ChatHost {
     if (!live) return
     // The attach reply may predate the exit; open() finishes the stage once it has the buffer.
     if (!live.attached) {
-      live.exitedEarly = { code: exitCode ?? -1 }
+      live.exitedEarly = { code: exitCode }
       return
     }
     this.end(live, exitCode)
@@ -335,6 +455,11 @@ export class ChatHost {
     const live = this.liveOf(conversationId)
     return live?.stageId === turn.stageId ? turnReply(live.driver.items.list(), turn) : ''
   }
+  // Whether that reply only said there is nothing to say, where it may (ChatSink.unanswered).
+  turnQuiet(conversationId: string, turn: { stageId: string; id: string }): boolean {
+    const live = this.liveOf(conversationId)
+    return live?.stageId === turn.stageId && turnReplyItem(live.driver.items.list(), turn)?.quiet === true
+  }
 
   activeTurnRef(conversationId: string): string | null {
     return this.liveOf(conversationId)?.driver.activeTurnRef?.() ?? null
@@ -346,6 +471,16 @@ export class ChatHost {
 
   turnStartedAt(conversationId: string): number | null {
     return this.liveOf(conversationId)?.turnStartedAt ?? null
+  }
+
+  // Publish only the existing silence warning, never a timeout inferred from turn length.
+  silentSince(conversationId: string): number | null {
+    return this.liveOf(conversationId)?.silentSince ?? null
+  }
+
+  // When the running turn last sent a frame, once it has gone without one long enough to look stuck.
+  stuckSince(conversationId: string): number | null {
+    return this.liveOf(conversationId)?.stuckSince ?? null
   }
 
   doing(conversationId: string): ConversationDoing | null {
@@ -364,17 +499,18 @@ export class ChatHost {
     if (!live) return null
     const blocking = live.driver.activity() === 'awaiting' ? openRequests(live.driver).filter((item) => !(item.kind === 'question' && item.async)) : []
     const open = blocking.length ? blocking : asksOf(live.driver)
-    const first = open[0]
+    // A plan left waiting from before takes no answer until the turn that asks the rest is over.
+    const first = open.find((item) => !isPlanApproval(item)) ?? open[0]
     if (!first) return null
     return first.kind === 'approval'
       ? { requestId: first.requestId, kind: 'approval', tool: first.tool, title: first.title, decisions: first.decisions, open: open.length }
       : { requestId: first.requestId, kind: 'question', tool: null, title: first.questions[0]?.question ?? '', decisions: [], open: open.length, ...(first.async ? { async: true } : {}) }
   }
 
-  // For every running stage at once: the setting is the machine's, not one conversation's.
-  pauseSuggestions(paused: boolean): void {
+  // For every running stage of the agent at once: the setting is the agent's, not one conversation's.
+  pauseSuggestions(agent: AgentKind, paused: boolean): void {
     for (const live of this.lives.values()) {
-      if (!live.attached) continue
+      if (!live.attached || live.agent !== agent) continue
       const frames = live.driver.pauseSuggestions?.(paused) ?? []
       frames.forEach((frame) => void this.write(live, frame).catch(ignore))
       this.flush(live)
@@ -386,6 +522,12 @@ export class ChatHost {
   idle(conversationId: string): boolean {
     const live = this.liveOf(conversationId)
     return live !== undefined && this.isIdle(live)
+  }
+
+  // Idle but for held messages, which the next stage takes over (restoreQueue): stopping it loses nothing.
+  restartable(conversationId: string): boolean {
+    const live = this.liveOf(conversationId)
+    return live !== undefined && this.settled(live) && this.queued(live).every((entry) => entry.held)
   }
 
   // Whether the agent's turn is over and nothing waits on the user, though a command or subagent it
@@ -409,38 +551,85 @@ export class ChatHost {
     return watch && !watch.stalled && watch.firstFrameAt === null ? watch.ref : null
   }
 
-  // Conversations whose agent has sat idle since before `before`.
+  // Idle since before `before`, with no question asked in passing still waiting for an answer.
   idleSince(before: number): string[] {
-    return [...this.lives.values()].filter((live) => live.lastActive < before && this.isIdle(live)).map((live) => live.conversationId)
+    return [...this.lives.values()]
+      .filter((live) => live.lastActive < before && this.isIdle(live) && asksOf(live.driver).length === 0)
+      .map((live) => live.conversationId)
   }
 
   // Conversations whose agent sits idle with nothing asked of the user, even where it says it is
   // idle, the one idle longest first.
   idleOldestFirst(): string[] {
-    return [...this.lives.values()].filter((live) => this.isIdle(live) && openRequests(live.driver).length === 0)
+    return [...this.lives.values()].filter((live) => this.isIdle(live) && openRequests(live.driver).every((item) => isUserQuestion(item.requestId)))
       .sort((a, b) => a.lastActive - b.lastActive).map((live) => live.conversationId)
   }
 
   private isIdle(live: Live): boolean {
-    return live.attached && live.driver.ready() && live.driver.activity() === 'idle' && this.queued(live).length === 0
+    return this.settled(live) && this.queued(live).length === 0
   }
 
-  // A running stage's items, or an ended one's rebuilt from its log.
+  private settled(live: Live): boolean {
+    return live.attached && live.driver.ready() && live.driver.activity() === 'idle'
+  }
+
+  // A running stage's items, or an ended one's rebuilt from its log, or from its snapshot when
+  // nothing has replayed it yet. A cut stage needs the two-replay state merge below.
   items(stage: ChatStage): ChatItem[] {
-    const driver = this.driverOf(stage)
-    const items = stage.ended ? settledRequests(driver.items.list()) : driver.items.list()
+    if (stage.ended && stage.cutAt == null) {
+      const summary = this.summaryOf(stage)
+      if (summary) return this.settledItems(stage, summary.items)
+    }
+    const all = this.driverOf(stage).items.list()
     const { cutAt } = stage
-    return cutAt == null ? items : items.filter((item) => item.kind === 'state' || item.at < cutAt)
+    // The cut decides what was said; the state (queue, model, mode) stays as the stage last reported it.
+    const states = new Map(all.flatMap((item) => item.kind === 'state' ? [[item.id, item] as const] : []))
+    const items = cutAt == null ? all : this.driverOf(stage, cutAt).items.list().map((item) => states.get(item.id) ?? item)
+    return stage.ended ? this.settledItems(stage, items) : items
+  }
+
+  private settledItems(stage: ChatStage, items: ChatItem[]): ChatItem[] {
+    return settledItems(items, (requestId) => isUserQuestion(requestId) && (this.sink.leftOpen?.(stage.conversationId, requestId) ?? false))
   }
 
   // If core and daemon died together there may be no exit record. Replaying the agent's
   // protocol still knows about an open turn, including one it started without a user message.
   endedWithUnfinishedTurn(stage: ChatStage): boolean {
     if (!stage.ended) return false
-    const driver = this.driverOf(stage)
-    if (driver.activeTurnRef?.() != null) return true
-    const turn = driver.items.list().findLast((item) => item.kind === 'turn')
-    return turn !== undefined && turn.state !== 'completed'
+    return (this.summaryOf(stage) ?? summarize(this.driverOf(stage))).unfinishedTurn
+  }
+
+  // An ended stage as its snapshot keeps it, while no replay of it is in memory. A stage without a
+  // valid snapshot (one from before snapshots, or another build's) is replayed once and written.
+  private summaryOf(stage: ChatStage): StageSummary | null {
+    if (!stage.ended || this.history.has(stage.stageId) || [...this.lives.values()].some((each) => each.stageId === stage.stageId)) return null
+    const kept = this.summaries.get(stage.stageId)
+    if (kept) {
+      this.keepSummary(stage.stageId, kept)
+      return kept
+    }
+    const snapshot = ChatStageSnapshot.of(this.sessionsRoot, stage.conversationId, stage.stageId)
+    if (!snapshot) return null
+    const log = ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).file
+    const read = snapshot.read(log)
+    if (read) {
+      this.keepSummary(stage.stageId, read)
+      this.indexMessages(stage.stageId, read.messageIds)
+      return read
+    }
+    const summary = summarize(this.driverOf(stage))
+    // A log that could not be read replays to nothing; kept, that would outlast the error.
+    if (summary.items.length) snapshot.write(log, summary)
+    return summary
+  }
+
+  private keepSummary(stageId: string, summary: StageSummary): void {
+    this.summaries.delete(stageId)
+    this.summaries.set(stageId, summary)
+    for (const oldest of this.summaries.keys()) {
+      if (this.summaries.size <= HISTORY_CACHE) break
+      this.summaries.delete(oldest)
+    }
   }
 
   submitted(stage: ChatStage, ref: string): boolean {
@@ -451,27 +640,34 @@ export class ChatHost {
     return this.driverOf(stage).items.delivery(ref) ?? null
   }
 
-  private driverOf(stage: ChatStage): ChatDriver {
+  // Items keep their first timestamp even when later frames append to them. Replay only the
+  // records before the edit for display, leaving delivery checks on the full log.
+  private driverOf(stage: ChatStage, cutAt: number | null = null): ChatDriver {
     const live = [...this.lives.values()].find((each) => each.stageId === stage.stageId)
-    if (live) return live.driver
-    let driver = this.history.get(stage.stageId)
-    if (driver) {
-      this.history.delete(stage.stageId)
-    } else {
-      driver = createDriver(stage)
-      const replayed = driver
-      ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).read().records.forEach((record) => replayed.apply(record))
+    if (live && cutAt === null) return live.driver
+    const cached = live ? undefined : this.history.get(stage.stageId)
+    const cachedCut = cutAt === null ? undefined : cached?.cut?.at === cutAt ? cached.cut : undefined
+    if (cached && (cutAt === null || cachedCut)) {
+      this.remember(stage.stageId, cached.driver, cached.cut)
+      return cachedCut?.driver ?? cached.driver
     }
-    this.remember(stage.stageId, driver)
-    return driver
+    const driver = live?.driver ?? cached?.driver ?? createDriver(stage)
+    const cut = cutAt === null ? undefined : { at: cutAt, driver: createDriver(stage) }
+    for (const record of ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).records()) {
+      if (!live && !cached) driver.apply(record)
+      if (cut && record.at < cut.at) cut.driver.apply(record)
+    }
+    if (live) return cut?.driver ?? live.driver
+    this.remember(stage.stageId, driver, cut ?? cached?.cut)
+    return cut?.driver ?? driver
   }
 
   queueEditRecorded(stage: ChatStage, ref: string): boolean {
-    return ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).read().records.some((record) => record.dir === 'queue' && record.ref === ref && record.edit)
+    return ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).deliveryRecords().some((record) => record.dir === 'queue' && record.ref === ref && record.edit)
   }
 
   undelivered(stage: ChatStage, ref: string): boolean {
-    return chatDeliveryStatus(ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).read().records, ref) === 'undelivered'
+    return chatDeliveryStatus(ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).deliveryRecords(), ref) === 'undelivered'
   }
 
   assertDelivery(stage: ChatStage, ref: string): void {
@@ -485,7 +681,7 @@ export class ChatHost {
 
   restoreQueue(conversationId: string, previous: ChatStage): void {
     const source = ChatLog.of(this.sessionsRoot, previous.conversationId, previous.stageId)
-    const records = source.read().records
+    const records = source.deliveryRecords()
     // A stage that lost its session, or whose agent crashed, leaves its queue unsent; held, it waits for the user.
     if (!records.some((record) => record.dir === 'note' && record.id?.startsWith('send-failed:') || record.dir === 'exit' && record.code !== 0)) return
     const live = this.running(conversationId)
@@ -495,7 +691,7 @@ export class ChatHost {
       this.record(live, { dir: 'queue', at: this.now(), ...entry, held: true })
       source.append([{ dir: 'queue', at: this.now(), ref: entry.ref, text: null }])
     }
-    this.history.delete(previous.stageId)
+    this.invalidateHistory(previous.stageId)
     this.flush(live)
   }
 
@@ -589,11 +785,30 @@ export class ChatHost {
     this.flush(live)
   }
 
-  // Drops the waiting message with this ref, or all of them.
-  cancelQueued(conversationId: string, ref?: string, requireQueued = false): void {
+  queuedMessages(conversationId: string): ChatQueued[] {
+    const live = this.liveOf(conversationId)
+    return live ? this.queued(live) : []
+  }
+
+  // What still waits in a stage, an ended one too.
+  waitingIn(stage: ChatStage): ChatQueued[] {
+    const state = this.items(stage).find((item) => item.kind === 'state')
+    return state?.kind === 'state' ? state.queue : []
+  }
+
+  // Drops the waiting message with this ref, or all of them. left: the ended stage whose waiting
+  // messages no agent has taken over, dropped in its log, where the next start looks for them
+  // (restoreQueue); with one starting, both are told, as either may hold it by now.
+  cancelQueued(conversationId: string, ref?: string, requireQueued = false, left: ChatStage | null = null): void {
+    if (left) {
+      if (this.waitingIn(left).some((entry) => ref === undefined || entry.ref === ref)) {
+        this.amend(left, { dir: 'queue', at: this.now(), text: null, ...(ref ? { ref } : {}) }, 'state')
+      }
+      if (!this.liveOf(conversationId)?.attached) return
+    }
     const live = this.running(conversationId)
     if (requireQueued) {
-      const records = live.log.read().records
+      const records = live.log.deliveryRecords()
       if (ref && records.some((record) => record.dir === 'queue' && record.ref === ref && record.edit)) return
       const waiting = ref && this.queued(live).some((entry) => entry.ref === ref)
       const delivery = ref ? chatDeliveryStatus(records, ref) : null
@@ -645,6 +860,15 @@ export class ChatHost {
   // Replaces a persisted notice in a live or ended stage. Retry actions must disappear only after
   // a new process is ready, so a failed reconnect remains retryable.
   updateNotice(stage: ChatStage, record: Extract<ChatRecord, { dir: 'note' }>): void {
+    this.amend(stage, record, record.id)
+  }
+
+  // An item of Antumi's own added to a live or ended stage, kept in its log as it is (a plugin's card).
+  addItem(stage: ChatStage, item: ChatItem): void {
+    this.amend(stage, { dir: 'item', at: item.at, item }, item.id)
+  }
+
+  private amend(stage: ChatStage, record: Extract<ChatRecord, { dir: 'note' | 'item' | 'queue' }>, id: string | undefined): void {
     const live = [...this.lives.values()].find((candidate) => candidate.stageId === stage.stageId)
     if (live) {
       this.record(live, record)
@@ -654,10 +878,10 @@ export class ChatHost {
     const log = ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId)
     log.append([record])
     const driver = createDriver(stage)
-    log.read().records.forEach((entry) => driver.apply(entry))
-    this.history.delete(stage.stageId)
+    for (const entry of log.records()) driver.apply(entry)
+    this.invalidateHistory(stage.stageId)
     this.remember(stage.stageId, driver)
-    const changed = driver.items.drain().items.filter((item) => item.id === record.id)
+    const changed = driver.items.drain().items.filter((item) => item.id === id)
     if (changed.length) this.sink.items(stage.conversationId, changed)
   }
 
@@ -683,22 +907,68 @@ export class ChatHost {
     const records: LoggedRecord[] = [record]
     if (record.dir !== 'requests') this.appendTurnRequests(live, record.at, records)
     live.log.append(records)
-    live.lastActive = record.at
+    live.lastActive = Math.max(live.lastActive, record.at)
   }
 
   private appendTurnRequests(live: Live, at: number, records: LoggedRecord[]): void {
+    const enrich = adapterOf(live.agent).turnRequests
+    const providerSessionId = enrich ? live.driver.providerSessionId() : null
     for (const entry of live.driver.takeTurnRequests?.() ?? []) {
       const record: LoggedRecord = { dir: 'requests', at, turn: entry.turn, requests: entry.requests }
       records.push(record)
       live.driver.apply(record)
+      if (enrich && providerSessionId && canEnrichRequestOutput(entry.requests.at(-1))) {
+        const turnItem = live.driver.items.get(entry.turn)
+        const turn = turnItem?.kind === 'turn' ? turnItem : null
+        this.enqueueTurnEnrichment(live, enrich, {
+          sessionsRoot: this.sessionsRoot,
+          conversationId: live.conversationId,
+          backend: live.options.backend,
+          accountHome: live.accountHome,
+          route: live.route,
+          providerSessionId,
+          turnStartedAt: turn && turn.durationMs !== null ? turn.at - turn.durationMs : null,
+          turnEndedAt: turn?.at ?? at,
+          requests: entry.requests
+        }, entry.turn)
+      }
     }
+  }
+
+  private enqueueTurnEnrichment(
+    live: Live,
+    enrich: NonNullable<AgentAdapter['turnRequests']>,
+    context: TurnRequestContext,
+    turnId: string
+  ): void {
+    live.turnMetricsQueue = live.turnMetricsQueue
+      .then(async () => {
+        const requests = await enrich(context)
+        if (!requests || !requestsChanged(context.requests, requests) || !existsSync(live.log.file)) return
+        const record: LoggedRecord = { dir: 'requests', at: this.now(), turn: turnId, requests }
+        if (this.lives.get(live.sessionId) === live) {
+          this.record(live, record)
+          this.flush(live)
+        } else if (this.history.get(live.stageId)?.driver === live.driver) {
+          live.log.append([record])
+          live.driver.apply(record)
+          const changed = live.driver.items.drain().items.filter((item) => item.id === turnId)
+          if (changed.length) this.sink.items(live.conversationId, changed)
+        } else {
+          live.log.append([record])
+          this.invalidateHistory(live.stageId)
+        }
+      })
+      .catch(() => { /* Keep driver-collected requests when local session storage is unavailable. */ })
   }
 
   // Antumi's own question to the user, put to the running stage as an approval: logged first like
   // everything else, so a replay shows it, and answered through answer() rather than the agent.
-  ask(conversationId: string, ask: AntumiAsk): string {
+  // asking hears its id first: a run nobody watches is answered before this returns.
+  ask(conversationId: string, ask: AntumiAsk, asking?: (requestId: string) => void): string {
     const live = this.running(conversationId)
     const requestId = `${ANTUMI_REQUEST_PREFIX}${ask.kind}:${randomUUID()}`
+    asking?.(requestId)
     this.record(live, { dir: 'ask', at: this.now(), requestId, ask })
     this.flush(live)
     return requestId
@@ -723,8 +993,26 @@ export class ChatHost {
     this.flush(live)
   }
 
+  // What plugins said of an approval, kept on it in the log; false, changing nothing, once it is
+  // answered. A refusal is shown with the denial that follows it (respond flushes both).
+  remark(stage: { conversationId: string; stageId: string }, requestId: string, said: Pick<Approval, 'refusedBy' | 'notes'>): boolean {
+    const live = this.liveOf(stage.conversationId)
+    const item = live?.attached && live.stageId === stage.stageId ? openRequests(live.driver).find((each) => each.requestId === requestId) : undefined
+    if (!live || item?.kind !== 'approval') return false
+    this.record(live, { dir: 'item', at: this.now(), item: { ...item, ...said, revision: item.revision + 1 } })
+    if (!said.refusedBy) this.flush(live)
+    return true
+  }
+
+  // Whether a message goes into the turn running now rather than after it.
+  steerable(conversationId: string): boolean {
+    const live = this.liveOf(conversationId)
+    return Boolean(live && inTurn(live.driver) && live.driver.canSteer())
+  }
+
   async respond(conversationId: string, requestId: string, answer: ChatAnswer): Promise<void> {
     const live = this.running(conversationId)
+    if (live.requestExpiry && live.requestExpiry.at <= this.now()) this.flush(live)
     // A question asked in passing is answered by a message: into the turn while one runs that
     // takes it, after it otherwise. Logged as answered first, so the message does not pass it over.
     const reply = live.driver.replyByMessage?.(requestId, answer)
@@ -732,7 +1020,7 @@ export class ChatHost {
       this.record(live, { dir: 'reply', at: this.now(), requestId, answers: reply.answers })
       this.flush(live)
       const busy = inTurn(live.driver)
-      if (reply.text) await this.send(conversationId, reply.text, [], true, busy && live.driver.canSteer())
+      if (reply.text) await this.send(conversationId, reply.text, [], true, busy && live.driver.canSteer(), QUESTION_REPLY_PREFIX + randomUUID())
       return
     }
     const frames = live.driver.respond(requestId, answer)
@@ -740,6 +1028,8 @@ export class ChatHost {
     this.flush(live)
     await Promise.all(sent)
     await this.waitForOptions(live, frames)
+    // An approval between prompts may be the last frame before a queued message can go out.
+    this.pump(live)
   }
 
   // A plan waiting after its turn (as Codex's does) has no turn to end: it is put aside instead.
@@ -897,6 +1187,11 @@ export class ChatHost {
       live.driver.apply({ dir: 'in', at, frame })
       const nextRef = live.driver.activeTurnRef?.()
       if (live.attached && nextRef && nextRef !== previousRef) this.sink.prompt?.(live, nextRef)
+      // A frame of the turn shows it is alive; config answers and rate-limit ticks do not count.
+      if (live.stuck && nextRef === live.stuck.ref && live.driver.turnSignal?.(frame, 'in') === 'turn') {
+        live.stuck.lastDataAt = at
+        live.stuck.noticed = false
+      }
       this.watchFrame(live, frame, at)
       if (before !== 'idle' && live.driver.activity() === 'idle') this.watchEnded(live, at)
       const kept = live.driver.logged(frame)
@@ -935,6 +1230,7 @@ export class ChatHost {
     for (const frame of live.driver.due()) {
       void this.write(live, frame).catch(ignore)
     }
+    this.askHeld(live)
     if (this.sink.maySendQueued?.(live.sessionId) === false) return
     const queued = live.driver.queuedToSend()
     if (!queued) return
@@ -952,6 +1248,48 @@ export class ChatHost {
       this.holdQueued(live, queued, queue)
       this.record(live, { dir: 'note', at: this.now(), level: 'error', text: `排队的消息没能发出：${error instanceof Error ? error.message : String(error)}` })
     }
+  }
+
+  // Puts the calls the agent holds to the plugins, each once. The agent waits meanwhile, so a call
+  // is let go wherever there is nobody to ask or the asking fails.
+  private askHeld(live: Live): void {
+    for (const call of [...live.driver.heldCalls?.() ?? []]) {
+      if (live.asking.has(call.requestId)) continue
+      let asked: Promise<ToolVerdict> | null = null
+      try { asked = this.sink.held?.(live, call) ?? null }
+      catch (error) { console.error(`[antumi-core] a held call was let go unasked: ${error instanceof Error ? error.message : String(error)}`) }
+      if (!asked) {
+        this.settleHeld(live, call, null)
+        continue
+      }
+      live.asking.add(call.requestId)
+      void asked.catch(() => null).then((verdict) => {
+        live.asking.delete(call.requestId)
+        if (verdict && !verdict.refusedBy && call.toolItemId) live.noted.set(call.toolItemId, verdict.notes)
+        // Taken back while they were asked, or its process gone, it is nobody's to answer.
+        if (this.lives.get(live.sessionId) === live && live.driver.heldCalls?.().some((each) => each.requestId === call.requestId)) this.settleHeld(live, call, verdict?.refusedBy ?? null)
+        // Letting the call go flushes nothing, and the agent may never send another frame.
+        this.watchStuck(live)
+      })
+    }
+  }
+
+  // With the daemon out of reach nothing is logged and the call stays held: asked about again once
+  // its output is read on.
+  private settleHeld(live: Live, call: HeldCall, refusedBy: PluginRemark | null): void {
+    try { void this.write(live, live.driver.settleCall?.(call.requestId, refusedBy ? pluginDenial(refusedBy, call.title) : null)).catch(ignore) }
+    catch { return }
+    if (!refusedBy) return
+    // The agent never asked, so the refusal gets a request of its own to show on, already answered.
+    const at = this.now()
+    const { requestId, tool, title, toolItemId } = call
+    this.record(live, { dir: 'item', at, item: { id: `a:${requestId}`, stageId: live.stageId, revision: 1, at, kind: 'approval', requestId, tool, title, detail: null, toolItemId, decisions: ['deny'], resolution: 'denied', refusedBy } })
+    this.flush(live)
+  }
+
+  // What plugins noted on this call as the agent held it; undefined where none was asked then.
+  notedOn(conversationId: string, toolItemId: string): readonly PluginRemark[] | undefined {
+    return this.liveOf(conversationId)?.noted.get(toolItemId)
   }
 
   private write(live: Live, frame: unknown, ref?: string): Promise<unknown> {
@@ -1001,7 +1339,7 @@ export class ChatHost {
       const missing = error instanceof Rejection && error.reason === 'session-not-found'
       if (ref && message.answered) {
         // A failed write of a message sent again since says nothing of the new one.
-        const latest = live.log.read().records.findLast((record) => record.dir === 'out' && record.ref === ref)
+        const latest = live.log.deliveryRecords().findLast((record) => record.dir === 'out' && record.ref === ref)
         if (latest?.dir === 'out' && this.rpcId(latest.frame) !== this.rpcId(message.logged)) return
       }
       if (ref && (live.driver.items.delivery(ref) === 'submitted' || (message.answered && live.driver.items.delivery(ref) === 'undelivered'))) {
@@ -1034,14 +1372,53 @@ export class ChatHost {
     this.wire?.record(live.conversationId, live.stageId, entries)
   }
 
+  private expireRequests(live: Live): void {
+    if (!live.driver.requestDeadlines) return
+    const now = this.now()
+    let next = Infinity
+    for (const { requestId, at } of live.driver.requestDeadlines()) {
+      if (at <= now) this.record(live, { dir: 'answer', at, requestId, resolution: 'cancelled' })
+      else next = Math.min(next, at)
+    }
+    if (live.requestExpiry?.at === next) return
+    if (live.requestExpiry) clearTimeout(live.requestExpiry.timer)
+    live.requestExpiry = undefined
+    if (!Number.isFinite(next)) return
+    const timer = setTimeout(() => {
+      live.requestExpiry = undefined
+      this.flush(live)
+      this.pump(live)
+    }, Math.min(next - now, 2_147_483_647))
+    timer.unref()
+    live.requestExpiry = { at: next, timer }
+  }
+
+  // Marks the reply of a turn that ended with nothing to say, in the log too, for clients to show it
+  // as that. Returns whether nobody is to be told of the turn: not where it left something asked.
+  private markQuiet(live: Live, turnId: string): boolean {
+    const items = live.driver.items.list()
+    const turn = { stageId: live.stageId, id: turnId }
+    const reply = turnReplyItem(items, turn)
+    const unanswered = reply && isQuietReply(reply.text) && !userSteered(items, turn) ? this.sink.unanswered?.(live, turnId) : null
+    if (!reply || !unanswered) return false
+    this.record(live, { dir: 'item', at: this.now(), item: { ...reply, quiet: true, revision: reply.revision + 1 } })
+    return !unanswered.asks && asksOf(live.driver).length === 0
+  }
+
   private flush(live: Live): void {
+    this.expireRequests(live)
     const changed = live.driver.items.drain()
     const failedTurns: Extract<ChatItem, { kind: 'turn' }>[] = []
     const previousTurn = live.lastTurn
+    let compacted = false
     for (const item of changed.items) {
+      if (isCompaction(item) && !live.compactions.has(item.id)) {
+        live.compactions.add(item.id)
+        compacted = true
+      }
       if (item.kind !== 'turn' || live.settledTurns.has(item.id)) continue
       live.settledTurns.add(item.id)
-      live.lastTurn = { stageId: item.stageId, id: item.id, state: item.state }
+      live.lastTurn = { stageId: item.stageId, id: item.id, state: item.state, ...(item.state === 'completed' && this.markQuiet(live, item.id) ? { quiet: true } : {}) }
       // A usage limit has its own card, from which core goes on by itself: not a failure to tell of.
       if (item.state === 'failed' && !live.driver.items.get(`limit:${item.id.replace(/^turn:/, '')}`)) failedTurns.push(item)
     }
@@ -1051,8 +1428,11 @@ export class ChatHost {
     const turnStartChanged = live.turnStartedAt !== turnStartedAt || live.interruptTurnKey !== interruptTurnKey
     live.interruptTurnKey = interruptTurnKey
     live.turnStartedAt = turnStartedAt
-    const progress = changed.deltas.length > 0 || changed.items.some((item) => item.kind === 'assistant' || item.kind === 'reasoning' || item.kind === 'tool' || item.kind === 'approval' || item.kind === 'question' || (item.kind === 'notice' && item.id !== `silent:${live.driver.activeTurnRef?.()}`))
+    const progress = changed.deltas.length > 0 || changed.items.some((item) => item.kind === 'assistant' || item.kind === 'reasoning' || item.kind === 'tool' || item.kind === 'approval' || item.kind === 'question' || (item.kind === 'notice' && !item.routineRun && item.id !== `silent:${live.driver.activeTurnRef?.()}`))
     this.watchSilence(live, progress)
+    const silentSince = live.silence?.noticed ? live.silence.since : null
+    this.watchStuck(live)
+    const stuckSince = live.stuck?.noticed ? live.stuck.lastDataAt : null
     const diagnostic = live.driver.items.drain()
     const items = [...changed.items, ...diagnostic.items]
     const deltas = changed.deltas
@@ -1063,6 +1443,7 @@ export class ChatHost {
       live.provider = provider
       this.sink.provider(live, provider)
     }
+    if (compacted) this.sink.compacted?.(live)
     const messages = live.driver.takeMessages()
     if (messages.length) this.sink.messages(live, messages)
     this.sink.settled?.(live, items)
@@ -1074,8 +1455,10 @@ export class ChatHost {
     const doing = activity === 'running' ? JSON.stringify(doingOf(live.driver)) : ''
     const between = betweenTurns(live.driver)
     const steering = this.steerState(live)
-    if (activity !== live.activity || suggestion !== live.suggestion || requests !== live.requests || doing !== live.doing || between !== live.betweenTurns || steering !== live.steering || turnStartChanged || previousTurn !== live.lastTurn) {
+    if (silentSince !== live.silentSince || stuckSince !== live.stuckSince || activity !== live.activity || suggestion !== live.suggestion || requests !== live.requests || doing !== live.doing || between !== live.betweenTurns || steering !== live.steering || turnStartChanged || previousTurn !== live.lastTurn) {
       live.steering = steering
+      live.silentSince = silentSince
+      live.stuckSince = stuckSince
       live.activity = activity
       live.suggestion = suggestion
       live.requests = requests
@@ -1090,13 +1473,14 @@ export class ChatHost {
     }
     const failure = live.driver.failure()
     if (failure && live.started) {
-      live.started.reject(this.startFailure(live, failure))
+      live.started.reject(this.startFailure(live, failure, false))
       live.started = null
     }
   }
 
   private end(live: Live, code: number | null): void {
     if (live.silence) clearTimeout(live.silence.timer)
+    this.clearStuck(live)
     this.clearWatchTimer(live)
     const last = live.framer.flush()
     if (last) this.read(live, [last], false)
@@ -1108,9 +1492,12 @@ export class ChatHost {
     const records: LoggedRecord[] = [exitRecord]
     this.appendTurnRequests(live, at, records)
     live.log.append(records)
-    this.flush(live)
+    // Before flush, which would fail the start as if the agent were still running.
     live.started?.reject(this.startFailure(live, live.driver.failure() ?? 'exited'))
     live.started = null
+    this.flush(live)
+    // The stage is all in its log now: keep what a restart would otherwise replay it for.
+    ChatStageSnapshot.of(this.sessionsRoot, live.conversationId, live.stageId)?.write(live.log.file, summarize(live.driver))
     this.lives.delete(live.sessionId)
     this.clearSilence(live)
     this.remember(live.stageId, live.driver)
@@ -1120,9 +1507,10 @@ export class ChatHost {
   }
 
   // chat-session-lost: the start can be tried again as a new session (ConversationService.start).
-  private startFailure(live: Live, failure: string): Rejection {
+  private startFailure(live: Live, failure: string, exited = true): Rejection {
     const lost = live.driver.sessionLost?.() ?? false
-    return this.withSnapshot(live, new Rejection(lost ? 'chat-session-lost' : 'chat-start-failed', lost ? failure : this.failureText(live, failure)))
+    const permanent = !lost && live.driver.permanentFailure?.() === true
+    return this.withSnapshot(live, new Rejection(lost ? 'chat-session-lost' : 'chat-start-failed', lost ? failure : this.failureText(live, failure, exited), undefined, undefined, permanent))
   }
 
   private withSnapshot(live: Live, rejection: Rejection): Rejection {
@@ -1132,7 +1520,7 @@ export class ChatHost {
 
   // Read only when a start fails: the stage is new, so its log is short.
   private snapshot(live: Live): ChatStartSnapshot {
-    return { at: this.now(), stderr: stderrExcerpt(live.stderrHead, live.stderr, live.stderrTotal), records: live.log.read().records.filter((record) => record.dir === 'in' || record.dir === 'out') }
+    return { at: this.now(), stderr: stderrExcerpt(live.stderrHead, live.stderr, live.stderrTotal), records: recentFrames(live.log.records()) }
   }
 
   // What the stage of a failed start looked like when it failed: kept with the rejection, else
@@ -1144,25 +1532,37 @@ export class ChatHost {
     return live ? this.snapshot(live) : null
   }
 
-  private failureText(live: Live, failure: string): string {
+  private failureText(live: Live, failure: string, exited: boolean): string {
     const stderr = stripAnsi(live.stderr)
     const explained = live.driver.explainFailure?.(stderr)
     if (explained) return explained
+    // Still running, the agent was stopped by what the driver saw; its stderr is only what it logged.
+    if (!exited) return failure
     const tail = stderr.trim().split('\n').slice(-5).join('\n')
     return tail || failure
   }
 
-  private remember(stageId: string, driver: ChatDriver): void {
-    this.history.set(stageId, driver)
+  private remember(stageId: string, driver: ChatDriver, cut?: { at: number; driver: ChatDriver }): void {
+    if (!this.messageIds.has(stageId)) this.indexMessages(stageId, driver.items.messageIds())
+    this.history.delete(stageId)
+    this.history.set(stageId, { driver, ...(cut ? { cut } : {}) })
     for (const oldest of this.history.keys()) {
       if (this.history.size <= HISTORY_CACHE) break
       this.history.delete(oldest)
     }
   }
 
+  private indexMessages(stageId: string, ids: Set<string>): void {
+    this.messageIds.set(stageId, ids)
+    for (const oldest of this.messageIds.keys()) {
+      if (this.messageIds.size <= MESSAGE_INDEX_CACHE) break
+      this.messageIds.delete(oldest)
+    }
+  }
+
   private withinStartTimeout(live: Live, started: Promise<void>, timeoutMs: number): Promise<void> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(this.withSnapshot(live, new Rejection('chat-start-timeout', 'the agent did not start in time'))), timeoutMs)
+      const timer = setTimeout(() => reject(this.withSnapshot(live, new Rejection('chat-start-timeout', live.driver.startWaitsFor?.() ?? 'the agent did not start in time'))), timeoutMs)
       timer.unref()
       started.then(resolve, reject).finally(() => clearTimeout(timer))
     })
@@ -1206,7 +1606,51 @@ export class ChatHost {
       this.flush(live)
     }, SILENCE_NOTICE_MS)
     timer.unref()
-    live.silence = { ref, timer, noticed: false }
+    live.silence = { ref, timer, noticed: false, since: at }
+  }
+
+  private clearStuck(live: Live): void {
+    if (live.stuck?.timer) clearTimeout(live.stuck.timer)
+    live.stuck = null
+  }
+
+  // A turn that gets no frame of its own for long enough, while it runs and waits on nobody, may be
+  // stuck. Only agents whose driver tells a turn's frames apart (ChatDriver.turnSignal) are watched.
+  // Waiting on the user or a plugin ends the watch, and going on starts a fresh one.
+  private watchStuck(live: Live): void {
+    const ref = live.driver.activeTurnRef?.()
+    if (!ref || !live.driver.turnSignal || this.lives.get(live.sessionId) !== live || live.driver.activity() !== 'running' || live.asking.size > 0) {
+      this.clearStuck(live)
+      return
+    }
+    if (live.stuck?.ref !== ref) {
+      this.clearStuck(live)
+      live.stuck = { ref, lastDataAt: this.now(), noticed: false, timer: null }
+    }
+    const watch = live.stuck
+    if (watch && !watch.noticed && !watch.timer) this.scheduleStuck(live, watch, watch.lastDataAt + STUCK_TIMING.noticeMs)
+  }
+
+  // Frames only move lastDataAt; the timer works out what is left when it fires, so a streaming
+  // turn costs no timer and no look through the items per frame.
+  private scheduleStuck(live: Live, watch: StuckWatch, due: number): void {
+    watch.timer = setTimeout(() => {
+      watch.timer = null
+      if (live.stuck !== watch) return
+      const now = this.now()
+      // This late, the computer slept: the agent could send nothing either, so it gets a new wait.
+      if (now - due >= STUCK_TIMING.sleptMs) watch.lastDataAt = now
+      const tool = live.driver.items.list().some((item) => item.kind === 'tool' && item.status === 'running' && !item.background)
+      const stuckAt = watch.lastDataAt + (tool ? STUCK_TIMING.toolNoticeMs : STUCK_TIMING.noticeMs)
+      if (now >= stuckAt) {
+        watch.noticed = true
+        this.flush(live)
+        return
+      }
+      // Never further off than noticeMs: the tool may end long before its own limit.
+      this.scheduleStuck(live, watch, Math.min(stuckAt, now + STUCK_TIMING.noticeMs))
+    }, Math.max(0, due - this.now()))
+    watch.timer.unref()
   }
 
   private watchPrompt(live: Live, ref: string, timeout: number, noticeAfter?: number): void {
@@ -1328,12 +1772,14 @@ export class ChatHost {
   }
 }
 
-// An ended stage's approvals and questions still open when its agent went (one killed with core
-// down leaves no exit to close them): nothing can answer them now.
-export function settledRequests(items: ChatItem[]): ChatItem[] {
-  return items.map((item) => {
+// What an ended stage left open when its agent went (one killed with core down leaves no exit to
+// close them): text it was still streaming is all it will say, and nothing can answer its requests now.
+function settledItems(items: ChatItem[], leftOpen: (requestId: string) => boolean): ChatItem[] {
+  return items.filter(item => item.kind !== 'assistant' || !item.id.startsWith(BACKGROUND_ASSISTANT_PREFIX) || item.text.trim()).map((item) => {
+    if (item.kind === 'tool' && item.status === 'running') return { ...item, status: 'interrupted' as const }
+    if ((item.kind === 'reasoning' || item.kind === 'assistant') && item.streaming) return { ...item, streaming: false }
     if (item.kind === 'approval' && item.resolution === null) return { ...item, resolution: 'cancelled' as const }
-    if (item.kind === 'question' && item.resolution === null) return { ...item, resolution: 'cancelled' as const }
+    if (item.kind === 'question' && item.resolution === null && !leftOpen(item.requestId)) return { ...item, resolution: 'cancelled' as const }
     return item
   })
 }

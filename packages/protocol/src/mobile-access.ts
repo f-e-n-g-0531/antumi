@@ -18,9 +18,16 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   'modelProviders.list': 'view',
   'attachments.stat': 'view',
   'attachments.read': 'view',
+  // Only what the conversation's show_preview calls showed (core checks); previews.read, which
+  // reads any page, script or JSON in the project, stays on the computer.
+  'mobile.openPreview': 'view',
+  'mobile.readPreview': 'view',
   'tasks.list': 'view',
   'mobile.routines': 'view',
   'routines.runs': 'view',
+  // One run started by hand, as from the computer, even while the routine is paused; core refuses it
+  // while the previous run is still at work.
+  'routines.runNow': 'operate',
   'usage.list': 'view',
   'projects.recent': 'view',
   'system.environment': 'view',
@@ -32,11 +39,30 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   'agentProfiles.list': 'view',
   'agentProfiles.work': 'view',
   'taskCalls.list': 'view',
+  // What a saved agent remembers, and how much of it waits for the user (mobile-agent-memories).
+  // Writing, clearing, its history and its switches stay on the computer.
+  'agentMemories.list': 'view',
+  'agentMemories.pending': 'view',
+  // Group chats (mobile-discussions): read, spoken in and steered. Starting one, its members,
+  // projects and saved setups stay on the computer.
+  'discussions.list': 'view',
+  'discussions.get': 'view',
+  'discussions.posts': 'view',
+  'discussions.readText': 'view',
+  'discussions.post': 'operate',
+  'discussions.control': 'operate',
+  'discussions.setPinned': 'operate',
+  'discussions.setArchived': 'operate',
+  'discussions.delete': 'operate',
   // A phone that only views is told of conversations too.
   'mobile.pushKey': 'view',
   'mobile.setPush': 'view',
+  // A phone may remove its own pairing; core refuses another device's id.
+  'mobile.revoke': 'view',
   'mobile.setOfflineAlerts': 'view',
   'mobile.chatDefaults': 'view',
+  // Names and which is active; adding, signing in and switching the active one stay on the computer.
+  'mobile.accounts': 'view',
   'conversations.respond': 'operate',
   // An agent's home conversation, only where it has one: opening one anew stays on the computer.
   'agentProfiles.openHome': 'operate',
@@ -44,6 +70,9 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   // sending a handed-out task back from its acceptance card; core takes neither as the caller.
   'agentCalls.reply': 'operate',
   'taskCalls.message': 'operate',
+  // A waiting entry put to use, and any entry deleted.
+  'agentMemories.accept': 'operate',
+  'agentMemories.remove': 'operate',
   'conversations.send': 'operate',
   'conversations.cancelQueued': 'operate',
   'conversations.sendQueued': 'operate',
@@ -56,9 +85,11 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   'conversations.continue': 'operate',
   'conversations.setOption': 'operate',
   'conversations.setModelProvider': 'operate',
+  'conversations.setAccount': 'operate',
   // A free conversation only, as on the computer (core refuses a task's chat).
   'conversations.handoff': 'operate',
   'conversations.setArchived': 'operate',
+  'conversations.setPinned': 'operate',
   'conversations.delete': 'operate',
   // A reply put into the user's language by the conversation's agent: it runs a model, so not
   // on a phone that only views.
@@ -83,13 +114,18 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   // Only ever to done (manualMoves).
   'tasks.move': 'operate',
   'tasks.cancel': 'operate',
+  // Letting in a browser whose page shows this code: it then does what the desktop does.
+  'web.scanRequest': 'operate',
+  'web.answerScan': 'operate',
   'attachments.begin': 'operate',
   'attachments.append': 'operate',
-  'attachments.commit': 'operate'
+  'attachments.commit': 'operate',
+  'attachments.commitFile': 'operate'
 }
 
 export const MOBILE_NOTIFICATIONS: ReadonlySet<RpcNotificationName> = new Set<RpcNotificationName>([
   'mobile.chatDefaultsChanged',
+  'mobile.accountsChanged',
   'modelProviders.changed',
   'conversations.changed',
   'conversations.workFailed',
@@ -105,8 +141,12 @@ export const MOBILE_NOTIFICATIONS: ReadonlySet<RpcNotificationName> = new Set<Rp
   'agentCalls.changed',
   'agentProfiles.changed',
   'agentProfiles.deleted',
+  'agentMemories.changed',
   'taskCalls.changed',
-  'todos.changed'
+  'todos.changed',
+  'discussions.changed',
+  'discussions.deleted',
+  'discussions.posts'
 ])
 
 // Whether a device with this access may call the method.

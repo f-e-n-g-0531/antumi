@@ -1,7 +1,7 @@
-import { base64Decode, base64Encode, base64UrlDecode, base64UrlEncode, concatBytes } from '../link/bytes'
+import { base64Decode, base64Encode, base64UrlDecode, base64UrlEncode, concatBytes, utf8Decode, utf8Whole } from '../link/bytes'
 import { ConnectCancel, MobileConnectError, computerUrls, connectMobile } from '../link/connector'
 import type { MobileConnection } from '../link/connector'
-import { isRecord, parseJson, recordOrNull, textOrNull } from '../link/json'
+import { isRecord, numberOf, numberOrNull, parseJson, recordOrNull, textOrNull, textsOf } from '../link/json'
 import type { JsonRecord, JsonValue } from '../link/json'
 import { generateKeyPair, keyPairFromPrivate } from '../link/noise'
 import type { NoiseKeyPair, RandomBytes } from '../link/noise'
@@ -9,19 +9,39 @@ import { decodeChatLink, decodePairingCode } from '../link/pairing'
 import type { MobileHello, Welcome } from '../link/pairing'
 import { RpcClient, RpcError } from '../link/rpc'
 import type { SocketFactory } from '../link/socket'
+import { computerId, parseWebScanRequest } from '../link/web-scan'
+import type { WebScan, WebScanRequest } from '../link/web-scan'
 import { appendChatText, chatItemKey, mergeChatItems, parseCachedChatItem, parseChatItems, prependChatItems, replaceChatStage } from '../model/chat'
 import type { ChatImage, ChatItem } from '../model/chat'
 import { parseCachedConversation, parseConversation } from '../model/conversation'
+import { parseAccounts } from '../model/accounts'
 import { USAGE_WINDOW_KINDS, parseProvider, parseUsage } from '../model/usage'
 import { isGit, parseCatalog, readyAgents } from '../model/start'
 import { parseTask } from '../model/task'
+import { parseAgentProfile, parseAgentProfiles } from '../model/agents'
+import type { AgentProfile } from '../model/agents'
+import { parseAgentWork } from '../model/agent-work'
+import type { AgentWork } from '../model/agent-work'
+import { parseMemoryList, parsePendingCounts } from '../model/memories'
+import type { MemoryList } from '../model/memories'
+import { parseRoutineRuns, parseRoutines } from '../model/routines'
+import { parseSearchHits } from '../model/search-snippet'
+import type { SearchHit } from '../model/search-snippet'
+import type { RoutineRun, RoutineSummary } from '../model/routines'
 import type { Task } from '../model/task'
+import type { TaskImageRef } from '../model/new-attachments'
+import { appendUploadedFiles, fileReferenceJson, MAX_FILE_BYTES } from '../model/uploaded-files'
+import type { ComposedMessage, FileReference, UploadedFile } from '../model/uploaded-files'
+import { LiveList, parseAgentCall, parseAgentCalls, parseTaskCall, parseTaskCalls } from '../model/handed-out'
+import type { AgentCall, TaskCall } from '../model/handed-out'
 import { parseTodoGroups } from '../model/todos'
 import type { TodoGroup } from '../model/todos'
 import type { StartModel } from '../model/start'
+import type { AgentAccounts } from '../model/accounts'
 import type { AgentUsage, ModelProvider } from '../model/usage'
 import type { Conversation } from '../model/conversation'
 import { say } from '../model/words'
+import type { PreviewRoute } from '../model/preview'
 import { translateLanguageOf, translationKey } from '../model/translation'
 import { paletteOf, themeModeOf } from '../model/palettes'
 import { DEFAULT_BACKDROP, backdropSettingsJson, backdropSettingsOf } from '../model/backdrops'
@@ -29,6 +49,11 @@ import type { BackdropSettings } from '../model/backdrops'
 import { markdownPacksJson, markdownPacksOf, markdownThemeOf } from '../model/markdown-themes'
 import type { MarkdownThemePack } from '../model/markdown-themes'
 import type { TranslationState } from '../model/translation'
+import { parseDiscussions } from '../model/discussion'
+import type { Discussion } from '../model/discussion'
+import { waitingConversations } from '../model/conversation-rows'
+import { groupOfMember } from '../model/discussion-rows'
+import { Discussions } from './discussions'
 import { computersJson, parseComputers } from './computers'
 import type { Computer } from './computers'
 
@@ -60,6 +85,8 @@ export interface Delivery {
   // sending, sent or failed
   phase: string
   error: string | null
+  // The files it carries, written after its text.
+  references: FileReference[]
 }
 
 // Where the phone keeps what it must: its key in the system's secret store, the rest in its own
@@ -107,6 +134,20 @@ export function uuidV4(random: RandomBytes): string {
 export function failureText(error: Error, resumingTask: boolean = false): string {
   if (error instanceof RpcError && error.reason === 'chat-request-gone') return say('request_gone')
   if (error instanceof RpcError && error.reason === 'mobile-not-allowed') return say('view_only')
+  if (error instanceof RpcError && error.reason === 'web-scan-unknown') return say('web_sign_in_unknown')
+  if (error instanceof RpcError) {
+    switch (error.reason) {
+      case 'discussion-not-found': return say('discussion_gone')
+      case 'discussion-archived': return say('discussion_archived')
+      case 'discussion-busy':
+      case 'discussion-member-busy': return say('discussion_busy_reason')
+      case 'discussion-member-not-found': return say('discussion_member_gone')
+      case 'discussion-not-running':
+      case 'discussion-not-paused':
+      case 'discussion-summing-up':
+      case 'discussion-done': return say('discussion_state_changed')
+    }
+  }
   if (resumingTask && error instanceof RpcError) {
     switch (error.reason) {
       case 'abandoned': return say('task_status_abandoned')
@@ -117,6 +158,12 @@ export function failureText(error: Error, resumingTask: boolean = false): string
     }
   }
   return say('error', error.message)
+}
+
+// The computer's word that the conversation's agent is not running, so the message went nowhere: a
+// task's stopped chat is refused under a reason of its own.
+function refusedAsStopped(error: Error): boolean {
+  return error instanceof RpcError && (error.reason === 'chat-not-running' || error.reason === 'task-chat-needs-resume')
 }
 
 function asError<T>(error: T): Error {
@@ -139,6 +186,29 @@ export class Session {
   // The computer's model providers (no keys) and each agent's usage limits; usage null until read.
   providers: ModelProvider[] = []
   usage: AgentUsage[] | null = null
+  // Each agent's accounts (mobile-accounts); null until read, or where the computer cannot say.
+  accounts: AgentAccounts | null = null
+  private accountsRevision: number = 0
+  // The computer's saved agents (agent-mobile) and routines (mobile-routines): null until it says,
+  // or where it cannot.
+  agents: AgentProfile[] | null = null
+  routines: RoutineSummary[] | null = null
+  // How many entries of each agent's memory wait for the user (mobile-agent-memories); null until
+  // the computer says, or where it cannot. memories: each agent's as last read for its page, and why
+  // the latest reading failed.
+  memoryPending: Map<string, number> | null = null
+  private memories: Map<string, MemoryList> = new Map<string, MemoryList>()
+  private memoriesFailed: Map<string, string> = new Map<string, string>()
+  private memoriesShown: Set<string> = new Set<string>()
+  private memoryRevision: number = 0
+  private memoryReads: Map<string, number> = new Map<string, number>()
+  // The agents the user turned off on the computer (mobile-disabled-agents); null until read where
+  // the computer says, [] where it cannot.
+  disabledAgents: string[] | null = null
+  // The computer's default mode for a new conversation (default-permission-mode), null for none;
+  // defaultModeKnown false until read where the computer has one, and a new chat waits for it.
+  defaultPermissionMode: string | null = null
+  defaultModeKnown: boolean = true
   // Ask for fingerprint, face or the screen PIN when the app opens, and after a minute away.
   lockOnOpen: boolean = false
   // The look: a palette of the desktop's, and light, dark or as the system is (model/palettes.ts).
@@ -164,6 +234,18 @@ export class Session {
   opening: string | null = null
   // Bumped on every change, for a page to tell whether it is behind.
   version: number = 0
+  // What the conversations whose chat or 委派 page is open handed out, by the caller's id: its
+  // delegated members (mobile-agent-calls) and board tasks (agent-mobile), read once and then kept
+  // by their change notifications; why the members could not be read.
+  agentCalls: Map<string, AgentCall[]> = new Map<string, AgentCall[]>()
+  taskCalls: Map<string, TaskCall[]> = new Map<string, TaskCall[]>()
+  agentCallsFailed: Map<string, string> = new Map<string, string>()
+  private readonly following: Map<string, number> = new Map<string, number>()
+  private callLists: Map<string, LiveList<AgentCall>> = new Map<string, LiveList<AgentCall>>()
+  private taskLists: Map<string, LiveList<TaskCall>> = new Map<string, LiveList<TaskCall>>()
+
+  // The computer's group chats, their posts and what the user says in them.
+  readonly discussions: Discussions
 
   private readonly platform: SessionPlatform
   private key: NoiseKeyPair | null = null
@@ -176,16 +258,33 @@ export class Session {
   private closed: boolean = false
   // Bumped whenever the link is dropped or replaced: a connect that finishes after it is stale.
   private generation: number = 0
-  private readonly watched: Set<string> = new Set<string>()
+  // How many pages show each chat (a caller's chat shows its waiting member's request too): it is
+  // watched until the last one leaves.
+  private readonly watched: Map<string, number> = new Map<string, number>()
   private opened: string[] = []
   private cacheTimer: ReturnType<typeof setTimeout> | null = null
   private readonly listeners: Set<() => void> = new Set<() => void>()
   private readonly outgoing: Map<string, Promise<void>> = new Map<string, Promise<void>>()
   private readonly images: Map<string, Promise<ImageBytes | null>> = new Map<string, Promise<ImageBytes | null>>()
   private backgroundAt: number | null = null
+  // Bumped by each notification of agents, routines and chat defaults: a list read before one
+  // arrived is older than what it said, and is not kept.
+  private agentsRevision: number = 0
+  private routinesRevision: number = 0
+  private defaultsRevision: number = 0
+  // Routines asked to run once and not yet answered: a second tap meanwhile asks nothing.
+  private readonly startingRoutines: Set<string> = new Set<string>()
 
   constructor(platform: SessionPlatform) {
     this.platform = platform
+    this.discussions = new Discussions({
+      link: (): RpcClient | null => this.discussionsSupported() ? this.rpc : null,
+      operates: (): boolean => this.canOperate(),
+      newRef: (): string => uuidV4(platform.random),
+      failure: (error: Error): string => failureText(error),
+      tell: (text: string): void => this.tell(text),
+      changed: (): void => this.changed()
+    })
   }
 
   subscribe(listener: () => void): () => void {
@@ -207,7 +306,8 @@ export class Session {
     })
   }
 
-  private tell(text: string): void {
+  // A short message for the user, as the pages show the notice.
+  tell(text: string): void {
     this.notice = text
     this.changed()
   }
@@ -331,11 +431,25 @@ export class Session {
     this.tasks = new Map<string, Task>()
     this.providers = []
     this.usage = null
+    this.accounts = null
+    this.agents = null
+    this.routines = null
+    this.memoryPending = null
+    this.memories = new Map<string, MemoryList>()
+    this.memoriesFailed = new Map<string, string>()
+    this.disabledAgents = null
+    this.defaultPermissionMode = null
     this.conversations = new Map<string, Conversation>()
     this.chats = new Map<string, ChatView>()
     this.deliveries = new Map<string, Delivery[]>()
     this.todos = new Map<string, TodoGroup[]>()
     this.stopping = new Set<string>()
+    this.agentCalls = new Map<string, AgentCall[]>()
+    this.taskCalls = new Map<string, TaskCall[]>()
+    this.agentCallsFailed = new Map<string, string>()
+    this.callLists = new Map<string, LiveList<AgentCall>>()
+    this.taskLists = new Map<string, LiveList<TaskCall>>()
+    this.discussions.clear()
   }
 
   async connect(computerKey: string): Promise<void> {
@@ -402,6 +516,13 @@ export class Session {
     }))
     this.welcome = welcome
     this.status = 'online'
+    const features = welcome.features
+    if (features.indexOf('mobile-routines') < 0) this.routines = null
+    if (features.indexOf('agent-mobile') < 0) this.agents = null
+    if (features.indexOf('mobile-agent-memories') < 0) this.memoryPending = null
+    this.disabledAgents = features.indexOf('mobile-disabled-agents') >= 0 ? null : []
+    this.defaultPermissionMode = null
+    this.defaultModeKnown = features.indexOf('default-permission-mode') < 0
     // A link given up on (a forgotten computer's, kept a moment to take its push back) still
     // delivers; what it says must not land in another computer's lists or cache.
     const on = (method: string, handler: (params: JsonValue) => void): void => {
@@ -477,6 +598,96 @@ export class Session {
       this.usage = others.concat([usage])
       this.changed()
     })
+    if (features.indexOf('agent-mobile') >= 0) {
+      on('agentProfiles.changed', (params: JsonValue) => {
+        const profile = isRecord(params) ? parseAgentProfile(params['profile']) : null
+        if (profile === null) return
+        this.agentsRevision += 1
+        const agents = this.agents
+        if (agents === null) return
+        this.agents = agents.filter((each: AgentProfile) => each.id !== profile.id).concat([profile])
+        this.changed()
+      })
+    }
+    if (features.indexOf('agent-profile-deletion') >= 0) {
+      on('agentProfiles.deleted', (params: JsonValue) => {
+        const id = isRecord(params) ? textOrNull(params['id']) : null
+        if (id === null) return
+        this.agentsRevision += 1
+        const agents = this.agents
+        if (agents === null) return
+        this.agents = agents.filter((each: AgentProfile) => each.id !== id)
+        this.changed()
+      })
+    }
+    if (features.indexOf('mobile-agent-memories') >= 0) {
+      on('agentMemories.changed', (params: JsonValue) => {
+        const id = isRecord(params) ? textOrNull(params['profileId']) : null
+        if (id === null || !isRecord(params)) return
+        this.memoryRevision += 1
+        const pending = numberOrNull(params['pending'])
+        if (this.memoryPending !== null && pending !== null) {
+          const next = new Map<string, number>(this.memoryPending)
+          if (pending > 0) next.set(id, pending)
+          else next.delete(id)
+          this.memoryPending = next
+          this.changed()
+        }
+        if (this.memoriesShown.has(id)) void this.readMemories(id)
+      })
+    }
+    if (features.indexOf('mobile-routines') >= 0) {
+      on('mobile.routinesChanged', (params: JsonValue) => {
+        const routines = isRecord(params) ? parseRoutines(params['routines']) : null
+        if (routines === null) return
+        this.routinesRevision += 1
+        this.routines = routines
+        this.changed()
+      })
+    }
+    if (features.indexOf('mobile-accounts') >= 0) {
+      on('mobile.accountsChanged', (params: JsonValue) => {
+        const accounts = parseAccounts(params)
+        if (accounts === null) return
+        this.accountsRevision += 1
+        this.accounts = accounts
+        this.changed()
+      })
+    }
+    if (features.indexOf('mobile-disabled-agents') >= 0 || features.indexOf('default-permission-mode') >= 0) {
+      on('mobile.chatDefaultsChanged', (params: JsonValue) => {
+        if (!isRecord(params)) return
+        this.defaultsRevision += 1
+        this.takeChatDefaults(params)
+        this.changed()
+      })
+    }
+    // A computer without group chats for phones has none to show, whatever was cached.
+    if (this.discussionsSupported()) this.discussions.listen(on)
+    else this.discussions.clear()
+    // Subscribed before any list is read: a change told while one is on its way wins over it.
+    if (features.indexOf('mobile-agent-calls') >= 0) {
+      on('agentCalls.changed', (params: JsonValue) => {
+        const call = isRecord(params) ? parseAgentCall(params['call']) : null
+        const list = call === null ? undefined : this.callLists.get(call.parentId)
+        if (call === null || list === undefined) return
+        const now = list.changed(call)
+        if (now === null) return
+        this.agentCalls.set(call.parentId, now)
+        this.changed()
+      })
+    }
+    if (features.indexOf('agent-mobile') >= 0) {
+      on('taskCalls.changed', (params: JsonValue) => {
+        const call = isRecord(params) ? parseTaskCall(params['call']) : null
+        const list = call === null ? undefined : this.taskLists.get(call.parentId)
+        if (call === null || list === undefined) return
+        const now = list.changed(call)
+        if (now === null) return
+        this.taskCalls.set(call.parentId, now)
+        this.changed()
+      })
+    }
     on('modelProviders.changed', (params: JsonValue) => {
       if (!isRecord(params) || !Array.isArray(params['providers'])) return
       this.providers = this.providersOf(params['providers'])
@@ -541,14 +752,19 @@ export class Session {
   async refresh(): Promise<void> {
     const rpc = this.rpc
     if (rpc === null) return
+    // Beside the conversations: a member's request shows as its group's once that is known.
+    const groups = this.discussions.refresh()
     try {
       if (this.welcome !== null && this.welcome.features.indexOf('provider-selection-v2') >= 0) {
         const providers = await rpc.call('modelProviders.list', {})
         if (this.rpc !== rpc) return
         if (Array.isArray(providers)) this.providers = this.providersOf(providers)
       }
-      // Delegated members too: one waiting on the user is answered here, as on the computer.
-      const list = await rpc.call('conversations.list', { includeTasks: true, includeDelegates: true })
+      // Delegated members too, and a team's or a group chat's waiting ones where the computer
+      // can say: what waits on the user stays reachable after a reconnect, as on the computer.
+      const params: JsonRecord = { includeTasks: true, includeDelegates: true }
+      if (this.hasFeature('waiting-members')) params['includeWaitingMembers'] = true
+      const list = await rpc.call('conversations.list', params)
       if (this.rpc !== rpc) return
       const conversations = new Map<string, Conversation>()
       if (Array.isArray(list)) {
@@ -557,8 +773,19 @@ export class Session {
           if (conversation !== null) conversations.set(conversation.id, conversation)
         }
       }
+      // An open chat stays while its page shows it: a member's leaves the snapshot once it no
+      // longer waits, and the page would go blank. It is read again for what it is now.
+      const kept: string[] = []
+      this.watched.forEach((_: number, id: string) => {
+        const held = this.conversations.get(id)
+        if (held !== undefined && !conversations.has(id)) {
+          conversations.set(id, held)
+          kept.push(id)
+        }
+      })
       this.conversations = conversations
       this.changed()
+      for (const id of kept) void this.readAgain(rpc, id)
       const tasks = await rpc.call('tasks.list', {})
       if (this.rpc !== rpc) return
       const held = new Map<string, Task>()
@@ -571,12 +798,378 @@ export class Session {
       this.tasks = held
       this.changed()
       const loads: Promise<void>[] = []
-      this.watched.forEach((id: string) => loads.push(this.loadChat(id)))
+      this.watched.forEach((_: number, id: string) => loads.push(this.loadChat(id)))
+      this.following.forEach((_: number, id: string) => loads.push(this.readHandedOut(rpc, id)))
       await Promise.all(loads)
     } catch (error) {
       if (this.rpc === rpc) this.tell(failureText(asError(error)))
     }
-    await this.loadUsage(rpc)
+    await Promise.all([groups, this.loadUsage(rpc), this.loadAccounts(rpc), this.loadRoutines(rpc), this.loadChatDefaults(rpc)])
+    // Apart from the rest too: the list of conversations does not wait on the agents.
+    await Promise.all([this.loadAgents(rpc), this.loadMemoryPending(rpc)])
+    for (const id of Array.from(this.memoriesShown)) void this.readMemories(id)
+  }
+
+  // A change received while it is read is newer than what comes back.
+  private async readAgain(rpc: RpcClient, id: string): Promise<void> {
+    const previous = this.conversations.get(id)
+    try {
+      const read = parseConversation(await rpc.call('conversations.get', { id: id }))
+      if (this.rpc !== rpc || read === null || !this.watched.has(id) || this.conversations.get(id) !== previous) return
+      this.conversations.set(read.id, read)
+      this.changed()
+    } catch (error) {
+      console.info(`[antumi] open conversation not read again: ${asError(error).message}`)
+    }
+  }
+
+  private async loadAgents(rpc: RpcClient): Promise<void> {
+    if (!this.agentsSupported()) return
+    try {
+      // A change told while the list was on its way is newer than the list: read it again.
+      while (this.rpc === rpc) {
+        const revision = this.agentsRevision
+        const agents = await rpc.call('agentProfiles.list', {})
+        if (this.rpc !== rpc) return
+        if (revision !== this.agentsRevision) continue
+        this.agents = parseAgentProfiles(agents)
+        this.changed()
+        return
+      }
+    } catch (error) {
+      console.error(`[antumi] agents not read: ${asError(error).message}`)
+    }
+  }
+
+  // Read once; from then on each change says its agent's count.
+  private async loadMemoryPending(rpc: RpcClient): Promise<void> {
+    if (!this.memoriesSupported()) return
+    try {
+      while (this.rpc === rpc) {
+        const revision = this.memoryRevision
+        const counts = parsePendingCounts(await rpc.call('agentMemories.pending', {}))
+        if (this.rpc !== rpc) return
+        if (revision !== this.memoryRevision) continue
+        this.memoryPending = counts
+        this.changed()
+        return
+      }
+    } catch (error) {
+      console.error(`[antumi] memory counts not read: ${asError(error).message}`)
+    }
+  }
+
+  // Whether the computer lets a phone read what its agents remember.
+  memoriesSupported(): boolean {
+    return this.hasFeature('mobile-agent-memories')
+  }
+
+  memoriesWaiting(profileId: string): number {
+    return this.memoryPending === null ? 0 : this.memoryPending.get(profileId) ?? 0
+  }
+
+  // An agent's memory while its page shows it: read now, at each change and after a reconnection.
+  showMemories(profileId: string): void {
+    this.memoriesShown.add(profileId)
+    void this.readMemories(profileId)
+  }
+
+  hideMemories(profileId: string): void {
+    this.memoriesShown.delete(profileId)
+  }
+
+  memoriesOf(profileId: string): MemoryList | null {
+    return this.memories.get(profileId) ?? null
+  }
+
+  memoriesError(profileId: string): string | null {
+    return this.memoriesFailed.get(profileId) ?? null
+  }
+
+  async readMemories(profileId: string): Promise<void> {
+    const rpc = this.rpc
+    if (rpc === null || !this.memoriesSupported()) return
+    // Asked again while one is on its way, the later answer is the one that counts.
+    const asking = (this.memoryReads.get(profileId) ?? 0) + 1
+    this.memoryReads.set(profileId, asking)
+    try {
+      const list = parseMemoryList(await rpc.call('agentMemories.list', { profileId: profileId }))
+      if (this.rpc !== rpc || this.memoryReads.get(profileId) !== asking || list === null) return
+      this.memories.set(profileId, list)
+      this.memoriesFailed.delete(profileId)
+      this.changed()
+    } catch (error) {
+      if (this.rpc !== rpc || this.memoryReads.get(profileId) !== asking) return
+      this.memoriesFailed.set(profileId, failureText(asError(error)))
+      this.changed()
+    }
+  }
+
+  // A waiting entry put to use, and any entry deleted; what the computer refuses, the notice says.
+  // The list is read again either way, as it stands now.
+  async acceptMemory(profileId: string, id: string): Promise<boolean> {
+    const done = (await this.call('agentMemories.accept', { id: id })) !== null
+    await this.readMemories(profileId)
+    return done
+  }
+
+  async removeMemory(profileId: string, id: string): Promise<boolean> {
+    const done = (await this.call('agentMemories.remove', { id: id })) !== null
+    await this.readMemories(profileId)
+    return done
+  }
+
+  private async loadRoutines(rpc: RpcClient): Promise<void> {
+    if (!this.hasFeature('mobile-routines')) return
+    const revision = this.routinesRevision
+    try {
+      const routines = parseRoutines(await rpc.call('mobile.routines', {}))
+      if (this.rpc !== rpc || revision !== this.routinesRevision || routines === null) return
+      this.routines = routines
+      this.changed()
+    } catch (error) {
+      if (this.rpc === rpc) this.tell(failureText(asError(error)))
+    }
+  }
+
+  // The agents turned off on the computer; on failure they stay unknown, and the agents ready to
+  // start are then not offered (readyAgents asks again).
+  private async loadChatDefaults(rpc: RpcClient): Promise<void> {
+    if (!this.hasFeature('mobile-disabled-agents') && !this.hasFeature('default-permission-mode')) return
+    const revision = this.defaultsRevision
+    try {
+      const defaults = recordOrNull(await rpc.call('mobile.chatDefaults', {}))
+      if (this.rpc !== rpc || revision !== this.defaultsRevision || defaults === null) return
+      this.takeChatDefaults(defaults)
+      this.changed()
+    } catch (error) {
+      console.error(`[antumi] chat defaults not read: ${asError(error).message}`)
+    }
+  }
+
+  // What the computer says of new chats, each part only where it says it (a notice may leave the
+  // agents turned off out).
+  private takeChatDefaults(defaults: JsonRecord): void {
+    if (this.hasFeature('mobile-disabled-agents') && Array.isArray(defaults['disabledAgents'])) this.disabledAgents = textsOf(defaults['disabledAgents'])
+    if (this.hasFeature('default-permission-mode')) {
+      this.defaultPermissionMode = textOrNull(defaults['defaultPermissionMode'])
+      this.defaultModeKnown = true
+    }
+  }
+
+  // Whether the computer lets a phone read group chats and take part in them.
+  discussionsSupported(): boolean {
+    return this.hasFeature('mobile-discussions')
+  }
+
+  // The conversations waiting on the user, latest first; each waiting member of a group chat
+  // counts, though the group's one row stands for them.
+  waiting(): Conversation[] {
+    return waitingConversations(this.conversations.values(), this.tasks, this.discussions.groups)
+  }
+
+  // The group chat whose page shows a member's conversation; null for any other conversation.
+  groupOf(conversationId: string): Discussion | null {
+    return groupOfMember(this.discussions.groups.values(), conversationId)
+  }
+
+  // Whether the computer shows a phone its saved agents (agent-mobile).
+  agentsSupported(): boolean {
+    return this.hasFeature('agent-mobile')
+  }
+
+  // Whether this phone may start a routine's run by hand (mobile-routine-run, operate access).
+  canRunRoutines(): boolean {
+    return this.canOperate() && this.hasFeature('mobile-routine-run')
+  }
+
+  // What a saved agent has on its hands; null where the computer cannot say, which the notice tells.
+  async agentWork(id: string): Promise<AgentWork | null> {
+    if (!this.agentsSupported()) return null
+    return parseAgentWork(await this.call('agentProfiles.work', { id: id }) ?? undefined)
+  }
+
+  // Its home conversation: the one it has, or one the computer opens now. Its id, or null where
+  // the computer made none (an older one says so in the notice).
+  async openAgentHome(id: string): Promise<string | null> {
+    const home = parseConversation(await this.call('agentProfiles.openHome', { id: id }) ?? undefined)
+    if (home === null) return null
+    this.conversations.set(home.id, home)
+    this.changed()
+    return home.id
+  }
+
+  // A conversation to open that the phone may not hold, as a delegated member's or a routine run's:
+  // read from the computer first where it is not held. Its id, or null where it cannot be read.
+  async conversationToOpen(id: string, readAgain: boolean): Promise<string | null> {
+    if (!readAgain && this.conversations.has(id)) return id
+    const read = parseConversation(await this.call('conversations.get', { id: id }) ?? undefined)
+    if (read === null) return null
+    this.conversations.set(read.id, read)
+    this.changed()
+    return read.id
+  }
+
+  // Whether the computer shows phones what a conversation delegated (the 委派 page).
+  delegationsSupported(): boolean {
+    return this.hasFeature('mobile-agent-calls')
+  }
+
+  // A page showing what a conversation handed out: its members and tasks are read now and kept
+  // while any such page is open, and read again on every connect.
+  followHandedOut(id: string): void {
+    const count = this.following.get(id) ?? 0
+    this.following.set(id, count + 1)
+    const rpc = this.rpc
+    if (count === 0 && rpc !== null) void this.readHandedOut(rpc, id)
+  }
+
+  unfollowHandedOut(id: string): void {
+    const count = this.following.get(id) ?? 0
+    if (count > 1) {
+      this.following.set(id, count - 1)
+      return
+    }
+    this.following.delete(id)
+    this.callLists.delete(id)
+    this.taskLists.delete(id)
+    this.agentCalls.delete(id)
+    this.taskCalls.delete(id)
+    this.agentCallsFailed.delete(id)
+  }
+
+  // The 委派 page's retry after a failed read.
+  readHandedOutAgain(id: string): void {
+    const rpc = this.rpc
+    if (rpc === null || !this.following.has(id)) return
+    this.agentCallsFailed.delete(id)
+    this.changed()
+    void this.readHandedOut(rpc, id)
+  }
+
+  agentCallsOf(id: string): AgentCall[] {
+    return this.agentCalls.get(id) ?? []
+  }
+
+  taskCallsOf(id: string): TaskCall[] {
+    return this.taskCalls.get(id) ?? []
+  }
+
+  // Whether the members were read on this link, for the page's loading line.
+  agentCallsRead(id: string): boolean {
+    return this.agentCalls.has(id)
+  }
+
+  // Why the members cannot be shown; null while they can.
+  agentCallsError(id: string): string | null {
+    if (this.status === 'online' && !this.delegationsSupported()) return say('delegations_unavailable')
+    return this.agentCallsFailed.get(id) ?? null
+  }
+
+  // Members and tasks apart, at once: neither waits on the other.
+  private async readHandedOut(rpc: RpcClient, id: string): Promise<void> {
+    await Promise.all([this.readAgentCalls(rpc, id), this.readTaskCalls(rpc, id)])
+  }
+
+  private async readAgentCalls(rpc: RpcClient, id: string): Promise<void> {
+    if (!this.hasFeature('mobile-agent-calls')) return
+    const calls = new LiveList<AgentCall>()
+    this.callLists.set(id, calls)
+    try {
+      const read = parseAgentCalls(await rpc.call('agentCalls.list', { id: id }))
+      if (this.rpc !== rpc || this.callLists.get(id) !== calls) return
+      this.agentCalls.set(id, calls.arrived(read))
+      this.agentCallsFailed.delete(id)
+      this.changed()
+    } catch (error) {
+      if (this.rpc !== rpc || this.callLists.get(id) !== calls) return
+      this.agentCallsFailed.set(id, failureText(asError(error)))
+      this.changed()
+    }
+  }
+
+  private async readTaskCalls(rpc: RpcClient, id: string): Promise<void> {
+    if (!this.hasFeature('agent-mobile')) return
+    const tasks = new LiveList<TaskCall>()
+    this.taskLists.set(id, tasks)
+    try {
+      const read = parseTaskCalls(await rpc.call('taskCalls.list', { id: id }))
+      if (this.rpc !== rpc || this.taskLists.get(id) !== tasks) return
+      this.taskCalls.set(id, tasks.arrived(read))
+      this.changed()
+    } catch (error) {
+      // Without them the chat shows no review cards: the chat itself is what the page is for.
+      console.info(`[antumi] handed-out tasks not read: ${asError(error).message}`)
+    }
+  }
+
+  // The user's answer to what a member or task asked its caller, given in the caller's place: core
+  // takes it from a phone only as the user's.
+  async replyToCaller(parentId: string, callId: string, questionId: string, answer: string): Promise<boolean> {
+    return (await this.call('agentCalls.reply', { id: parentId, callId: callId, questionId: questionId, answer: answer, by: 'user' })) !== null
+  }
+
+  // A handed-out task sent back from its review card, with the user's word to its conversation.
+  async sendTaskBack(parentId: string, callId: string, text: string): Promise<boolean> {
+    return (await this.call('taskCalls.message', { id: parentId, callId: callId, text: text, by: 'user' })) !== null
+  }
+
+  // The conversations whose chat text holds the query, each with a snippet of where; null where it
+  // could not be asked. Shown only within what the list shows (the list filters by the ids).
+  async searchConversations(query: string): Promise<SearchHit[] | null> {
+    const rpc = this.rpc
+    if (rpc === null) return null
+    try {
+      const hits = parseSearchHits(await rpc.call('conversations.search', { query: query, includeTasks: true, includeDelegates: true }))
+      return this.rpc === rpc ? hits : null
+    } catch (error) {
+      // The list reports a failure only for the query it still shows.
+      console.info(`[antumi] search failed: ${asError(error).message}`)
+      return null
+    }
+  }
+
+  // Archive and delete from the list (mobile-conversation-actions), for a phone that operates.
+  conversationActionsSupported(): boolean {
+    return this.status === 'online' && this.canOperate() && this.hasFeature('mobile-conversation-actions')
+  }
+
+  async archiveConversation(id: string): Promise<boolean> {
+    return (await this.call('conversations.setArchived', { id: id, archived: true })) !== null
+  }
+
+  // Taking an archive back, as the list's undo does.
+  async unarchiveConversation(id: string): Promise<boolean> {
+    return (await this.call('conversations.setArchived', { id: id, archived: false })) !== null
+  }
+
+  async deleteConversation(id: string): Promise<boolean> {
+    return (await this.call('conversations.delete', { id: id })) !== null
+  }
+
+  // A page of a routine's runs, latest first, before the given creation time; null where the
+  // computer cannot say.
+  async routineRuns(routineId: string, before: number | null, limit: number): Promise<RoutineRun[] | null> {
+    const rpc = this.rpc
+    if (rpc === null || !this.hasFeature('mobile-routines')) return null
+    try {
+      const runs = parseRoutineRuns(await rpc.call('routines.runs', { routineId: routineId, before: before, limit: limit }))
+      return this.rpc === rpc ? runs : null
+    } catch {
+      return null
+    }
+  }
+
+  // One run started by hand, as the computer's "run once": a paused routine starts too, and core
+  // refuses it while the previous run is still at work, which the notice tells.
+  async runRoutineNow(id: string): Promise<boolean> {
+    if (!this.canRunRoutines() || this.startingRoutines.has(id)) return false
+    this.startingRoutines.add(id)
+    try {
+      return (await this.call('routines.runNow', { id: id })) !== null
+    } finally {
+      this.startingRoutines.delete(id)
+    }
   }
 
   // Apart from the rest: a computer that does not let phones read it still works without.
@@ -593,6 +1186,23 @@ export class Session {
       this.changed()
     } catch {
       // Left as it was.
+    }
+  }
+
+  // A change told while the list is on its way is newer than the list.
+  private async loadAccounts(rpc: RpcClient): Promise<void> {
+    if (!this.hasFeature('mobile-accounts')) {
+      if (this.rpc === rpc) this.accounts = null
+      return
+    }
+    const revision = this.accountsRevision
+    try {
+      const accounts = parseAccounts(await rpc.call('mobile.accounts', {}))
+      if (this.rpc !== rpc || revision !== this.accountsRevision || accounts === null) return
+      this.accounts = accounts
+      this.changed()
+    } catch (error) {
+      console.error(`[antumi] accounts not read: ${asError(error).message}`)
     }
   }
 
@@ -618,6 +1228,16 @@ export class Session {
     this.changed()
   }
 
+  // The account a conversation runs on from its next start, null for the active one; an idle agent
+  // restarts on it. Whether the computer took it; a refusal is told as a notice.
+  async switchAccount(id: string, account: string | null): Promise<boolean> {
+    const changed = parseConversation(await this.call('conversations.setAccount', { id: id, account: account }))
+    if (changed === null) return false
+    this.conversations.set(id, changed)
+    this.changed()
+    return true
+  }
+
   private saveCacheSoon(): void {
     if (this.cacheTimer !== null) clearTimeout(this.cacheTimer)
     this.cacheTimer = setTimeout(() => {
@@ -638,7 +1258,7 @@ export class Session {
       if (chat !== undefined) chats.push({ id: id, items: chat.items.slice(-CACHED_ITEMS) })
     }
     try {
-      this.platform.store.writeFile(cacheName(current), JSON.stringify({ v: 1, conversations: conversations, chats: chats }))
+      this.platform.store.writeFile(cacheName(current), JSON.stringify({ v: 1, conversations: conversations, chats: chats, discussions: Array.from(this.discussions.groups.values()) }))
     } catch (error) {
       console.error(`[antumi] cache not saved: ${String(error)}`)
     }
@@ -650,6 +1270,7 @@ export class Session {
     const cache = readCache(saved)
     if (cache === null || this.current !== computerKey) return
     for (const conversation of cache.conversations) this.conversations.set(conversation.id, conversation)
+    this.discussions.showCached(cache.discussions)
     for (const chat of cache.chats) {
       this.chats.set(chat.id, { items: chat.items, before: null, truncated: true })
       if (this.opened.indexOf(chat.id) < 0) this.opened.push(chat.id)
@@ -673,7 +1294,10 @@ export class Session {
     const rpc = this.rpc
     if (rpc === null) return null
     try {
-      return readyAgents(await rpc.call('system.environment', {}), this.providers)
+      if (this.disabledAgents === null) await this.loadChatDefaults(rpc)
+      // Unknown which are turned off: none is offered rather than one the user turned off.
+      if (this.disabledAgents === null || this.rpc !== rpc) return null
+      return readyAgents(await rpc.call('system.environment', {}), this.providers, this.disabledAgents)
     } catch {
       return null
     }
@@ -682,11 +1306,12 @@ export class Session {
   // The models an agent offers a new chat, on a provider where one is given; null when the computer
   // cannot say, and the start then takes the agent's own. A failed provider lookup never falls
   // back to the agent's own models.
-  async agentModels(agent: string, provider: string | null): Promise<StartModel[] | null> {
+  async agentModels(agent: string, provider: string | null, account: string | null = null): Promise<StartModel[] | null> {
     const rpc = this.rpc
     if (rpc === null) return null
     const params: JsonRecord = { agent: agent }
     if (provider !== null) params['modelProvider'] = provider
+    else if (account !== null) params['account'] = account
     try {
       return parseCatalog(await rpc.call('conversations.chatCatalog', params))
     } catch {
@@ -712,18 +1337,40 @@ export class Session {
       agent: options.agent, projectPaths: options.projectPaths, deferStart: true, allowBypass: true, permissionMode: options.permissionMode
     }
     if (options.modelProvider !== null) params['modelProvider'] = options.modelProvider
+    else if (options.account !== null) params['account'] = options.account
     if (options.model !== null) params['model'] = options.model
     if (options.effort !== null) params['effort'] = options.effort
+    if (options.serviceTier !== null) params['serviceTier'] = options.serviceTier
     if (options.worktree) params['worktree'] = true
     const created = parseConversation(await this.call('conversations.create', params))
     if (created === null) return null
+    // A file goes into the conversation's own folder, which exists only now, before it starts; one
+    // that cannot takes the conversation away again, so backing out leaves nothing half made.
+    const uploaded: UploadedFile[] = []
+    for (const file of options.files) {
+      let done: UploadedFile | null = null
+      try {
+        done = await this.uploadFile(file.read(), file.name, created.id)
+      } catch (error) {
+        console.error(`[antumi] picked file unreadable: ${asError(error).message}`)
+        this.tell(say('file_pick_failed'))
+      }
+      if (done === null) {
+        const notice = this.notice
+        await this.call('conversations.delete', { id: created.id })
+        // Why the start failed, rather than any word on the cleanup.
+        if (notice !== null) this.tell(notice)
+        return null
+      }
+      uploaded.push(done)
+    }
     this.conversations.set(created.id, created)
     this.changed()
     const started = parseConversation(await this.call('conversations.continue', { id: created.id }))
     if (started === null) return created.id
     this.conversations.set(started.id, started)
     this.changed()
-    if (options.text.length > 0) this.submit(created.id, options.text)
+    if (options.text.length > 0 || options.images.length > 0 || uploaded.length > 0) this.submit(created.id, options.text, options.images, false, uploaded)
     return created.id
   }
 
@@ -755,11 +1402,14 @@ export class Session {
     return task
   }
 
-  // A task in recent projects, the first its primary, for the agent to plan or carry out once started.
+  // A task in recent projects, the first its primary, for the agent to plan or carry out once started:
+  // in the mode given, or planning first where none is.
   async createTask(options: NewTask): Promise<Task | null> {
     const launch: JsonRecord = { modelProvider: options.modelProvider, model: options.model, effort: options.effort }
+    if (options.permissionMode !== null) launch['permissionMode'] = options.permissionMode
     const params: JsonRecord = { title: options.title, repos: options.repos, agent: options.agent, launch: launch }
     if (options.details.length > 0) params['details'] = options.details
+    if (options.images.length > 0) params['images'] = options.images.map((image: TaskImageRef): JsonRecord => ({ id: image.id, name: image.name }))
     return this.keepTask(await this.call('tasks.create', params))
   }
 
@@ -835,18 +1485,63 @@ export class Session {
     return this.welcome !== null && this.welcome.features.indexOf(name) >= 0
   }
 
+  // Bytes into core's attachment store in chunks, every one on the link that began the upload; its
+  // id for the commit, null where the computer gave none.
+  private async uploadChunks(rpc: RpcClient, bytes: Uint8Array): Promise<string | null> {
+    const begun = recordOrNull(await rpc.call('attachments.begin', { size: bytes.length }))
+    const uploadId = begun === null ? null : textOrNull(begun['uploadId'])
+    if (uploadId === null) return null
+    for (let offset = 0; offset < bytes.length; offset += ATTACHMENT_CHUNK_BYTES) {
+      const data = base64Encode(bytes.subarray(offset, offset + ATTACHMENT_CHUNK_BYTES))
+      await rpc.call('attachments.append', { uploadId: uploadId, offset: offset, data: data })
+    }
+    return uploadId
+  }
+
+  // Whether the computer takes files other than pictures from this phone, kept in the
+  // conversation's own folder and carried in a message as file references.
+  filesSupported(): boolean {
+    return this.canOperate() && this.hasFeature('mobile-file-attachments') && this.hasFeature('chat-references')
+  }
+
+  // A picked file into the conversation's folder on its computer, where its agent can read it; null
+  // where it could not be, which the notice says.
+  async uploadFile(bytes: Uint8Array, name: string, conversationId: string): Promise<UploadedFile | null> {
+    if (bytes.length > MAX_FILE_BYTES) {
+      this.tell(say('file_too_large', '10 MB'))
+      return null
+    }
+    const rpc = this.rpc
+    if (rpc === null) {
+      this.tell(say('offline'))
+      return null
+    }
+    if (!this.canOperate()) {
+      this.tell(say('view_only'))
+      return null
+    }
+    const trimmed = name.trim().slice(0, 255)
+    const kept = trimmed.length > 0 ? trimmed : say('file_name')
+    try {
+      const uploadId = await this.uploadChunks(rpc, bytes)
+      if (uploadId === null) return null
+      const info = recordOrNull(await rpc.call('attachments.commitFile', { uploadId: uploadId, conversationId: conversationId, name: kept }))
+      const path = info === null ? null : textOrNull(info['path'])
+      if (info === null || path === null) return null
+      return { path: path, name: kept, size: numberOf(info['size'], bytes.length) }
+    } catch (error) {
+      this.tell(failureText(asError(error)))
+      return null
+    }
+  }
+
   // A picked image into core's attachment store, as the desktop uploads one; what to send it as.
   async uploadImage(bytes: Uint8Array, width: number, height: number): Promise<ChatImage | null> {
     const rpc = this.rpc
     if (rpc === null || bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return null
     try {
-      const begun = recordOrNull(await rpc.call('attachments.begin', { size: bytes.length }))
-      const uploadId = begun === null ? null : textOrNull(begun['uploadId'])
+      const uploadId = await this.uploadChunks(rpc, bytes)
       if (uploadId === null) return null
-      for (let offset = 0; offset < bytes.length; offset += ATTACHMENT_CHUNK_BYTES) {
-        const data = base64Encode(bytes.subarray(offset, offset + ATTACHMENT_CHUNK_BYTES))
-        await rpc.call('attachments.append', { uploadId: uploadId, offset: offset, data: data })
-      }
       const info = recordOrNull(await rpc.call('attachments.commit', { uploadId: uploadId }))
       const id = info === null ? null : textOrNull(info['id'])
       if (id === null) return null
@@ -1083,8 +1778,9 @@ export class Session {
   }
 
   async watch(id: string): Promise<void> {
-    this.watched.add(id)
+    this.watched.set(id, (this.watched.get(id) ?? 0) + 1)
     this.opened = this.opened.filter((each: string) => each !== id).concat([id])
+    if (this.rpc !== null && this.watched.get(id) === 1) void this.readAgain(this.rpc, id)
     try {
       await this.loadChat(id)
     } catch (error) {
@@ -1093,6 +1789,11 @@ export class Session {
   }
 
   unwatch(id: string): void {
+    const count = this.watched.get(id) ?? 0
+    if (count > 1) {
+      this.watched.set(id, count - 1)
+      return
+    }
     this.watched.delete(id)
     const rpc = this.rpc
     if (rpc !== null) rpc.call('conversations.unwatchChat', { id: id }).catch(() => {})
@@ -1151,17 +1852,23 @@ export class Session {
   // Kept in order per chat, starting a stopped conversation first, without holding the input.
   // steer: into the turn running now, for an agent that takes it (the stage's steerable), rather
   // than waiting in the queue for the turn's end.
-  submit(id: string, text: string, images: ChatImage[] = [], steer: boolean = false): void {
+  // files: kept by core for this conversation already (uploadFile), their paths written after the text.
+  submit(id: string, text: string, images: ChatImage[] = [], steer: boolean = false, files: UploadedFile[] = []): void {
     const trimmed = text.trim()
-    if (trimmed.length === 0 && images.length === 0) return
-    const message: Delivery = { ref: uuidV4(this.platform.random), text: trimmed, images: images, at: this.platform.now(), phase: 'sending', error: null }
+    const held = this.conversations.get(id)
+    if (files.length > 0 && held === undefined) return
+    const composed: ComposedMessage = files.length > 0 && held !== undefined ? appendUploadedFiles(trimmed, files, held.agent) : { text: trimmed, references: [] }
+    if (composed.text.length === 0 && images.length === 0) return
+    const message: Delivery = {
+      ref: uuidV4(this.platform.random), text: composed.text, images: images, at: this.platform.now(), phase: 'sending', error: null, references: composed.references
+    }
     const rpc = this.rpc
     this.deliveries.set(id, (this.deliveries.get(id) ?? []).concat([message]))
     this.changed()
     const update = (phase: string, error: string | null): void => {
       const messages = this.deliveries.get(id)
       if (messages === undefined) return
-      this.deliveries.set(id, messages.map((each: Delivery) => each.ref !== message.ref ? each : { ref: each.ref, text: each.text, images: each.images, at: each.at, phase: phase, error: error }))
+      this.deliveries.set(id, messages.map((each: Delivery) => each.ref !== message.ref ? each : { ref: each.ref, text: each.text, images: each.images, at: each.at, phase: phase, error: error, references: each.references }))
       this.reconcile(id)
       this.changed()
     }
@@ -1172,29 +1879,45 @@ export class Session {
         if (rpc === null || this.rpc !== rpc) throw new Error(say('offline'))
         const conversation = this.conversations.get(id)
         const taskId = conversation?.taskId
-        if (taskId && (conversation.sessionId === null || this.tasks.get(taskId)?.status !== 'running')) {
-          if (this.welcome === null || this.welcome.features.indexOf('mobile-task-chat-resume') < 0) {
-            update('notSent', say('task_chat_resume_unsupported'))
-            return
+        // False where the computer cannot start a task's chat for a phone, which the message then says.
+        const resume = async (): Promise<boolean> => {
+          if (taskId) {
+            if (this.welcome === null || this.welcome.features.indexOf('mobile-task-chat-resume') < 0) {
+              update('notSent', say('task_chat_resume_unsupported'))
+              return false
+            }
+            preparingTask = true
+            const resumed = await rpc.call('tasks.resumeChat', { id: taskId })
+            if (this.rpc !== rpc) throw new Error(say('offline'))
+            this.keepTask(resumed)
+            // The task's chat is ready: from here a failure is a failed send, not a task that was not prepared.
+            preparingTask = false
+          } else {
+            const continued = parseConversation(await rpc.call('conversations.continue', { id: id }))
+            if (this.rpc !== rpc) throw new Error(say('offline'))
+            if (continued !== null) {
+              this.conversations.set(id, continued)
+              this.changed()
+            }
           }
-          preparingTask = true
-          const resumed = await rpc.call('tasks.resumeChat', { id: taskId })
-          if (this.rpc !== rpc) throw new Error(say('offline'))
-          this.keepTask(resumed)
-        } else if (conversation !== undefined && conversation.sessionId === null) {
-          const continued = parseConversation(await rpc.call('conversations.continue', { id: id }))
-          if (continued !== null) {
-            this.conversations.set(id, continued)
-            this.changed()
-          }
+          return true
         }
-        if (this.rpc !== rpc) throw new Error(say('offline'))
-        // The task's chat is ready: from here a failure is a failed send, not a task that was not prepared.
-        preparingTask = false
+        const stopped = conversation !== undefined && conversation.sessionId === null
+        const prepare = stopped || (taskId ? this.tasks.get(taskId)?.status !== 'running' : false)
+        if (prepare && !await resume()) return
         const params: JsonRecord = { id: id, ref: message.ref, text: message.text, images: message.images.map((image: ChatImage) => image.id) }
         if (steer) params['steer'] = true
         else params['queue'] = true
-        await rpc.call('conversations.send', params)
+        if (message.references.length > 0 && this.hasFeature('chat-references')) params['references'] = message.references.map(fileReferenceJson)
+        try {
+          await rpc.call('conversations.send', params)
+        } catch (error) {
+          // The phone's copy said it was running: started again, the same message goes once more.
+          const refusal = asError(error)
+          if (steer || prepare || !refusedAsStopped(refusal) || this.rpc !== rpc) throw refusal
+          if (!await resume()) return
+          await rpc.call('conversations.send', params)
+        }
         update('sent', null)
       } catch (error) {
         update(preparingTask ? 'notSent' : 'failed', failureText(asError(error), preparingTask))
@@ -1217,7 +1940,8 @@ export class Session {
     return message
   }
 
-  async respond(id: string, requestId: string, decision: string, choice: string | null, mode: string | null, answers: Map<string, string[]> | null): Promise<boolean> {
+  async respond(id: string, requestId: string, decision: string, choice: string | null, mode: string | null, answers: Map<string, string[]> | null,
+    shownInFull: boolean = false): Promise<boolean> {
     const params: JsonRecord = { id: id, requestId: requestId, decision: decision }
     if (choice !== null) params['choice'] = choice
     if (mode !== null) params['mode'] = mode
@@ -1228,6 +1952,7 @@ export class Session {
       })
       params['answers'] = record
     }
+    if (shownInFull) params['shownInFull'] = true
     const done = await this.call('conversations.respond', params)
     // Answered elsewhere meanwhile: the chat as it stands now.
     if (done === null && this.watched.has(id)) this.loadChat(id).catch(() => {})
@@ -1253,8 +1978,41 @@ export class Session {
     await this.call('conversations.cancelQueued', { id: id, ref: ref })
   }
 
-  async setOption(id: string, option: string, value: string): Promise<void> {
-    await this.call('conversations.setOption', { id: id, option: option, value: value })
+  // Whether the computer took it; a refusal is told as a notice.
+  async setOption(id: string, option: string, value: string): Promise<boolean> {
+    return (await this.call('conversations.setOption', { id: id, option: option, value: value })) !== null
+  }
+
+  // A running team's member whose mode the user may switch for the rest of its run.
+  memberModeSwitchSupported(): boolean {
+    return this.hasFeature('squad-member-mode-switch')
+  }
+
+  // Whether Codex's speed tier can be picked for a conversation.
+  serviceTiersSupported(): boolean {
+    return this.hasFeature('chat-service-tier')
+  }
+
+  // The paired computer a web page's code is for; null where it is not paired here.
+  webScanComputer(scan: WebScan): Computer | null {
+    if (scan.computer === null) return this.computer()
+    return this.computers.find((each: Computer) => computerId(each.key) === scan.computer) ?? null
+  }
+
+  // Letting in a browser that shows this code. Both fail with why, for the page to say.
+  async webScanRequest(code: string): Promise<WebScanRequest> {
+    const request = parseWebScanRequest(await this.linked().call('web.scanRequest', { code: code }))
+    if (request === null) throw new Error('unreadable answer')
+    return request
+  }
+
+  async answerWebScan(code: string, allow: boolean): Promise<void> {
+    await this.linked().call('web.answerScan', { code: code, allow: allow })
+  }
+
+  private linked(): RpcClient {
+    if (this.rpc === null) throw new Error(say('offline'))
+    return this.rpc
   }
 
   // Pairing: the handshake, then the user's answer on the computer, with the code to show meanwhile.
@@ -1358,8 +2116,9 @@ export class Session {
     for (const message of messages) {
       if (present.has(`u:${message.ref}`)) continue
       local.push({
-        id: `u:${message.ref}`, stageId: 'local', revision: 0, at: message.at, kind: 'user', text: message.text, streaming: false, images: message.images,
-        delivery: null, tool: null, approval: null, question: null, turn: null, notice: null, usageLimit: null, todos: [], state: null
+        id: `u:${message.ref}`, stageId: 'local', revision: 0, at: message.at, kind: 'user', text: message.text, streaming: false, quiet: false, steer: false, images: message.images,
+        delivery: null, tool: null, approval: null, question: null, turn: null, notice: null, usageLimit: null, todos: [], state: null,
+        references: message.references
       })
     }
     return items.concat(local)
@@ -1400,10 +2159,61 @@ export class Session {
     return { mime: mime, width: width, height: height, bytes: bytes }
   }
 
+  // A computer that lets a phone open the pages its agents showed (mobile-previews).
+  previewsSupported(): boolean {
+    return this.hasFeature('mobile-previews')
+  }
+
+  // A page show_preview showed, whole and self-contained, read from core in chunks; what went wrong
+  // where it cannot be. null once nobody wants it: `wanted` says so when its page has closed or
+  // asked again.
+  async previewPage(route: PreviewRoute, wanted: () => boolean): Promise<PreviewPage | null> {
+    const rpc = this.rpc
+    if (rpc === null) return previewFailed(say('preview_offline'))
+    try {
+      const params: JsonRecord = { conversationId: route.conversationId, stageId: route.stageId, itemId: route.itemId, path: route.path }
+      const info = recordOrNull(await rpc.call('mobile.openPreview', params))
+      const id = info === null ? null : textOrNull(info['id'])
+      const size = info === null ? 0 : numberOf(info['size'], 0)
+      if (info === null || id === null || size <= 0) return previewFailed(say('preview_unreadable'))
+      if (size > MAX_PREVIEW_BYTES) return previewFailed(say('preview_too_large'))
+      const text: string[] = []
+      let held = new Uint8Array(0)
+      for (let offset = 0; offset < size; offset += ATTACHMENT_CHUNK_BYTES) {
+        // What was opened belongs to this link: another computer's would not know it.
+        if (!wanted()) return null
+        if (this.rpc !== rpc) return previewFailed(say('preview_offline'))
+        const length = Math.min(ATTACHMENT_CHUNK_BYTES, size - offset)
+        const chunk = recordOrNull(await rpc.call('mobile.readPreview', { id: id, offset: offset, length: length }))
+        const data = chunk === null ? null : textOrNull(chunk['data'])
+        const bytes = data === null ? null : base64Decode(data)
+        if (bytes === null || bytes.length !== length) return previewFailed(say('preview_broken'))
+        // Decoded piece by piece, so that a page of megabytes never holds the screen up at the end.
+        const joined = held.length > 0 ? concatBytes([held, bytes]) : bytes
+        const whole = offset + length >= size ? joined.length : utf8Whole(joined)
+        text.push(utf8Decode(joined.subarray(0, whole)))
+        held = joined.slice(whole)
+      }
+      if (!wanted()) return null
+      if (this.rpc !== rpc) return previewFailed(say('preview_offline'))
+      return { html: text.join(''), omitted: numberOf(info['omitted'], 0), failure: '' }
+    } catch (error) {
+      if (!wanted()) return null
+      return previewFailed(this.rpc !== rpc ? say('preview_offline') : previewFailureText(asError(error)))
+    }
+  }
+
   delivery(id: string, itemId: string): Delivery | null {
     const messages = this.deliveries.get(id) ?? []
     return messages.find((each: Delivery) => `u:${each.ref}` === itemId) ?? null
   }
+}
+
+// A file picked on the phone for a new conversation's first message, read only when it is sent;
+// read throws where it cannot be read.
+export interface FileToSend {
+  name: string
+  read: () => Uint8Array
 }
 
 export interface StartOptions {
@@ -1411,10 +2221,16 @@ export interface StartOptions {
   projectPaths: string[]
   worktree: boolean
   text: string
+  images: ChatImage[]
+  files: FileToSend[]
   permissionMode: string
   modelProvider: string | null
   model: string | null
   effort: string | null
+  // The account picked for it (mobile-accounts); null follows the agent's active one.
+  account: string | null
+  // Codex's speed tier where one was picked (chat-service-tier); null for its own default.
+  serviceTier: string | null
 }
 
 export interface NewTask {
@@ -1425,6 +2241,9 @@ export interface NewTask {
   modelProvider: string | null
   model: string | null
   effort: string | null
+  // null plans first.
+  permissionMode: string | null
+  images: TaskImageRef[]
 }
 
 export interface HandoffOptions {
@@ -1448,6 +2267,8 @@ export interface CachedChat {
 export interface Cache {
   conversations: Conversation[]
   chats: CachedChat[]
+  // None from an older build.
+  discussions: Discussion[]
 }
 
 // The key's own characters are base64url, safe in a file name.
@@ -1486,7 +2307,7 @@ export function readCache(saved: string): Cache | null {
   }
   const chats: CachedChat[] = []
   byChat.forEach((chat: CachedChat) => chats.push(chat))
-  return { conversations: conversations, chats: chats }
+  return { conversations: conversations, chats: chats, discussions: parseDiscussions(parsed['discussions']) }
 }
 
 // An image from core's attachment store: its bytes and what they are. Kept while the app runs.
@@ -1497,6 +2318,28 @@ export interface ImageBytes {
   bytes: Uint8Array
 }
 
+// A page show_preview showed as the preview page draws it, or why there is none ('' where there is).
+export interface PreviewPage {
+  html: string
+  // How many files it names that did not come with it.
+  omitted: number
+  failure: string
+}
+
+function previewFailed(failure: string): PreviewPage {
+  return { html: '', omitted: 0, failure: failure }
+}
+
+function previewFailureText(error: Error): string {
+  const reason = error instanceof RpcError ? error.reason : null
+  if (reason === 'visualization-outside-workspace') return say('preview_outside')
+  if (reason === 'visualization-too-large') return say('preview_too_large')
+  if (reason === 'visualization-unreadable' || reason === 'preview-not-shown') return say('preview_unreadable')
+  if (reason === 'preview-not-open' || !(error instanceof RpcError)) return say('preview_broken')
+  return failureText(error)
+}
+
+const MAX_PREVIEW_BYTES = 10 * 1024 * 1024
 const ATTACHMENT_CHUNK_BYTES = 512 * 1024
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 

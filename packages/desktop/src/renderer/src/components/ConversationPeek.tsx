@@ -1,13 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import type { Conversation, Discussion, ProjectBranches } from '@antumi/protocol'
+import { useHostKey } from '../host-scope'
 import { useCore } from '../core-store'
 import { conversationState, timeAgo } from '../conversation-state'
 import { DISCUSSION_FORMATS } from '../discussion-formats'
 import { discussionProgress, MEMBER_STATUS_LABEL } from '../discussions'
-import { getLocale, t } from '../i18n'
+import { getLanguage, t } from '../i18n'
 import { agentLabel } from '../labels'
 import { conversationActivity } from '../work-activity'
 import { AgentIcon } from './icons'
+import { ProfileAvatar } from './AgentAvatar'
 import { DiscussionMemberMark } from './DiscussionMemberMark'
 import { ContextUsage } from './ContextUsage'
 import { projectName } from './ProjectPicker'
@@ -66,7 +68,7 @@ function useBranch(conversation: Conversation): ProjectBranches | null | undefin
 }
 
 function when(at: number): string {
-  return new Date(at).toLocaleString(getLocale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  return new Date(at).toLocaleString(getLanguage(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
 // Beside the row, in the top layer, over whatever the row sits next to and never in the pointer's way.
@@ -97,8 +99,9 @@ function PeekPanel({ row, label, children }: { row: DOMRect; label: string; chil
 
 // A project by its name: the card takes no pointer, so a path in a tooltip could never show.
 function ProjectPaths({ paths }: { paths: readonly string[] }) {
+  const host = useHostKey()
   return paths.length > 0
-    ? <>{paths.map((path) => <span key={path} className="conversation-peek-path" dir="ltr">{projectName(path)}</span>)}</>
+    ? <>{paths.map((path) => <span key={path} className="conversation-peek-path" dir="ltr">{projectName(host, path)}</span>)}</>
     : <span className="muted">{t('ConversationPeek.noProject')}</span>
 }
 
@@ -116,7 +119,7 @@ export function ConversationPeek({ conversation, row }: { conversation: Conversa
       <dl>
         <dt>{t('ConversationPeek.agent')}</dt>
         <dd className="conversation-peek-agent">
-          <AgentIcon agent={conversation.agent} />
+          {conversation.profile ? <ProfileAvatar profile={conversation.profile} /> : <AgentIcon agent={conversation.agent} />}
           <span>{[agentLabel(conversation.agent), conversation.profile?.name, model].filter(Boolean).join(' · ')}</span>
         </dd>
         <dt>{t('ConversationPeek.status')}</dt>

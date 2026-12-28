@@ -19,7 +19,7 @@ describe('conversationState', () => {
     expect(label({ preparing: { step: 'issue', error: null } })).toMatchObject({ label: '拉取问题中', running: true, failed: false })
     expect(label({ preparing: { step: 'images', error: null } }).label).toBe('下载附件中')
     expect(conversationGlyph({ ...base, preparing: { step: 'issue', error: null } }, false)).toBe('running')
-    expect(label({ preparing: { step: 'issue', error: 'fetch failed', reason: 'source-request-failed' } })).toMatchObject({ label: '问题没拉取到', running: false, failed: true, detail: '连不上' })
+    expect(label({ preparing: { step: 'issue', error: 'fetch failed', reason: 'source-request-failed' } })).toMatchObject({ label: '问题没拉取到', running: false, failed: true, detail: '连不上（fetch failed）' })
     expect(label({ preparing: { step: 'issue', error: 'odd', reason: 'something-new' } }).detail).toBe('odd')
     expect(conversationGlyph({ ...base, preparing: { step: 'issue', error: 'x' } }, false)).toBe('failed')
   })
@@ -37,6 +37,19 @@ describe('conversationState', () => {
     expect(label({ lastExit: { code: null, at: 1 } }).label).toBe('空闲')
     expect(label({ lastExit: { code: 0, at: 1 } }).label).toBe('空闲')
     expect(label({ lastExit: { code: 1, at: 1 } })).toMatchObject({ label: '异常退出', failed: true, detail: 'Agent 异常退出（code 1），发消息会重新启动它' })
+  })
+
+  it('waits for an answer to a question its agent left, with the agent gone', () => {
+    const userQuestion = { requestId: 'ask-user:1', kind: 'question' as const, tool: null, title: '?', decisions: [], open: 1, async: true }
+    expect(label({ sessionId: null, chat: null, userQuestion })).toMatchObject({ label: '等你回答', running: false })
+  })
+
+  it('is idle only when there is nothing to do or answer', () => {
+    const request = { requestId: 'async:c1', kind: 'question' as const, tool: null, title: '?', decisions: [], open: 1, async: true }
+    expect(label({ sessionId: 's', chat: { turn: 'idle' } }).idle).toBe(true)
+    for (const patch of [{ sessionId: 's', chat: { turn: 'idle' as const, request } }, { sessionId: 's', chat: { turn: 'running' as const } }, { lastExit: { code: 1, at: 1 } }]) {
+      expect(label(patch).idle).toBeUndefined()
+    }
   })
 })
 

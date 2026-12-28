@@ -22,6 +22,8 @@ export type AgentAuthentication = z.infer<typeof AgentAuthentication>
 
 export const EnvironmentCheck = AgentAuthentication.extend({
   tool: EnvironmentTool,
+  // The desktop may be connected to a different OS. Only core knows its package manager.
+  gitInstaller: z.object({ manager: z.string(), sudo: z.boolean() }).optional(),
   // Active and available backends for an agent with more than one. Older cores omit it.
   runtime: z.object({ active: z.string(), available: z.array(z.string()) }).optional(),
   status: EnvironmentCheckStatus,
@@ -31,7 +33,9 @@ export const EnvironmentCheck = AgentAuthentication.extend({
   // Older cores leave the reason unknown; a version string alone does not prove incompatibility.
   problem: z.enum(['incompatible-version', 'probe-failed']).optional(),
   // The command comes from the desktop app and the agent needs a standalone CLI.
-  requiresStandaloneCli: z.literal(true).optional()
+  requiresStandaloneCli: z.literal(true).optional(),
+  // Core can start accounts.login for the CLI's own account without managing extra accounts.
+  nativeAccountLogin: z.literal(true).optional()
 })
 export type EnvironmentCheck = z.infer<typeof EnvironmentCheck>
 

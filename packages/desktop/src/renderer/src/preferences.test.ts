@@ -21,15 +21,6 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals())
 
-it('preserves the pinned agents and their order after restarting', async () => {
-  const ids = ['22222222-2222-4222-8222-222222222222', '11111111-1111-4111-8111-111111111111']
-  const { setPreference } = await import('./preferences')
-  setPreference('pinnedAgentIds', ids)
-  vi.resetModules()
-  const { usePreferences } = await import('./preferences')
-  expect(usePreferences.getState().pinnedAgentIds).toEqual(ids)
-})
-
 it('remembers the release already introduced after restarting', async () => {
   const { setPreference } = await import('./preferences')
   setPreference('releaseNotesVersion', '0.22.0-beta.3')
@@ -38,39 +29,23 @@ it('remembers the release already introduced after restarting', async () => {
   expect(usePreferences.getState().releaseNotesVersion).toBe('0.22.0-beta.3')
 })
 
-it('remembers ignored Agent releases by backend after restarting', async () => {
-  const ignored = { local: { codex: '0.173.0' }, 'ssh:dev@box': { pi: '1.7.0' } }
-  const { setPreference } = await import('./preferences')
-  setPreference('ignoredAgentUpdates', ignored)
+it('remembers monthly conversation grouping after restarting', async () => {
+  const { CONVERSATION_GROUPS, setPreference } = await import('./preferences')
+  expect(CONVERSATION_GROUPS).toContain('month')
+  setPreference('conversationGroup', 'month')
   vi.resetModules()
   const { usePreferences } = await import('./preferences')
-  expect(usePreferences.getState().ignoredAgentUpdates).toEqual(ignored)
+  expect(usePreferences.getState().conversationGroup).toBe('month')
 })
 
-it('remembers a provider per agent, including native configuration and unavailable provider IDs', async () => {
-  storage.set('antumi.preferences', JSON.stringify({ defaultProviders: { claude: 'gateway-123', codex: null } }))
-  const { usePreferences, setPreference } = await import('./preferences')
-  expect(usePreferences.getState().defaultProviders).toEqual({ claude: 'gateway-123', codex: null })
-  setPreference('defaultProviders', { claude: 'another-gateway', codex: null })
-  expect(JSON.parse(storage.get('antumi.preferences') ?? '{}').defaultProviders).toEqual({ claude: 'another-gateway', codex: null })
-})
-
-describe('project color preferences', () => {
-  it('persists color choices and loads them after a restart', async () => {
-    const { setPreference } = await import('./preferences')
-    setPreference('projectColors', { '/projects/antumi': 'purple' })
-    expect(JSON.parse(storage.get('antumi.preferences') ?? '{}').projectColors).toEqual({ '/projects/antumi': 'purple' })
-    vi.resetModules()
-    const { usePreferences } = await import('./preferences')
-    expect(usePreferences.getState().projectColors).toEqual({ '/projects/antumi': 'purple' })
-  })
-
-  it('defaults old preferences and discards invalid colors without losing the theme', async () => {
-    storage.set('antumi.preferences', JSON.stringify({ theme: 'dark', projectColors: { '/projects/app': 'invalid' } }))
-    const { usePreferences } = await import('./preferences')
-    expect(usePreferences.getState().projectColors).toEqual({})
-    expect(usePreferences.getState().theme).toBe('dark')
-  })
+it('defaults browserCaptureStyles to false and remembers opting in after restarting', async () => {
+  const { DEFAULT_PREFERENCES, setPreference, usePreferences } = await import('./preferences')
+  expect(DEFAULT_PREFERENCES.browserCaptureStyles).toBe(false)
+  expect(usePreferences.getState().browserCaptureStyles).toBe(false)
+  setPreference('browserCaptureStyles', true)
+  vi.resetModules()
+  const { usePreferences: reloaded } = await import('./preferences')
+  expect(reloaded.getState().browserCaptureStyles).toBe(true)
 })
 
 describe('island preference defaults', () => {
@@ -223,6 +198,37 @@ describe('windows sharing preferences', () => {
 })
 
 describe('backdrop preferences', () => {
+  it('restores Chat only and keeps the other background choices', async () => {
+    const { setPreference } = await import('./preferences')
+    setPreference('backdropMode', 'preset')
+    setPreference('backdropScope', 'chat')
+    vi.resetModules()
+    const { usePreferences } = await import('./preferences')
+    expect(usePreferences.getState()).toMatchObject({ backdropScope: 'chat', backdropMode: 'preset' })
+  })
+
+  it('removes window attributes and terminal transparency on entering Chat only', async () => {
+    const dataset: Record<string, string> = {}
+    const properties = new Map<string, string>()
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: false }), addEventListener() {} })
+    vi.stubGlobal('document', { documentElement: { dataset, style: {
+      setProperty: (key: string, value: string) => properties.set(key, value),
+      removeProperty: (key: string) => properties.delete(key)
+    } } })
+    const { startAppearance, isTransparentTerminalSurface } = await import('./appearance')
+    const { usePreferences } = await import('./preferences')
+    startAppearance()
+    usePreferences.setState({ backdropMode: 'preset' })
+    expect(dataset.backdropScope).toBe('full')
+    expect(isTransparentTerminalSurface()).toBe(true)
+    usePreferences.setState({ backdropScope: 'chat' })
+    expect(dataset.backdropScope).toBeUndefined()
+    expect(dataset.backdrop).toBeUndefined()
+    expect([...properties.keys()].filter((name) => name.startsWith('--backdrop'))).toEqual([])
+    expect(isTransparentTerminalSurface()).toBe(false)
+    usePreferences.setState({ backdropScope: 'frame' })
+    expect(dataset.backdropScope).toBe('frame')
+  })
   it('defaults absent fields independently and handles non-record inputs', async () => {
     const { parsePreferences } = await import('./preferences')
     const expected = { backdropMode: 'none', backdropPreset: 'aurora', backdropScope: 'full', backdropOpacity: 65, backdropBlur: 0, backdropSurfaceOpacity: 68, backdropGlassBlur: 12, backdropFit: 'cover', wallpaper: null }
@@ -270,7 +276,7 @@ describe('backdrop preferences', () => {
   })
   it('retains the existing migrations alongside backdrop migration', async () => {
     const { parsePreferences } = await import('./preferences')
-    expect(parsePreferences({ backdrop: 'funky-fresh', translateModels: { codex: 'small' }, requestPopup: false, sidebarDiscussions: false, showArchivedDiscussions: true, sidebarHidden: true, sidebarWidth: 400 })).toMatchObject({ backdropMode: 'preset', backdropPreset: 'funky-fresh', quickModels: { codex: 'small' }, island: 'off', conversationKinds: 'conversations', showArchivedConversations: true, sidebarMenuCollapsed: true, conversationListWidth: 344 })
+    expect(parsePreferences({ backdrop: 'funky-fresh', requestPopup: false, sidebarDiscussions: false, showArchivedDiscussions: true, sidebarHidden: true, sidebarWidth: 400 })).toMatchObject({ backdropMode: 'preset', backdropPreset: 'funky-fresh', island: 'off', conversationKinds: 'conversations', showArchivedConversations: true, sidebarMenuCollapsed: true, conversationListWidth: 344 })
   })
 })
 
@@ -327,5 +333,28 @@ describe('companion preferences', () => {
     expect(usePreferences.getState()).toMatchObject({ petMode: 'desktop', petOpacity: 65, petSavedPosition: { x: 10, y: 20, displayId: 1 } })
     expect(setItemSpy).not.toHaveBeenCalled()
     setItemSpy.mockRestore()
+  })
+})
+
+describe('a palette or theme a plugin ships, in the saved preferences', () => {
+  it('loads an appearance saved before plugins shipped any exactly as it was', async () => {
+    storage.set('antumi.preferences', JSON.stringify({ palette: 'nord', theme: 'dark', markdownTheme: 'quiet', markdownThemePacks: [] }))
+    const { usePreferences } = await import('./preferences')
+    expect(usePreferences.getState()).toMatchObject({ palette: 'nord', theme: 'dark', markdownTheme: 'quiet', pluginPalette: null })
+    expect(storage.get('antumi.preferences')).not.toContain('pluginPalette')
+  })
+
+  it('keeps a saved plugin palette and theme, and reads a damaged one as none', async () => {
+    storage.set('antumi.preferences', JSON.stringify({ palette: 'indigo', pluginPalette: 'plugin:acme.look:sea', markdownTheme: 'plugin:acme.look:themes/calm.json' }))
+    const first = (await import('./preferences')).usePreferences.getState()
+    expect(first).toMatchObject({ palette: 'indigo', pluginPalette: 'plugin:acme.look:sea', markdownTheme: 'plugin:acme.look:themes/calm.json' })
+    vi.resetModules()
+    storage.set('antumi.preferences', JSON.stringify({ palette: 'indigo', pluginPalette: 'sea; color: red', markdownTheme: 'plugin: bad' }))
+    expect((await import('./preferences')).usePreferences.getState()).toMatchObject({ palette: 'indigo', pluginPalette: null, markdownTheme: 'default' })
+  })
+
+  it('has the closed list of built-in palettes unchanged', async () => {
+    const { PALETTES } = await import('./palettes')
+    expect(PALETTES).toEqual(['terracotta', 'indigo', 'nord', 'paper', 'catppuccin'])
   })
 })

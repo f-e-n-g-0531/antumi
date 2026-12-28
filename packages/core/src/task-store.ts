@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { z } from 'zod'
+import { databaseSchemaChecks } from './database-schema'
 import { Rejection } from './rejection'
-import { SourceSnapshot, Task, TaskAttempt, TaskChannelSource, TaskImage, TaskLaunchOptions, TaskPlan, TaskSource, TaskStart, type TaskStatus } from '@antumi/protocol'
+import { FIRST_PATROL_PROMPT, PATROL_PROMPT, SECOND_PATROL_PROMPT, SourceSnapshot, Task, TaskAttempt, TaskChannelSource, TaskImage, TaskLaunchOptions, TaskPlan, TaskSource, TaskStart, type TaskStatus } from '@antumi/protocol'
 
 const TASK_AUTO_RUN_MIGRATION = 'ALTER TABLE tasks ADD COLUMN auto_run INTEGER NOT NULL DEFAULT 0;'
 
+const quoted = (text: string) => `'${text.replaceAll("'", "''")}'`
+
 // Append-only: each entry upgrades PRAGMA user_version by one.
+// Backfills whose results are required belong in migrationDataChecks.
 export const MIGRATIONS = [
   `CREATE TABLE tasks (
      id TEXT PRIMARY KEY,
@@ -658,15 +662,158 @@ export const MIGRATIONS = [
    );
    CREATE INDEX idx_rule_snapshots_conversation ON conversation_rule_snapshots(conversation_id, built_at);`,
   // Per-conversation explicit coding rule selection (Conversation.codingRuleIds, JSON array of UUIDs).
-  `ALTER TABLE conversations ADD COLUMN coding_rule_ids TEXT;`
+  `ALTER TABLE conversations ADD COLUMN coding_rule_ids TEXT;`,
+  // A free group chat member's answer that only said it had nothing to add (DiscussionPost.skipped).
+  `ALTER TABLE discussion_posts ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;`,
+  // A stage started with its sessions kept out of the agent's own client (ConversationStage.isolatedHistory).
+  `ALTER TABLE conversation_stages ADD COLUMN isolated_history INTEGER NOT NULL DEFAULT 0;`,
+  // A handed-out task's call nothing can change any more (TaskCallStore.settle): left out of every pass.
+  `ALTER TABLE task_calls ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;
+   CREATE INDEX idx_task_calls_unsettled ON task_calls(settled);`,
+  `ALTER TABLE discussion_posts ADD COLUMN model_settings TEXT;`,
+  `ALTER TABLE scheduled_runs ADD COLUMN limit_retired INTEGER NOT NULL DEFAULT 0;
+   CREATE INDEX scheduled_runs_retryable_limit ON scheduled_runs(json_extract(target, '$.conversationId'), created_at)
+     WHERE limit_retired = 0 AND status <> 'started'
+       AND (json_extract(target, '$.kind') = 'resume' OR json_type(target, '$.resumes') = 'object');`,
+  // The plugin a command was taken from (PluginChatCommands); null, the user's own.
+  `ALTER TABLE chat_commands ADD COLUMN plugin_id TEXT;`,
+  // The pins of a disabled plugin's commands, which come back with the plugin (ChatCommandStore.suspendPlugin).
+  `CREATE TABLE plugin_command_pins (plugin_id TEXT NOT NULL, name TEXT NOT NULL, pinned_at INTEGER NOT NULL, PRIMARY KEY (plugin_id, name));`,
+  // The plugin that created a task or opened a conversation (Task.plugin, Conversation.plugin), and
+  // each message a plugin sent, by the ref its user item and its turn are named after (PluginOrigins).
+  `ALTER TABLE tasks ADD COLUMN plugin_id TEXT;
+   ALTER TABLE conversations ADD COLUMN plugin_id TEXT;
+   CREATE TABLE plugin_messages (conversation_id TEXT NOT NULL, ref TEXT NOT NULL, plugin_id TEXT NOT NULL, at INTEGER NOT NULL,
+     PRIMARY KEY (conversation_id, ref));`,
+  // The plugin command a plugin's slash command runs instead of expanding its prompt (SavedChatCommand.run).
+  `ALTER TABLE chat_commands ADD COLUMN run TEXT;`,
+  // What a routine does with its completed runs (Routine.handoff, JSON): hand the result on to a
+  // named agent or team as a task (feature routine-handoff).
+  `ALTER TABLE routines ADD COLUMN handoff TEXT;`,
+  // A routine run's handoff state: 0 not registered, 1 registered when it settled well and awaiting
+  // its task, 2 handed on. Registered at settle time so turning a handoff on later misses old runs;
+  // the mark to 2 shares the task's transaction so one is never made twice or lost mid-create.
+  `ALTER TABLE scheduled_runs ADD COLUMN handed_off INTEGER NOT NULL DEFAULT 0;`,
+  // The client's own name for a post it sends (discussions.post ref), so one sent again is told from
+  // a new one; and the turns still out, which every read of a group chat asks for.
+  `ALTER TABLE discussion_posts ADD COLUMN ref TEXT;
+   CREATE UNIQUE INDEX discussion_post_ref ON discussion_posts(discussion_id, ref) WHERE ref IS NOT NULL;
+   CREATE INDEX discussion_pending_posts ON discussion_posts(discussion_id, updated_at) WHERE state = 'pending';`,
+  // What the provider session of an agent's home conversation was told of its agent (HomeTold):
+  // the versions, and the handoff its next message still has to name, as JSON.
+  `CREATE TABLE home_agent_told (
+     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+     provider_session_id TEXT, opened TEXT NOT NULL, told TEXT NOT NULL,
+     lost INTEGER NOT NULL DEFAULT 0, handoff TEXT
+   );`,
+  // The memory entries a conversation's provider session was started with (AgentMemoryNote.opened),
+  // as JSON; empty on notes kept before, whose own entries say.
+  `ALTER TABLE agent_memory_notes ADD COLUMN opened TEXT;`,
+  // When that session's context was last cut (AgentMemoryNote.cutAt); empty, never.
+  `ALTER TABLE agent_memory_notes ADD COLUMN cut_at INTEGER;`,
+  // What was done to an agent's entries in use (MemoryHistoryRecord): changes as JSON. cleared: 1
+  // when it emptied the memory, -1 when it put a cleared one back, by which undoing either is told.
+  // restored: the entry reads as an undo left it, which its own agent does not know by itself.
+  `CREATE TABLE agent_memory_history (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, at INTEGER NOT NULL,
+     kind TEXT NOT NULL, origin TEXT NOT NULL, source TEXT, changes TEXT NOT NULL,
+     undoes INTEGER, undone_at INTEGER, cleared INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE INDEX agent_memory_history_profile ON agent_memory_history (profile_id, id);
+   ALTER TABLE agent_memories ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;`,
+  // Questions an agent left for the user with ask_user (UserQuestions). run_id: the routine's run it
+  // asked in. told: what follows its end reached the agent, an answer's message or a dismissal's note.
+  `CREATE TABLE user_questions (
+     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+     stage_id TEXT NOT NULL, run_id TEXT, asked TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', answers TEXT,
+     asked_at INTEGER NOT NULL, settled_at INTEGER, told INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE INDEX user_questions_conversation ON user_questions (conversation_id, state);`,
+  // The message the user sent in place of an answer, which the agent goes on with; and the runs
+  // waiting to be handed on, looked at as a turn ends.
+  `ALTER TABLE user_questions ADD COLUMN reply_ref TEXT;
+   CREATE INDEX scheduled_runs_handoff ON scheduled_runs (handed_off) WHERE handed_off = 1;`,
+  // The to-dos of a routine's runs the user deleted, by what they were about (todoMatterKey), for its
+  // runs not to write down again; kept for TODO_REMOVED_MS.
+  `CREATE TABLE todo_dismissals (routine_id TEXT NOT NULL, matter TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (routine_id, matter));`,
+  // A patrol still told what the switch first told it goes by the prompt of now; one the user edited stays.
+  `UPDATE routines SET target = json_set(target, '$.text', ${quoted(SECOND_PATROL_PROMPT)})
+     WHERE patrol = 1 AND json_extract(target, '$.text') = ${quoted(FIRST_PATROL_PROMPT)};`,
+  // The command a routine's scheduled runs wait on (Routine.precheck, JSON), and what it came to on a
+  // run skipped for it (ScheduledRun.precheck, JSON).
+  `ALTER TABLE routines ADD COLUMN precheck TEXT;
+   ALTER TABLE scheduled_runs ADD COLUMN precheck TEXT;`,
+  // A run that said there was nothing to say (ScheduledRun.quiet): 1, or 2 where it also left the
+  // user a question and so is told of. And patrols still told either earlier prompt go by the one of now.
+  `ALTER TABLE scheduled_runs ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0;
+   UPDATE routines SET target = json_set(target, '$.text', ${quoted(PATROL_PROMPT)})
+     WHERE patrol = 1 AND json_extract(target, '$.text') IN (${quoted(FIRST_PATROL_PROMPT)}, ${quoted(SECOND_PATROL_PROMPT)});`,
+  // How routines' runs came out, noted in the home conversations of their agents (HomeRunNotes):
+  // note, a RoutineRunNote as JSON; stage_id and shown_at, where and when its notice went, empty until
+  // there is a stage to show it in; told_ref, the message that told the agent, empty until one has.
+  // And how far a run is with it, as handed_off: 1 to be noted once it is done, 2 seen to.
+  `CREATE TABLE home_run_notes (
+     run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+     note TEXT NOT NULL, stage_id TEXT, shown_at INTEGER, told_ref TEXT
+   );
+   CREATE INDEX home_run_notes_conversation ON home_run_notes (conversation_id);
+   ALTER TABLE scheduled_runs ADD COLUMN home_noted INTEGER NOT NULL DEFAULT 0;
+   CREATE INDEX scheduled_runs_home_noted ON scheduled_runs (home_noted) WHERE home_noted = 1;`,
+  // What an agent proposed the user make (antumi_propose), kept beside the questions as answered the
+  // same way: proposal, a Proposal as JSON, made as it stands once the user agrees; asked holds its
+  // card. outcome, a ProposalOutcome as JSON, once they dealt with it.
+  `ALTER TABLE user_questions ADD COLUMN proposal TEXT;
+   ALTER TABLE user_questions ADD COLUMN outcome TEXT;`,
+  // A plain conversation's pull request in each of its projects, kept as a task's are (pull_requests),
+  // which an earlier Antumi goes on reading as they were; the view reads both by whose they are.
+  `CREATE TABLE conversation_pull_requests(
+     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+     repo_path TEXT NOT NULL,
+     data TEXT NOT NULL,
+     suppressed TEXT NOT NULL DEFAULT '[]',
+     PRIMARY KEY(conversation_id, repo_path)
+   );
+   CREATE VIEW owned_pull_requests AS
+     SELECT task_id AS owner, repo_path, data, suppressed FROM pull_requests
+     UNION ALL SELECT conversation_id, repo_path, data, suppressed FROM conversation_pull_requests;`,
+  // The pull requests core watches for an owner's agent, apart from the links, which every fetch
+  // writes whole: PullRequestWatchRecord as JSON.
+  `CREATE TABLE pull_request_watches(
+     owner TEXT NOT NULL,
+     repo_path TEXT NOT NULL,
+     number INTEGER NOT NULL,
+     data TEXT NOT NULL,
+     PRIMARY KEY(owner, repo_path)
+   );`,
+  // When this home was first used (MilestoneStore), one row written once.
+  `CREATE TABLE first_use (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL);`,
+  // A team dispatch named its task by the instruction's first line, a Markdown heading's marks and
+  // all, and the task's conversation after it; a conversation could name itself the same way. A
+  // title the user chose stays. Conversations go first, while a task's old title still matches.
+  `UPDATE conversations SET title = trim(ltrim(title, '#'))
+     WHERE title GLOB '#*' AND ltrim(title, '#') GLOB ' *'
+       AND (title_locked = 0 OR title = (SELECT title FROM tasks WHERE tasks.id = conversations.task_id AND tasks.id IN (SELECT task_id FROM squad_calls)));
+   UPDATE tasks SET title = trim(ltrim(title, '#'))
+     WHERE title GLOB '#*' AND ltrim(title, '#') GLOB ' *' AND id IN (SELECT task_id FROM squad_calls);`,
+  // Added two columns for a feature taken out before any release. Its place stays, so that a home
+  // which ran it still runs the next one.
+  `SELECT 1;`
 ]
 
+
+const schema = databaseSchemaChecks(MIGRATIONS)
+const migrationDataChecks: Readonly<Record<number, { sql: string; description: string }>> = {
+  11: {
+    sql: 'SELECT 1 FROM conversations WHERE managed_workspace = 0 AND project_paths IS NOT json_array(workspace_path) LIMIT 1',
+    description: 'selected conversation projects were not backfilled'
+  }
+}
 
 const SELECT = `SELECT id, title, slug, details, status, agent, squad_id AS squadId, profile_id AS profileId,
   derived_from AS derivedFrom, abandon_reason AS abandonReason, source, source_snapshot AS sourceSnapshot, channel_source AS channelSource, images,
   awaiting_input AS awaitingInput, auto_run AS autoRun, plan, launch, attempts,
   source_investigation_conversation_id AS sourceInvestigationConversationId,
-  source_investigation_only AS sourceInvestigationOnly,
+  source_investigation_only AS sourceInvestigationOnly, plugin_id AS plugin,
   (SELECT id FROM conversations WHERE task_id = tasks.id ORDER BY created_at DESC LIMIT 1) AS conversationId,
   created_at AS createdAt, updated_at AS updatedAt FROM tasks`
 
@@ -683,7 +830,8 @@ const TaskRow = Task.omit({
   sourceInvestigationOnly: true,
   plan: true,
   launch: true,
-  attempts: true
+  attempts: true,
+  plugin: true
 }).extend({
   source: z.string().nullable(),
   sourceSnapshot: z.string().nullable(),
@@ -694,7 +842,8 @@ const TaskRow = Task.omit({
   sourceInvestigationOnly: z.number(),
   plan: z.string().nullable(),
   launch: z.string().nullable(),
-  attempts: z.string().nullable()
+  attempts: z.string().nullable(),
+  plugin: z.string().nullable()
 })
 const TaskImages = z.array(TaskImage)
 const TaskAttempts = z.array(TaskAttempt)
@@ -808,28 +957,42 @@ export class TaskStore {
     private readonly now: () => number = Date.now
   ) {
     this.db = new DatabaseSync(file)
-    this.db.exec('PRAGMA journal_mode = WAL')
-    this.db.exec('PRAGMA foreign_keys = ON')
-    this.migrate()
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL')
+      this.db.exec('PRAGMA foreign_keys = ON')
+      this.migrate()
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   private migrate(): void {
-    let version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
-    // Parallel development builds used version 50 for either auto-run or session imports.
-    if (version === 50 && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_imports'").get()) {
-      this.transaction(() => {
+    const current = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+    if (current >= MIGRATIONS.length) {
+      schema.verify(this.db, MIGRATIONS.length, current)
+      return
+    }
+    this.transaction(() => {
+      let version = current
+      // Parallel builds used version 50 for either auto-run or session imports.
+      if (version === 50 && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_imports'").get()) {
         if (!this.db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'auto_run'").get()) {
           this.db.exec(TASK_AUTO_RUN_MIGRATION)
         }
-        this.db.exec('PRAGMA user_version = 51')
-      })
-      version = 51
-    }
-    MIGRATIONS.slice(version).forEach((sql, offset) => {
-      this.transaction(() => {
+        version = 51
+      }
+      for (const sql of MIGRATIONS.slice(version)) {
         this.db.exec(sql)
-        this.db.exec(`PRAGMA user_version = ${version + offset + 1}`)
-      })
+        version++
+        schema.verifyMigration(this.db, version, current)
+        const dataCheck = migrationDataChecks[version]
+        if (dataCheck && this.db.prepare(dataCheck.sql).get()) {
+          throw new Error(`Antumi database migration ${version} (user_version=${current}): ${dataCheck.description}`)
+        }
+      }
+      schema.verify(this.db, version, current)
+      this.db.exec(`PRAGMA user_version = ${version}`)
     })
   }
 
@@ -872,8 +1035,9 @@ export class TaskStore {
         .all(ids)
         .map((row) => DependencyRow.parse(row))
     )
-    return rows.map((row) => ({
+    return rows.map(({ plugin, ...row }) => ({
       ...row,
+      ...(plugin ? { plugin } : {}),
       source: parseColumn(TaskSource, row.source, `source of task ${row.id}`),
       sourceSnapshot: parseColumn(SourceSnapshot, row.sourceSnapshot, `source snapshot of task ${row.id}`),
       channelSource: parseColumn(TaskChannelSource, row.channelSource, `channel source of task ${row.id}`),
@@ -946,12 +1110,13 @@ export class TaskStore {
     return this.many(`${SELECT} WHERE json_extract(channel_source, '$.channelId') = ? AND json_extract(channel_source, '$.tenant') = ? AND json_extract(channel_source, '$.place') = ? AND json_extract(channel_source, '$.messageId') = ?`, source.channelId, source.tenant, source.place, source.messageId)[0] ?? null
   }
 
-  create(title: string, initial: Pick<TaskPatch, 'details' | 'repos' | 'channelSource' | 'images' | 'agent' | 'squadId' | 'profileId' | 'source' | 'sourceSnapshot' | 'launch' | 'dependsOn'> = {}, link?: TaskCreationLink): Task {
+  // plugin: the plugin creating it (Task.plugin), kept for good.
+  create(title: string, initial: Pick<TaskPatch, 'details' | 'repos' | 'channelSource' | 'images' | 'agent' | 'squadId' | 'profileId' | 'source' | 'sourceSnapshot' | 'launch' | 'dependsOn'> & { plugin?: string } = {}, link?: TaskCreationLink): Task {
     const id = link?.id ?? randomUUID()
     const at = this.now()
     this.transaction(() => {
-      this.db.prepare(`INSERT INTO tasks (id, title, details, channel_source, status, created_at, updated_at, agent, squad_id, profile_id, images, source, source_snapshot, launch)
-        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, title, initial.details ?? '', initial.channelSource ? JSON.stringify(initial.channelSource) : null, at, at, initial.agent ?? null, initial.squadId ?? null, initial.profileId ?? null, JSON.stringify(initial.images ?? []), initial.source ? JSON.stringify(initial.source) : null, initial.sourceSnapshot ? JSON.stringify(initial.sourceSnapshot) : null, JSON.stringify(initial.launch ?? {}))
+      this.db.prepare(`INSERT INTO tasks (id, title, details, channel_source, status, created_at, updated_at, agent, squad_id, profile_id, images, source, source_snapshot, launch, plugin_id)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, title, initial.details ?? '', initial.channelSource ? JSON.stringify(initial.channelSource) : null, at, at, initial.agent ?? null, initial.squadId ?? null, initial.profileId ?? null, JSON.stringify(initial.images ?? []), initial.source ? JSON.stringify(initial.source) : null, initial.sourceSnapshot ? JSON.stringify(initial.sourceSnapshot) : null, JSON.stringify(initial.launch ?? {}), initial.plugin ?? null)
       for (const [position, repo] of (initial.repos ?? []).entries()) {
         this.db.prepare('INSERT INTO task_repos (task_id, position, path, worktree_path, branch, start_ref, is_reference) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(id, position, repo.path, repo.worktreePath, repo.branch, repo.startRef, repo.reference ? 1 : 0)

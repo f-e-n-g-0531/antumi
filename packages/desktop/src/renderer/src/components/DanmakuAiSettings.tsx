@@ -1,25 +1,31 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AGENT_KINDS,
+  agentDescriptor,
   agentReadiness,
   MAX_DANMAKU_HOURLY_REQUESTS,
   MIN_DANMAKU_HOURLY_REQUESTS,
   type AgentKind,
-  type DanmakuStatus
+  type ChatCatalog,
+  type DanmakuStatus,
+  type ModelProvider
 } from '@antumi/protocol'
 import { useProviderCatalog } from '../agent-models'
-import { loadDanmakuStatus, useCore, useDanmakuSupported } from '../core-store'
-import type { DanmakuPreferences, DanmakuSource } from '../danmaku-preferences'
+import { loadDanmakuStatus, useCore, useDanmakuSupported, useWindowAndCore, useHostKey } from '../core-store'
+import type { DanmakuSource } from '../danmaku-preferences'
+import { danmakuSettings, type DanmakuSettings } from '../danmaku-settings'
 import { t, useLocale } from '../i18n'
 import { detectedAgents } from '../installed-agents'
 import { agentLabel } from '../labels'
 import { dollars } from '../model-cost-format'
-import { usePreferences } from '../preferences'
+import { useHostPreferences } from '../host-preferences'
 import { tokens } from '../stat-format'
 import { ChatPicker, type PickerOption } from './ChatPicker'
 import type { DanmakuPatch } from './DanmakuSettings'
-import { AgentIcon } from './icons'
+import { ChosenComputersRows, useHostAway } from './HostAway'
+import { AgentIcon, SparkIcon } from './icons'
 import { Segmented, SettingsGroup, SettingsRow, Stepper } from './SettingsControls'
+import { ThisComputersRows } from './ThisComputersRows'
 
 function usageText(usage: DanmakuStatus['usage'] | null): string {
   if (!usage || (usage.requests === 0 && usage.failedRequests === 0)) return t('Danmaku.tokenUsageEmpty')
@@ -35,15 +41,76 @@ function usageText(usage: DanmakuStatus['usage'] | null): string {
   })
 }
 
+export function resolveDanmakuRouteDisplay(params: {
+  prefs: Pick<DanmakuSettings, 'agent' | 'providerId' | 'model'>
+  status: DanmakuStatus | null
+  selectedProvider: ModelProvider | null
+  modelCatalog: ChatCatalog | null | undefined
+}): {
+  modelOptions: PickerOption[]
+  modelPlaceholder: string
+  routeBadgeText: string | null
+  routeMissing: boolean
+} {
+  const { prefs, status, selectedProvider, modelCatalog } = params
+  const route = status?.route ?? null
+  const autoModel = route ? route.modelLabel ?? route.model : null
+  const needsModel = Boolean(!prefs.providerId && prefs.agent && agentDescriptor(prefs.agent).quickNeedsModel && status !== null && !autoModel)
+
+  const modelOptions: PickerOption[] = []
+  if (prefs.agent || selectedProvider) {
+    const seen = new Set<string>()
+    if (!needsModel) {
+      modelOptions.push({ value: '', label: t('Danmaku.routeModelAuto', { model: autoModel ?? (status === null ? '…' : t('ChatPicker.defaultModel')) }) })
+    }
+    for (const entry of modelCatalog?.models ?? []) {
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      modelOptions.push({ value: entry.id, label: entry.label || entry.id, description: entry.description ?? undefined })
+    }
+    for (const entry of selectedProvider?.models ?? []) {
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      modelOptions.push({ value: entry.id, label: entry.label ?? entry.id })
+    }
+    if (prefs.model && !seen.has(prefs.model)) modelOptions.push({ value: prefs.model, label: prefs.model })
+  }
+
+  const routeValue = prefs.providerId ? `provider:${prefs.providerId}` : prefs.agent ? `agent:${prefs.agent}` : 'auto'
+  const routeTarget = route ? route.providerName ?? agentLabel(route.agent) : null
+  const routeModel = prefs.model ? modelOptions.find((option) => option.value === prefs.model)?.label ?? prefs.model : autoModel
+  const routeNeedsModel = Boolean(route && !route.providerId && agentDescriptor(route.agent).quickNeedsModel && !routeModel)
+  const routeBadgeText = route && routeTarget
+    ? routeModel
+      ? t(routeValue === 'auto' ? 'Danmaku.routeMatchedAuto' : 'Danmaku.routeMatchedSelected', { target: routeTarget, model: routeModel })
+      : routeNeedsModel
+        ? t('Danmaku.routeNeedsModel', { target: routeTarget })
+        : t('Danmaku.routeMatchedAutoDefault', { target: routeTarget })
+    : status !== null
+      ? t('Danmaku.routeMatchedUnavailable')
+      : null
+
+  return {
+    modelOptions,
+    modelPlaceholder: needsModel ? t('SettingsPage.pickQuickModel') : modelOptions[0]?.label ?? t('ChatPicker.defaultModel'),
+    routeBadgeText,
+    routeMissing: !route || routeNeedsModel
+  }
+}
+
 // Whether a model writes lines, which one, how often it may, and what it has cost.
-export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences; patch: DanmakuPatch }) {
-  const locale = useLocale((s) => s.locale)
+export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuSettings; patch: DanmakuPatch }) {
+  const host = useHostKey()
+  const language = useLocale((s) => s.language)
   const aiSupported = useDanmakuSupported()
+  // One out of reach cannot say whether it has a model to write lines: what is picked here still shows as picked.
+  const away = useHostAway() !== null
+  const offered = aiSupported || away
   const modelProviders = useCore((s) => s.modelProviders)
   const environment = useCore((s) => s.environment)
-  const disabledAgents = usePreferences((s) => s.disabledAgents)
-  const activeConversationId = useCore((s) =>
-    s.selectedConversationId ?? (s.selectedId ? s.tasks[s.selectedId]?.conversationId ?? null : null)
+  const disabledAgents = useHostPreferences((s) => s.disabledAgents)
+  const activeConversationId = useWindowAndCore((w, s) =>
+    w.selectedConversationId ?? (w.selectedId ? s.tasks[w.selectedId]?.conversationId ?? null : null)
   )
   const [status, setStatus] = useState<DanmakuStatus | null>(null)
   const [statusBusy, setStatusBusy] = useState(false)
@@ -52,15 +119,15 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
   const refreshStatus = useCallback(async () => {
     if (!aiSupported) return
     setStatusBusy(true)
-    const current = usePreferences.getState().danmaku
-    const info = await loadDanmakuStatus({
+    const current = danmakuSettings(host)
+    const info = await loadDanmakuStatus(host, {
       ...(current.providerId ? { providerId: current.providerId } : {}),
       ...(current.agent ? { agent: current.agent } : {}),
       ...(!current.providerId && !current.agent && activeConversationId ? { conversationId: activeConversationId } : {})
     })
     if (info) setStatus(info)
     setStatusBusy(false)
-  }, [activeConversationId, aiSupported])
+  }, [activeConversationId, aiSupported, host])
 
   useEffect(() => {
     void refreshStatus()
@@ -98,28 +165,13 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
       })
     }
     return list
-  }, [disabledAgents, environment, modelProviders, prefs.agent, status, locale])
+  }, [disabledAgents, environment, modelProviders, prefs.agent, status, language])
 
   const route = status?.route ?? null
-  const autoModel = route ? route.modelLabel ?? route.model : null
-
-  const modelOptions = useMemo<PickerOption[]>(() => {
-    if (!prefs.agent && !selectedProvider) return []
-    const seen = new Set<string>()
-    const list: PickerOption[] = [{ value: '', label: t('Danmaku.routeModelAuto', { model: autoModel ?? t('ChatPicker.defaultModel') }) }]
-    for (const entry of modelCatalog?.models ?? []) {
-      if (seen.has(entry.id)) continue
-      seen.add(entry.id)
-      list.push({ value: entry.id, label: entry.label || entry.id, description: entry.description ?? undefined })
-    }
-    for (const entry of selectedProvider?.models ?? []) {
-      if (seen.has(entry.id)) continue
-      seen.add(entry.id)
-      list.push({ value: entry.id, label: entry.label ?? entry.id })
-    }
-    if (prefs.model && !seen.has(prefs.model)) list.push({ value: prefs.model, label: prefs.model })
-    return list
-  }, [autoModel, locale, modelCatalog, prefs.agent, prefs.model, selectedProvider])
+  const { modelOptions, modelPlaceholder, routeBadgeText, routeMissing } = useMemo(
+    () => resolveDanmakuRouteDisplay({ prefs: { agent: prefs.agent, providerId: prefs.providerId, model: prefs.model }, status, selectedProvider, modelCatalog }),
+    [language, modelCatalog, prefs.agent, prefs.model, prefs.providerId, selectedProvider, status]
+  )
 
   const routeValue = prefs.providerId ? `provider:${prefs.providerId}` : prefs.agent ? `agent:${prefs.agent}` : 'auto'
 
@@ -134,16 +186,6 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
     }
   }
 
-  const routeTarget = route ? route.providerName ?? agentLabel(route.agent) : null
-  const routeModel = prefs.model ? modelOptions.find((option) => option.value === prefs.model)?.label ?? prefs.model : autoModel
-  const routeBadgeText = route && routeTarget
-    ? routeModel
-      ? t(routeValue === 'auto' ? 'Danmaku.routeMatchedAuto' : 'Danmaku.routeMatchedSelected', { target: routeTarget, model: routeModel })
-      : t('Danmaku.routeMatchedAutoDefault', { target: routeTarget })
-    : status !== null
-      ? t('Danmaku.routeMatchedUnavailable')
-      : null
-
   const usage = status?.usage ?? null
   const lastModelName = usage?.lastModelLabel ?? usage?.lastModel ?? null
   const lastModelLabel = lastModelName
@@ -151,14 +193,14 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
     : null
 
   return (
-    <SettingsGroup title={t('Danmaku.aiGroup')}>
-      <SettingsRow
+    <SettingsGroup title={t('Danmaku.aiGroup')} icon={<SparkIcon />}>
+      <ThisComputersRows><SettingsRow
         label={t('Danmaku.source')}
-        description={!aiSupported ? t('Danmaku.aiUnavailable') : t('Danmaku.sourceDescription')}
+        description={!offered ? t('Danmaku.aiUnavailable') : t('Danmaku.sourceDescription')}
         control={(labelId) => (
           <Segmented<DanmakuSource>
             labelId={labelId}
-            value={aiSupported ? prefs.source : 'local'}
+            value={offered ? prefs.source : 'local'}
             options={[
               { value: 'local', label: t('Danmaku.sourceLocal') },
               { value: 'hybrid', label: t('Danmaku.sourceHybrid') },
@@ -167,17 +209,17 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
             onChange={(source) => patch({ source })}
           />
         )}
-      />
-      {aiSupported && prefs.source !== 'local' && (
+      /></ThisComputersRows>
+      {offered && prefs.source !== 'local' && (
         <>
-          <SettingsRow
+          <ChosenComputersRows quiet><SettingsRow
             label={t('Danmaku.route')}
             description={
               <>
                 <span>{t('Danmaku.routeDescription')}</span>
                 {routeBadgeText && (
                   <div>
-                    <span className="danmaku-route-resolved" data-missing={!route ? 'true' : undefined}>
+                    <span className="danmaku-route-resolved" data-missing={routeMissing ? 'true' : undefined}>
                       {route && <AgentIcon agent={route.agent} />}
                       <span className="danmaku-route-resolved-text">{routeBadgeText}</span>
                     </span>
@@ -201,7 +243,7 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
                   <ChatPicker
                     label={t('Danmaku.routeModelLabel')}
                     value={prefs.model}
-                    placeholder={modelOptions[0]?.label ?? t('ChatPicker.defaultModel')}
+                    placeholder={modelPlaceholder}
                     options={modelOptions}
                     search={modelOptions.length > 1 ? { label: t('ChatPicker.searchModels'), empty: t('ChatPicker.noMatchingModels') } : undefined}
                     placement="below"
@@ -211,10 +253,10 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
                 )}
               </span>
             )}
-          />
-          <SettingsRow
+          /></ChosenComputersRows>
+          <ThisComputersRows><SettingsRow
             label={t('Danmaku.hourlyLimit')}
-            description={t('Danmaku.hourlyLimitDescription', { used: usage?.hourRequests ?? 0, limit: prefs.hourlyAiLimit })}
+            description={away ? undefined : t('Danmaku.hourlyLimitDescription', { used: usage?.hourRequests ?? 0, limit: prefs.hourlyAiLimit })}
             control={(labelId) => (
               <Stepper
                 labelId={labelId}
@@ -226,11 +268,11 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
                 onChange={(hourlyAiLimit) => patch({ hourlyAiLimit })}
               />
             )}
-          />
+          /></ThisComputersRows>
         </>
       )}
-      {aiSupported && (
-        <SettingsRow
+      {offered && (
+        <ChosenComputersRows quiet><SettingsRow
           label={t('Danmaku.tokenUsage')}
           description={
             <>
@@ -254,7 +296,7 @@ export function DanmakuAiSettings({ prefs, patch }: { prefs: DanmakuPreferences;
               </button>
             </span>
           )}
-        />
+        /></ChosenComputersRows>
       )}
     </SettingsGroup>
   )

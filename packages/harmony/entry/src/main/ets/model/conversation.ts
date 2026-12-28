@@ -32,6 +32,14 @@ export interface Conversation {
   helper: boolean
   parentId: string | null
   delegationOpen: number
+  // Of what it handed out: how many are held up, how many of those ask it rather than the user, and
+  // how many are back for the user to accept.
+  delegationAwaiting: number
+  delegationAsksCaller: number
+  delegationReview: number
+  // The issue it starts from is on its way, or did not come.
+  fetching: boolean
+  fetchFailed: boolean
   contextUsed: number | null
   contextWindow: number | null
   // The provider its agent runs on; null on the agent's own account.
@@ -49,6 +57,32 @@ export interface Conversation {
   // The model and effort picked for the next start while no agent runs; null where none was.
   nextModel: string | null
   nextEffort: string | null
+  // The speed tier chosen for it ('default' is Standard); null for Codex's own default.
+  nextServiceTier: string | null
+  // The account chosen for it; null follows the agent's active one.
+  nextAccount: string | null
+  // When the turn under way began, for the list's timer; null when the core does not say.
+  turnStartedAt: number | null
+  // How the last turn this core saw ended ('completed', 'failed', …); null for none seen.
+  lastTurnState: string | null
+  // The saved agent it runs as (its copy of the profile's id); null for an agent called as it is.
+  profileId: string | null
+  // Reading its projects rather than developing in them, and reading only folders of reference:
+  // what decides whether it can still be its saved agent's home (model/agents.ts, isHome).
+  workspaceReadOnly: boolean
+  referencesOnly: boolean
+  // A team run's member; the run, not the user, settles its options (model/conversation-options.ts).
+  squadRunId: string | null
+  // Read-only because its brief says so rather than fenced: its mode stays the user's.
+  readOnlyByInstruction: boolean
+  // A group chat's member, which the user answers only while it waits on them.
+  discussionId: string | null
+  // A chat platform conversation the agent answers locked down: it lives on the platform alone.
+  locked: boolean
+  // The repository the computer lists it under, spelled the one way for a task's chat and others.
+  projectGroupPath: string | null
+  // The routine whose run made it, reached from the routine rather than the list.
+  routineId: string | null
 }
 
 function requestOf(value: JsonValue | undefined): ConversationRequest | null {
@@ -76,9 +110,13 @@ export function parseConversation(value: JsonValue | undefined): Conversation | 
   const doing = chat === null ? null : recordOrNull(chat['doing'])
   const lastExit = recordOrNull(record['lastExit'])
   const delegation = recordOrNull(record['delegation'])
+  const preparing = recordOrNull(record['preparing'])
   const context = recordOrNull(record['context'])
   const chatOptions = recordOrNull(record['chatOptions'])
+  const lastTurn = recordOrNull(record['lastTurn'])
   const turn = chat === null ? null : textOf(chat['turn'], 'idle')
+  const profile = recordOrNull(record['profile'])
+  const channel = recordOrNull(record['channel'])
   return {
     id: id,
     title: textOf(record['title'], ''),
@@ -89,23 +127,43 @@ export function parseConversation(value: JsonValue | undefined): Conversation | 
     turn: turn === 'running' || turn === 'awaiting' ? turn : turn === null ? null : 'idle',
     betweenTurns: chat !== null && flagOf(chat['betweenTurns']),
     doing: doing === null ? null : textOrNull(doing['title']),
-    request: chat === null ? null : requestOf(chat['request']),
+    // A question left with ask_user is there with no agent running, when there is no chat.
+    request: (chat === null ? null : requestOf(chat['request'])) ?? requestOf(record['userQuestion']),
     lastExitCode: lastExit === null ? null : numberOrNull(lastExit['code']),
     archived: numberOrNull(record['archivedAt']) !== null,
     helper: textOrNull(record['helperOf']) !== null,
     parentId: textOrNull(record['parentConversationId']),
     delegationOpen: delegation === null ? 0 : numberOf(delegation['open'], 0),
+    delegationAwaiting: delegation === null ? 0 : numberOf(delegation['awaiting'], 0),
+    delegationAsksCaller: delegation === null ? 0 : numberOf(delegation['asksCaller'], 0),
+    delegationReview: delegation === null ? 0 : numberOf(delegation['review'], 0),
+    fetching: preparing !== null && textOf(preparing['error'], '').length === 0,
+    fetchFailed: preparing !== null && textOf(preparing['error'], '').length > 0,
     contextUsed: context === null ? null : numberOrNull(context['used']),
     contextWindow: context === null ? null : numberOrNull(context['window']),
     modelProvider: textOrNull(record['modelProvider']),
-    managed: recordOrNull(record['profile']) !== null || textOrNull(record['helperOf']) !== null || textOrNull(record['squadRunId']) !== null ||
+    managed: profile !== null || textOrNull(record['helperOf']) !== null || textOrNull(record['squadRunId']) !== null ||
       textOrNull(record['parentConversationId']) !== null || textOrNull(record['discussionId']) !== null || numberOrNull(record['archivedAt']) !== null,
     starting: flagOf(record['starting']),
     providerChangePending: flagOf(record['providerChangePending']),
     taskId: textOrNull(record['taskId']),
     permissionMode: chatOptions === null ? null : textOrNull(chatOptions['permissionMode']),
     nextModel: chatOptions === null ? null : textOrNull(chatOptions['model']),
-    nextEffort: chatOptions === null ? null : textOrNull(chatOptions['effort'])
+    nextEffort: chatOptions === null ? null : textOrNull(chatOptions['effort']),
+    nextServiceTier: chatOptions === null ? null : textOrNull(chatOptions['serviceTier']),
+    nextAccount: chatOptions === null ? null : textOrNull(chatOptions['account']),
+    turnStartedAt: chat === null ? null : numberOrNull(chat['turnStartedAt']),
+    lastTurnState: lastTurn === null ? null : textOrNull(lastTurn['state']),
+    profileId: profile === null ? null : textOrNull(profile['id']),
+    workspaceReadOnly: flagOf(record['workspaceReadOnly']),
+    referencesOnly: textsOf(record['projectPaths']).length === 0 && textsOf(record['referencePaths']).length > 0,
+    squadRunId: textOrNull(record['squadRunId']),
+    readOnlyByInstruction: flagOf(record['readOnlyByInstruction']),
+    discussionId: textOrNull(record['discussionId']),
+    // As protocol's isLocked: a channel that is not opened.
+    locked: channel !== null && channel['open'] !== true,
+    projectGroupPath: textOrNull(record['projectGroupPath']),
+    routineId: textOrNull(record['routineId'])
   }
 }
 
@@ -134,6 +192,11 @@ export function parseCachedConversation(value: JsonValue | undefined): Conversat
     helper: flagOf(record['helper']),
     parentId: textOrNull(record['parentId']),
     delegationOpen: numberOf(record['delegationOpen'], 0),
+    delegationAwaiting: numberOf(record['delegationAwaiting'], 0),
+    delegationAsksCaller: numberOf(record['delegationAsksCaller'], 0),
+    delegationReview: numberOf(record['delegationReview'], 0),
+    fetching: flagOf(record['fetching']),
+    fetchFailed: flagOf(record['fetchFailed']),
     contextUsed: numberOrNull(record['contextUsed']),
     contextWindow: numberOrNull(record['contextWindow']),
     modelProvider: textOrNull(record['modelProvider']),
@@ -143,7 +206,20 @@ export function parseCachedConversation(value: JsonValue | undefined): Conversat
     taskId: textOrNull(record['taskId']),
     permissionMode: textOrNull(record['permissionMode']),
     nextModel: textOrNull(record['nextModel']),
-    nextEffort: textOrNull(record['nextEffort'])
+    nextEffort: textOrNull(record['nextEffort']),
+    nextServiceTier: textOrNull(record['nextServiceTier']),
+    nextAccount: textOrNull(record['nextAccount']),
+    turnStartedAt: numberOrNull(record['turnStartedAt']),
+    lastTurnState: textOrNull(record['lastTurnState']),
+    profileId: textOrNull(record['profileId']),
+    workspaceReadOnly: flagOf(record['workspaceReadOnly']),
+    referencesOnly: flagOf(record['referencesOnly']),
+    squadRunId: textOrNull(record['squadRunId']),
+    readOnlyByInstruction: flagOf(record['readOnlyByInstruction']),
+    discussionId: textOrNull(record['discussionId']),
+    locked: flagOf(record['locked']),
+    projectGroupPath: textOrNull(record['projectGroupPath']),
+    routineId: textOrNull(record['routineId'])
   }
 }
 
@@ -153,7 +229,7 @@ export function conversationWaiting(conversation: Conversation): boolean {
 }
 
 export function conversationAsking(conversation: Conversation): boolean {
-  return conversation.sessionId !== null && conversation.turn === 'idle' && conversation.request !== null && conversation.request.async
+  return (conversation.turn === null || (conversation.sessionId !== null && conversation.turn === 'idle')) && conversation.request !== null && conversation.request.async
 }
 
 export function conversationWorking(conversation: Conversation): boolean {
@@ -184,7 +260,9 @@ const AGENT_NAMES: Record<string, string> = {
   mcode: 'MiniMax Code',
   qoder: 'Qoder（国际版）',
   qodercn: 'Qoder CN（国内版）',
-  kiro: 'Kiro CLI'
+  kiro: 'Kiro CLI',
+  openclaw: 'OpenClaw',
+  penguin: 'PenguinHarness'
 }
 
 // An agent a newer core added shows by its id.
@@ -223,23 +301,6 @@ export function ago(at: number, now: number): string {
   if (minutes < 60) return say('minutes_ago', minutes)
   if (minutes < 24 * 60) return say('hours_ago', Math.floor(minutes / 60))
   return say('days_ago', Math.floor(minutes / 1440))
-}
-
-// What the list shows, from what the computer sent: no helpers, nothing archived, and a delegated
-// member only while it waits on the user.
-export function listed(conversation: Conversation): boolean {
-  if (conversation.helper || conversation.archived) return false
-  return conversation.parentId === null || conversationWaiting(conversation) || conversationAsking(conversation)
-}
-
-// What the app's icon counts: the list's first section, those waiting on the user; the computer's
-// pushes count the same (protocol's waitingCount) while the app is closed.
-export function waitingCount(conversations: Iterable<Conversation>): number {
-  let count = 0
-  for (const conversation of conversations) {
-    if (listed(conversation) && (conversationWaiting(conversation) || conversationAsking(conversation))) count += 1
-  }
-  return count
 }
 
 // Whether a conversation's agent is the user's to change, as on the computer: saved agents, group

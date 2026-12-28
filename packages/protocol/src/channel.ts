@@ -17,6 +17,15 @@ const PlatformId = z.string().trim().min(1).max(200)
 
 export const CHANNEL_DEFAULTS = { dailyPerUser: 20, dailyTotal: 200, maxConcurrent: 2, turnTimeoutSec: 300 } as const
 
+// The least and the most each of a channel's limits takes. The form says so too when one is refused,
+// from these rather than numbers of its own.
+export const CHANNEL_LIMITS = {
+  dailyPerUser: { min: 1, max: 500 },
+  dailyTotal: { min: 1, max: 10_000 },
+  maxConcurrent: { min: 1, max: 5 },
+  turnTimeoutSec: { min: 30, max: 1800 }
+} as const
+
 // Its tasks on the platform's cards (docs/CHANNEL-LOOP.md): start, whether the owner may start one
 // there, as the task is set to run in Antumi (false: in Antumi only); review, who may accept it or
 // send it back there (null: accepted in Antumi only). Running it as the owner always takes the owner's click.
@@ -38,6 +47,9 @@ export const MAX_CHANNEL_ANSWER_CHARS = 12_000
 // A day: the longest an open conversation's question may be given, short of no limit.
 export const MAX_OPEN_TURN_TIMEOUT_SEC = 86_400
 
+// One of a channel's limits: a whole number from the least it takes to the most.
+const limit = (field: keyof typeof CHANNEL_LIMITS) => z.number().int().min(CHANNEL_LIMITS[field].min).max(CHANNEL_LIMITS[field].max).default(CHANNEL_DEFAULTS[field])
+
 // What the user sets. Who may ask is closed until named: no user, no place.
 export const ChannelFields = z.object({
   profileId: z.string().uuid(),
@@ -58,7 +70,8 @@ export const ChannelFields = z.object({
   // A task collected here is followed back in the thread it came from: started, handed in, done.
   // Absent is off, so a channel saved before this keeps posting what it did.
   reportTasks: z.boolean().optional(),
-  // The owner on the platform: whose click on a card counts as the owner's (and their stand-ins').
+  // Others whose click on a card counts as the owner's, such as their stand-ins: about cards alone,
+  // never whose words are the owner's (Channel.owner is). Typed in by hand.
   ownerUsers: z.array(PlatformId).max(20).optional(),
   // Absent or null: no cards, progress as plain posts.
   taskCards: TaskCards.nullable().optional(),
@@ -70,18 +83,23 @@ export const ChannelFields = z.object({
   // In a thread the bot answered and only the asker has spoken in, the asker goes on without
   // mentioning it. Needs the platform to deliver every group message. Absent: off.
   followUps: z.boolean().optional(),
-  dailyPerUser: z.number().int().min(1).max(500).default(CHANNEL_DEFAULTS.dailyPerUser),
-  dailyTotal: z.number().int().min(1).max(10_000).default(CHANNEL_DEFAULTS.dailyTotal),
-  maxConcurrent: z.number().int().min(1).max(5).default(CHANNEL_DEFAULTS.maxConcurrent),
-  turnTimeoutSec: z.number().int().min(30).max(1800).default(CHANNEL_DEFAULTS.turnTimeoutSec),
+  dailyPerUser: limit('dailyPerUser'),
+  dailyTotal: limit('dailyTotal'),
+  maxConcurrent: limit('maxConcurrent'),
+  turnTimeoutSec: limit('turnTimeoutSec'),
   // Whether the conversations it opens run open (ConversationChannel.open): as its agent's own do,
   // in the agent's mode, rather than locked down. The user's to choose for each connection (some are
   // for themselves alone). Left out, a save keeps what is stored, as a client from before leaves it;
   // a new one left out is locked. Core always says it.
   open: z.boolean().optional(),
+  // The same choice for the owner alone, once paired (Channel.owner); open is then everyone else's.
+  // Absent: as open says, which is how a connection from before it goes on.
+  ownerOpen: z.boolean().optional(),
   // How long a question in a conversation opened there may run: working takes longer
   // than answering. Absent or null: turnTimeoutSec; 0: no limit. Never read for a locked one.
-  openTurnTimeoutSec: z.union([z.literal(0), z.number().int().min(30).max(MAX_OPEN_TURN_TIMEOUT_SEC)]).nullable().optional()
+  openTurnTimeoutSec: z.union([z.literal(0), z.number().int().min(30).max(MAX_OPEN_TURN_TIMEOUT_SEC)]).nullable().optional(),
+  // Feishu/Lark reply cards show duration, tool steps and usage only when this is on. Absent: off.
+  showExecutionStats: z.boolean().optional()
 })
 export type ChannelFields = z.infer<typeof ChannelFields>
 
@@ -97,6 +115,15 @@ export function channelTurnTimeoutSec(channel: Pick<ChannelFields, 'turnTimeoutS
 export const ChannelCredentialKey = z.enum(['appToken', 'botToken', 'appId', 'appSecret', 'botId', 'secret'])
 export type ChannelCredentialKey = z.infer<typeof ChannelCredentialKey>
 
+// The owner's account on the platform, known by the code they sent the bot (channels.pairOwner),
+// never by an ID typed in.
+export const ChannelOwner = z.object({ user: z.string(), pairedAt: z.number() })
+export type ChannelOwner = z.infer<typeof ChannelOwner>
+
+// What the owner sends the bot in a direct chat to be known there, and how long it counts.
+export const ChannelPairing = z.object({ code: z.string(), expiresInMs: z.number() })
+export type ChannelPairing = z.infer<typeof ChannelPairing>
+
 // As clients see one: which credentials are stored, never their values.
 export const Channel = ChannelFields.extend({
   id: z.string().uuid(),
@@ -105,6 +132,8 @@ export const Channel = ChannelFields.extend({
   tenant: z.string().nullable(),
   tenantName: z.string().nullable(),
   botUserId: z.string().nullable(),
+  // Null until paired. Older cores leave it out.
+  owner: ChannelOwner.nullable().optional(),
   state: ChannelState,
   error: z.string().nullable(),
   createdAt: z.number(),
@@ -171,9 +200,11 @@ export type ChannelToolSpec = z.infer<typeof ChannelToolSpec>
 export type ChannelToolCall = z.infer<typeof ChannelToolCall>
 
 // On a conversation opened for a platform's asker: where its answers go and whom they are for.
-// open: set by core when the conversation is opened, from its channel's open at that moment, and
-// never changed after. Absent, it is locked down and only core speaks in it.
-export const ConversationChannel = z.object({ channelId: z.string().uuid(), platform: ChannelPlatform, asker: z.string(), place: z.string(), open: z.boolean().optional() })
+// open: set by core when the conversation is opened, from what its channel sets for that asker at
+// that moment, and never changed after: once that differs, the asker's next question opens another.
+// Absent, it is locked down and only core speaks in it. owner: the asker was the paired owner then.
+// thread: the message its thread hangs from, in a group chat.
+export const ConversationChannel = z.object({ channelId: z.string().uuid(), platform: ChannelPlatform, asker: z.string(), place: z.string(), thread: z.string().optional(), open: z.boolean().optional(), owner: z.boolean().optional() })
 export type ConversationChannel = z.infer<typeof ConversationChannel>
 
 // Whether a conversation runs locked down for a platform's asker: no tools but core's, nothing of

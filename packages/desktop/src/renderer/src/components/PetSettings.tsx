@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from 'react'
 import { comparePetVersions, RpcError, type PetMetadata } from '@antumi/protocol'
 import type { PetMode } from '../../../shared/desktop-pet'
 import { canShowDesktopPet, resetDesktopPetPosition } from '../desktop-bridge'
-import { getLocale, t, useLocale } from '../i18n'
+import { contentText, t, useLocale } from '../i18n'
 import {
   BUILTIN_PET,
   cancelPet,
@@ -17,6 +17,8 @@ import {
   usePetLibraryStore
 } from '../pet-library'
 import { playPetSound } from '../pet-sound'
+import { pluginOwnerName } from '../plugin-owner-name'
+import { useCore, useHostKey } from '../core-store'
 import { DEFAULT_PREFERENCES, setPreference, usePreferences } from '../preferences'
 import { PetCommunityBrowser } from './PetCommunityBrowser'
 import { PetCreationGuide } from './PetCreationGuide'
@@ -26,13 +28,14 @@ import { InstalledPetThumb } from './PetThumbnail'
 import { Resettable, Segmented, SettingsGroup, SettingsRow, Toggle } from './SettingsControls'
 import { BellIcon, BoltIcon, MonitorIcon, SlidersIcon, SparkIcon } from './icons'
 import './pet-settings.css'
+import type { HostKey } from '../../../shared/backend-location'
 
 type PetCenterTab = 'official' | 'mine' | 'community'
 
-export function petName(id: string): string {
-  const state = usePetLibraryStore.getState().state
+export function petName(host: HostKey, id: string): string {
+  const state = usePetLibraryStore.of(host).getState().state
   const entry = id === 'clay' ? BUILTIN_PET.manifest : state.catalog.find((p) => p.id === id) ?? state.installed.find((p) => p.id === id)
-  return entry?.name[getLocale() === 'zh-CN' ? 'zh' : 'en'] ?? id
+  return (entry && contentText(entry.name)) ?? id
 }
 
 function builtinEntry(): PetMetadata {
@@ -52,15 +55,18 @@ export function nextPreviewAfterRemove(preview: PetPreviewTarget | null, removed
 }
 
 export function PetStylePicker({ labelId }: { labelId: string }) {
-  const selected = usePreferences((s) => s.petStyle), locale = useLocale((s) => s.locale)
+  const host = useHostKey()
+  const selected = usePreferences((s) => s.petStyle)
+  useLocale((s) => s.language)
   const { state, ready, supported, ecosystemSupported } = usePetLibrary()
+  const plugins = useCore((s) => s.plugins)
   const [tab, setTab] = useState<PetCenterTab>('official')
   const [problem, setProblem] = useState<string | null>(null)
   const [preview, setPreview] = useState<PetPreviewTarget | null>(null)
   const [modalBusy, setModalBusy] = useState(false)
   const [modalError, setModalError] = useState<{ target: PetPreviewTarget; message: string } | null>(null)
 
-  useEffect(() => { if (supported) void refreshPets().catch(() => {}) }, [supported])
+  useEffect(() => { if (supported) void refreshPets(host).catch(() => {}) }, [supported, host])
 
   const builtin = builtinEntry()
   const officialEntries: PetMetadata[] = [
@@ -75,7 +81,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
   const choose = async (id: string, update = false) => {
     const request = nextPetSelectionIntent(); setProblem(null)
     try {
-      if (id !== 'clay' && (update || !state.installed.some((p) => p.id === id))) await installPet(id)
+      if (id !== 'clay' && (update || !state.installed.some((p) => p.id === id))) await installPet(host, id)
       if (isLatestPetSelectionIntent(request)) setPreference('petStyle', id)
     } catch (error) {
       if (error instanceof RpcError && error.reason === 'pet-cancelled') return
@@ -93,12 +99,12 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
       setProblem(null)
     }
     try {
-      await removePet(id)
+      await removePet(host, id)
       if (usePreferences.getState().petStyle === id) setPreference('petStyle', 'clay')
       setPreview((current) => nextPreviewAfterRemove(current, id))
     } catch {
       const message = t('Pet.removeFailed')
-      const installed = usePetLibraryStore.getState().state.installed.some((pet) => pet.id === id)
+      const installed = usePetLibraryStore.of(host).getState().state.installed.some((pet) => pet.id === id)
       // Core publishes the new list before cleaning up the files, which can still fail.
       if (target && (target.kind !== 'installed' || installed)) setModalError({ target, message })
       else setProblem(message)
@@ -113,10 +119,10 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
     setModalBusy(true); setModalError(null)
     try {
       if (preview.kind === 'community') {
-        const result = await installCommunityPet(preview.entry.slug, preview.entry, 'rename')
+        const result = await installCommunityPet(host, preview.entry.slug, preview.entry, 'rename')
         if (isLatestPetSelectionIntent(request)) setPreference('petStyle', result.pet.id)
       } else {
-        await installPet(preview.entry.id)
+        await installPet(host, preview.entry.id)
         if (isLatestPetSelectionIntent(request)) setPreference('petStyle', preview.entry.id)
       }
     } catch (error) {
@@ -135,11 +141,12 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
     const download = state.downloads.find((d) => d.id === entry.id)
     const catalog = state.catalog.find((p) => p.id === entry.id)
     const installedVersion = installedRecord?.version
-    const update = Boolean(catalog && installedVersion && comparePetVersions(catalog.version, installedVersion) > 0)
+    const update = Boolean(catalog && !installedRecord?.plugin && installedVersion && comparePetVersions(catalog.version, installedVersion) > 0)
     const active = selected === entry.id
     const format = installedRecord?.format ?? entry.format ?? 'antumi'
     const spriteVersion = installedRecord?.spriteVersion ?? entry.spriteVersion
-    const source = isBuiltin ? 'builtin' : (installedRecord?.source ?? entry.source ?? 'official')
+    const source = isBuiltin ? 'builtin' : installedRecord?.plugin ? 'plugin' : (installedRecord?.source ?? entry.source ?? 'official')
+    const owner = installedRecord?.plugin ? pluginOwnerName(plugins, installedRecord.plugin.id) : null
     const author = installedRecord?.author ?? entry.author
     const percent = download ? Math.floor(download.received / Math.max(1, download.total) * 100) : 0
 
@@ -155,7 +162,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
         >
           <InstalledPetThumb entry={installedRecord ?? entry} catalog={catalog} size={88} />
           <span className="pet-style-name">
-            <span className="pet-card-title-text">{entry.name[locale === 'zh-CN' ? 'zh' : 'en']}</span>
+            <span className="pet-card-title-text">{contentText(entry.name)}</span>
             <span className="pet-style-check" aria-hidden="true">{active ? '✓' : ''}</span>
           </span>
           <div className="pet-badge-row">
@@ -164,14 +171,14 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
             {active && <span className="pet-badge pet-badge-active">{t('Pet.inUse')}</span>}
             {update && <span className="pet-badge pet-badge-update">{t('Pet.updateAvailable')}</span>}
           </div>
-          <span className="pet-style-description pet-card-clamp">{entry.description[locale === 'zh-CN' ? 'zh' : 'en']}</span>
+          <span className="pet-style-description pet-card-clamp">{contentText(entry.description)}</span>
           <span className="pet-style-status">
             {isBuiltin
               ? t('Pet.builtin')
               : download
                 ? t('Pet.downloading', { percent })
                 : installed
-                  ? (author ? `${t('Pet.authorBy', { author })} · v${installedRecord?.version ?? entry.version}` : `${t('Pet.installed')} · v${installedRecord?.version ?? entry.version}`)
+                  ? (owner !== null ? t('Pet.fromPlugin', { name: owner }) : author ? `${t('Pet.authorBy', { author })} · v${installedRecord?.version ?? entry.version}` : `${t('Pet.installed')} · v${installedRecord?.version ?? entry.version}`)
                   : t('Pet.downloadAndUse', { size: Math.ceil((catalog?.size ?? 0) / 1024) })}
           </span>
         </button>
@@ -182,7 +189,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
             <button
               type="button"
               className="button ghost"
-              onClick={() => { nextPetSelectionIntent(); void cancelPet(entry.id).catch(() => setProblem(t('Pet.downloadFailed'))) }}
+              onClick={() => { nextPetSelectionIntent(); void cancelPet(host, entry.id).catch(() => setProblem(t('Pet.downloadFailed'))) }}
             >
               {t('Pet.cancelDownload')}
             </button>
@@ -210,7 +217,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
                 {t('Pet.updateAndUse')}
               </button>
             )}
-            {!isBuiltin && installed && (
+            {!isBuiltin && installed && owner === null && (
               <button type="button" className="button ghost" onClick={() => void remove(entry.id)}>
                 {t('Pet.remove')}
               </button>
@@ -237,12 +244,12 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
 
   return (
     <div className="pet-center">
-      <div className="pet-center-tabs" role="tablist" aria-labelledby={labelId}>
+      <div className="segmented pet-center-tabs" role="tablist" aria-labelledby={labelId}>
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'official'}
-          className={`pet-center-tab${tab === 'official' ? ' active' : ''}`}
+          className="pet-center-tab"
           onClick={() => setTab('official')}
         >
           {t('Pet.tabOfficial')}
@@ -252,7 +259,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
           type="button"
           role="tab"
           aria-selected={tab === 'mine'}
-          className={`pet-center-tab${tab === 'mine' ? ' active' : ''}`}
+          className="pet-center-tab"
           onClick={() => setTab('mine')}
         >
           {t('Pet.tabMine')}
@@ -262,7 +269,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
           type="button"
           role="tab"
           aria-selected={tab === 'community'}
-          className={`pet-center-tab${tab === 'community' ? ' active' : ''}`}
+          className="pet-center-tab"
           onClick={() => setTab('community')}
         >
           {t('Pet.tabCommunity')}
@@ -317,7 +324,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
             setPreview(null)
           }}
           onInstall={() => void handleModalInstall()}
-          onCancelDownload={(id) => { nextPetSelectionIntent(); void cancelPet(id).catch(() => {}) }}
+          onCancelDownload={(id) => { nextPetSelectionIntent(); void cancelPet(host, id).catch(() => {}) }}
           onRemove={(id) => void remove(id, preview)}
         />
       )}
@@ -326,7 +333,7 @@ export function PetStylePicker({ labelId }: { labelId: string }) {
 }
 
 export function PetSettings() {
-  useLocale((s) => s.locale)
+  useLocale((s) => s.language)
   const mode = usePreferences((s) => s.petMode)
   const size = usePreferences((s) => s.petSize)
   const opacity = usePreferences((s) => s.petOpacity)
@@ -387,7 +394,6 @@ export function PetSettings() {
             />
             <SettingsRow
               label={t('Pet.rememberPosition')}
-              description={t('Pet.rememberPositionDescription')}
               control={(labelId) => (
                 <Toggle labelId={labelId} checked={rememberPosition} onChange={(value) => setPreference('petRememberPosition', value)} />
               )}
@@ -419,7 +425,6 @@ export function PetSettings() {
       <SettingsGroup>
         <SettingsRow
           label={t('Pet.size')}
-          description={t('Pet.sizeDescription')}
           control={(labelId) => (
             <Resettable
               changed={size !== DEFAULT_PREFERENCES.petSize}
@@ -435,7 +440,6 @@ export function PetSettings() {
         />
         <SettingsRow
           label={t('Pet.opacity')}
-          description={t('Pet.opacityDescription')}
           control={(labelId) => (
             <Resettable
               changed={opacity !== DEFAULT_PREFERENCES.petOpacity}

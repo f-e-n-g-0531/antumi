@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Task, type ManagedWorktree } from '@antumi/protocol'
-import { formatBytes, groupWorktrees, worktreeRows, worktreeState, worktreeSummary } from './worktree-groups'
+import { externalPicked, formatBytes, groupWorktrees, pickedAtFirst, worktreeRows, worktreeState, worktreeSummary } from './worktree-groups'
 
 const worktree = (name: string, overrides: Partial<ManagedWorktree> = {}): ManagedWorktree => ({
   path: `/antumi/worktrees/${name}/app`, repo: '/code/app', branch: `antumi/${name}`, taskId: null, planning: false,
@@ -31,17 +31,28 @@ describe('worktree groups', () => {
 
   it('sums what is known, counting a deleted task\'s clean worktree as one to clean', () => {
     expect(worktreeSummary(rows)).toEqual({ count: 6, bytes: 3072, counting: true, cleanable: 3 })
-    expect([900, 5 * 1024 ** 2, 3.24 * 1024 ** 3].map(formatBytes)).toEqual(['1 KB', '5 MB', '3.2 GB'])
+    expect([-1, 0, 900, 5 * 1024 ** 2, 3.24 * 1024 ** 3].map(formatBytes)).toEqual(['0 KB', '0 KB', '1 KB', '5 MB', '3.2 GB'])
+  })
+
+  it('puts the actual cleanup blocker before other warnings', () => {
+    const blocked = worktreeRows([worktree('review', { taskId: 'review', changes: 3 })], tasks)
+    expect(blocked.map(worktreeState)).toEqual([{ text: '任务还没完成或取消 · 3 个文件没提交', warn: true }])
+    const dirty = worktreeRows([worktree('dirty', { taskId: 'dirty', changes: 3 })], tasks)
+    expect(dirty.map(worktreeState)).toEqual([{ text: '3 个文件没提交', warn: true }])
   })
 
   it('says why a worktree is kept, or how its commits stand', () => {
-    expect(worktreeState({ worktree: worktree('x', { changes: 3 }) })).toEqual({ text: '3 个文件没提交', warn: true })
-    expect(worktreeState({ worktree: worktree('x', { alone: true }) }).text).toBe('有只在这里的提交')
-    expect(worktreeState({ worktree: worktree('x', { inUse: true }) })).toEqual({ text: 'Agent 还开着', warn: true })
-    expect(worktreeState({ worktree: worktree('x', { changes: null, repo: null }) }).text).toBe('找不到它所属的仓库')
-    expect(worktreeState({ worktree: worktree('x', { unmerged: { count: 2, into: 'origin/main' } }) })).toEqual({ text: '2 个提交还没合进 origin/main', warn: false })
-    expect(worktreeState({ worktree: worktree('x', { unmerged: { count: 0, into: 'origin/main' } }) }).text).toBe('已合进 origin/main')
-    expect(worktreeState({ worktree: worktree('x', { planning: true, branch: null }) }).text).toBe('规划用的只读副本')
+    const state = (worktree: ManagedWorktree) => worktreeState({ worktree, blocker: null })
+    const unmerged = { count: 2, into: 'origin/main', matchingCommit: '123456789abcdef' }
+    expect(state(worktree('x', { unmerged }))).toEqual({ text: '内容与 origin/main 的 12345678 一致', warn: false })
+    expect(state(worktree('x', { unmerged, changes: 1 })).warn).toBe(true)
+    expect(state(worktree('x', { changes: 3 }))).toEqual({ text: '3 个文件没提交', warn: true })
+    expect(state(worktree('x', { alone: true })).text).toBe('有只在这里的提交')
+    expect(state(worktree('x', { inUse: true }))).toEqual({ text: 'Agent 还开着', warn: true })
+    expect(state(worktree('x', { changes: null, repo: null })).text).toBe('找不到它所属的仓库')
+    expect(state(worktree('x', { unmerged: { count: 2, into: 'origin/main' } }))).toEqual({ text: '2 个提交不在 origin/main 的历史中', warn: false })
+    expect(state(worktree('x', { unmerged: { count: 0, into: 'origin/main' } })).text).toBe('已合进 origin/main')
+    expect(state(worktree('x', { planning: true, branch: null })).text).toBe('规划用的只读副本')
   })
 
   it('keeps a conversation\'s worktree among the active ones while the conversation is there', () => {
@@ -60,5 +71,23 @@ describe('worktree groups', () => {
       ['cleanable', ['antumi/done']],
       ['attention', ['antumi/dirty']]
     ])
+  })
+
+  it('keeps what Antumi did not lay out in groups by place, never picked until the user does', () => {
+    const now = 100 * 24 * 60 * 60 * 1000
+    const outside = worktreeRows([
+      worktree('done', { taskId: 'done' }),
+      worktree('temp', { place: 'temp', touchedAt: now - 1000 }),
+      worktree('agent', { place: 'agent', locked: true }),
+      worktree('beside', { place: 'elsewhere' })
+    ], tasks)
+    expect(groupWorktrees(outside).map((group) => [group.id, group.rows.length])).toEqual([['cleanable', 1], ['elsewhere', 1], ['agent', 1], ['temp', 1]])
+    expect(outside.filter(pickedAtFirst).map((row) => row.worktree.branch)).toEqual(['antumi/done'])
+    expect(externalPicked(outside.filter((row) => row.blocker === null), now)).toEqual({ count: 2, recent: 1 })
+  })
+
+  it('says a worktree with others inside is kept for them', () => {
+    const [outer] = worktreeRows([worktree('outer', { nested: 2 })], {})
+    expect(outer && worktreeState(outer)).toEqual({ text: '里面还有 2 个 worktree', warn: true })
   })
 })

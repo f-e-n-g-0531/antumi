@@ -1,11 +1,12 @@
 import { localized, t, tr } from '../i18n'
 import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { ALLOW_SITE_ALWAYS, isHostApproval, isTerminalRunTool, terminalToolKind, type ChatDecision, type ChatItem, type ChatPermissionMode, type ChatQuestion } from '@antumi/protocol'
+import { ALLOW_SITE_ALWAYS, isHostApproval, isTerminalRunTool, terminalToolKind, type ChatDecision, type ChatItem, type ChatPermissionMode, type ChatQuestion, type Conversation } from '@antumi/protocol'
+import { useMemberModeHint } from '../agent-call-mode'
 import { antumiToolPresentation, antumiToolTitle, type SavedAgents } from '../antumi-tool-presentation'
 import { choiceAction, choiceText, chosenText, isPlainDeny } from '../approval-choice-text'
 import { extractApprovalDocument, type ApprovalDocument } from '../approval-document'
 import { questionAnswers } from '../chat-state'
-import { perform, useCore } from '../core-store'
+import { useCore, usePerform } from '../core-store'
 import { commandKeyword, isCommandTool, toolLabel } from '../chat-tools'
 import { ChatPaths } from './ChatToolCard'
 import { DiffLines } from './DiffLines'
@@ -58,9 +59,10 @@ const RESOLUTION_TEXT: Record<NonNullable<ApprovalItem['resolution']>, string> =
 }))
 
 export function useResponder(conversationId: string, requestId: string) {
+  const perform = usePerform()
   const [busy, setBusy] = useState(false)
   // Whether the answer went through.
-  const respond = async (decision: ChatDecision, extra: { choice?: string; mode?: ChatPermissionMode; message?: string; answers?: Record<string, string[]> } = {}): Promise<boolean> => {
+  const respond = async (decision: ChatDecision, extra: { choice?: string; mode?: ChatPermissionMode; message?: string; answers?: Record<string, string[]>; shownInFull?: boolean } = {}): Promise<boolean> => {
     if (busy) return false
     setBusy(true)
     const done = await perform((rpc) => rpc.call('conversations.respond', { id: conversationId, requestId, decision, ...extra }))
@@ -86,7 +88,7 @@ export function ChatRequestLine({ item, tool }: { item: RequestItem; tool?: Tool
   const what = <>{toolLabel(antumi?.name ?? item.tool)}{subject && <> <span className="mono">{subject}</span></>}</>
   return item.resolution === null
     ? <div className="chat-request-line" data-waiting>{tr('ChatRequestCards.approvalNeededRespondBelow', { what: what })}</div>
-    : <div className="chat-request-line">{what} · {isHostApproval(item) ? (item.chosen === ALLOW_SITE_ALWAYS ? t('ChatRequestCards.allowedSiteAlways') : RESOLUTION_TEXT[item.resolution]) : chosenText(item) ?? RESOLUTION_TEXT[item.resolution]}</div>
+    : <div className="chat-request-line">{what} · {isHostApproval(item) ? (item.chosen === ALLOW_SITE_ALWAYS ? t('ChatRequestCards.allowedSiteAlways') : RESOLUTION_TEXT[item.resolution]) : item.resolution === 'denied' && item.refusedBy ? t('ChatRequestCards.pluginRefused', { name: item.refusedBy.name, reason: item.refusedBy.text }) : chosenText(item) ?? RESOLUTION_TEXT[item.resolution]}</div>
 }
 
 // A command in full, in a block of its own: three lines of it until opened, since one that chains
@@ -160,7 +162,8 @@ function approvalOptions(item: ApprovalItem): ApprovalOption[] {
   }))
 }
 
-export function ChatApprovalCard({ conversationId, item, tool, singleApproval = false, autoFocus = true }: { conversationId: string; item: ApprovalItem; tool: ToolItem | undefined; singleApproval?: boolean; autoFocus?: boolean }) {
+// conversation: the one it waits in, which says whether it is a delegated member's.
+export function ChatApprovalCard({ conversationId, item, tool, singleApproval = false, autoFocus = true, conversation }: { conversationId: string; item: ApprovalItem; tool: ToolItem | undefined; singleApproval?: boolean; autoFocus?: boolean; conversation?: Conversation }) {
   const { busy, respond } = useResponder(conversationId, item.requestId)
   const [reason, setReason] = useState('')
   const options = approvalOptions(item).filter((option) => !singleApproval || (option.decision !== 'allowForSession' && !item.choices?.find((choice) => choice.id === option.choice)?.grants.some((grant) => grant.behavior === 'allow')))
@@ -168,6 +171,7 @@ export function ChatApprovalCard({ conversationId, item, tool, singleApproval = 
   const current = options.find((option) => option.key === picked) ?? options[0]
   // Nothing here remembers anything, so the same kind of call will ask again.
   const remembersNothing = item.choices !== undefined && !item.choices.some((choice) => choice.grants.length > 0)
+  const memberHint = useMemberModeHint(conversation)
   const reasonInput = useRef<HTMLInputElement>(null)
   const card = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -237,6 +241,7 @@ export function ChatApprovalCard({ conversationId, item, tool, singleApproval = 
       {detail && terminal === null && <p className="chat-request-detail muted">{what}</p>}
       {host && item.detail && <p className="chat-request-detail mono muted">{item.detail}</p>}
       {item.reason && <p className="chat-request-detail muted">{tr('ChatRequestCards.whyAgentIsAsking', { value1: item.reason })}</p>}
+      {item.notes?.map((note) => <p key={note.plugin} className="chat-request-detail">{t('ChatRequestCards.pluginNote', { name: note.name, text: note.text })}</p>)}
       {terminal !== null ? (
         <>
           <CommandBlock command={terminal} />
@@ -282,7 +287,7 @@ export function ChatApprovalCard({ conversationId, item, tool, singleApproval = 
           </div>
         ))}
       </div>
-      {!singleApproval && remembersNothing && <p className="chat-request-detail muted">{t('ChatRequestCards.noRuleCanBeSavedForThisRequest')}</p>}
+      {!singleApproval && remembersNothing && <p className="chat-request-detail muted">{memberHint ?? t('ChatRequestCards.noRuleCanBeSavedForThisRequest')}</p>}
       <div className="chat-approve-footer">
         <span className="chat-approve-hint">{t('ChatRequestCards.numberKeysToSelectEnterToSubmit')}</span>
         <button type="button" className="button primary" disabled={busy || !current} onClick={submit}>
@@ -317,7 +322,7 @@ function OptionLabel({ label }: { label: string }) {
 // A question waiting in the dock, one at a time behind a tab per question: each option a row with
 // its number, which becomes a check when picked, and a last row to type an answer of one's own.
 // Picking one of a single choice moves on; the number keys pick, Enter goes on from what is typed.
-export function ChatQuestionCard({ conversationId, item, escapeToSkip = true, autoFocus = true }: { conversationId: string; item: QuestionItem; escapeToSkip?: boolean; autoFocus?: boolean }) {
+export function ChatQuestionCard({ conversationId, item, resultHeld, escapeToSkip = true, autoFocus = true }: { conversationId: string; item: QuestionItem; resultHeld?: boolean; escapeToSkip?: boolean; autoFocus?: boolean }) {
   const { busy, respond } = useResponder(conversationId, item.requestId)
   const { questions } = item
   const [index, setIndex] = useState(0)
@@ -456,7 +461,7 @@ export function ChatQuestionCard({ conversationId, item, escapeToSkip = true, au
           </>}
         </div>
         <span className="chat-dock-spacer" />
-        {item.async && <span className="chat-ask-async muted">{t('ChatRequestCards.agentHasNotPausedYourAnswerWillBe')}</span>}
+        {item.async && <span className="chat-ask-async muted">{resultHeld ? t('SquadWorkPanel.resultHeld') : t('ChatRequestCards.agentHasNotPausedYourAnswerWillBe')}</span>}
         {questions.length > 1 && !free && <span className="chat-ask-count muted">{index + 1}/{questions.length}</span>}
       </div>
       {mode === 'note' && (
@@ -483,6 +488,7 @@ export function ChatQuestionCard({ conversationId, item, escapeToSkip = true, au
           onChange={(event) => setReply(event.target.value)}
         />
       )}
+      {!free && item.context && <p className="chat-ask-context muted">{item.context}</p>}
       {!free && <div className="chat-ask-question" id={`${item.requestId}-question`}>
         {question.question}
         {question.multiSelect && <span className="chat-ask-hint muted">{t('ChatRequestCards.selectMultiple')}</span>}
@@ -559,6 +565,12 @@ export function ChatQuestionCard({ conversationId, item, escapeToSkip = true, au
   )
 }
 
+const CLOSED_TEXT = {
+  dismissed: 'ChatRequestCards.questionDismissed',
+  superseded: 'ChatRequestCards.questionReplaced',
+  closed: 'ChatRequestCards.questionNoLongerNeeded'
+} as const
+
 // What was asked and what the user said, left in the conversation once the question is settled.
 function ChatQuestionReceipt({ item }: { item: QuestionItem }) {
   const settled = item.resolution === 'answered'
@@ -566,7 +578,7 @@ function ChatQuestionReceipt({ item }: { item: QuestionItem }) {
   return (
     <div className="chat-ask-receipt">
       <div className="chat-ask-receipt-title muted">
-        {settled ? (count > 1 ? t('ChatRequestCards.answeredQuestions', { count: count }) : t('ChatRequestCards.answeredQuestion')) : item.async ? t('ChatRequestCards.answeredWithoutSelectingOptions') : (count > 1 ? t('ChatRequestCards.skippedQuestions', { count: count }) : t('ChatRequestCards.skippedQuestion'))}
+        {settled ? (count > 1 ? t('ChatRequestCards.answeredQuestions', { count: count }) : t('ChatRequestCards.answeredQuestion')) : item.closed ? t(CLOSED_TEXT[item.closed]) : item.async ? t('ChatRequestCards.answeredWithoutSelectingOptions') : (count > 1 ? t('ChatRequestCards.skippedQuestions', { count: count }) : t('ChatRequestCards.skippedQuestion'))}
       </div>
       {item.questions.map((question) => {
         const other = question.freeTextField

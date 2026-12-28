@@ -1,4 +1,5 @@
-import { AgentProfileFields, DiscussionPresetFields, SquadMember, type AgentProfile, type DiscussionPreset, type Squad, type SquadFields } from '@antumi/protocol'
+import { teamBadge } from './squad-badge'
+import { AgentProfileFields, DiscussionPresetFields, RoutineFields, SquadMember, type AgentProfile, type DiscussionPreset, type Routine, type Squad, type SquadFields } from '@antumi/protocol'
 import { t } from './i18n'
 
 const MemberFields = SquadMember.omit({ profile: true })
@@ -29,6 +30,7 @@ export function squadCopySeed(squad: Squad, squads: readonly Squad[], createId: 
   const leaderIndex = squad.members.findIndex((member) => member.id === squad.leaderId)
   return {
     name: copyName(squad.name, squads, 200),
+    badge: teamBadge(squad),
     description: squad.description,
     instructions: squad.instructions,
     members,
@@ -41,5 +43,21 @@ export function discussionPresetCopySeed(preset: DiscussionPreset, presets: read
     ...preset,
     name: copyName(preset.name, presets, 200),
     members: preset.members.map((member) => ({ ...member }))
+  })
+}
+
+// A copy starts as a new routine: it keeps the instruction, schedule and precheck, while core gives it its
+// own id, conversation and enabled state.
+export function routineCopySeed(routine: Routine, routines: readonly Routine[]): RoutineFields {
+  return RoutineFields.parse({
+    title: copyName(routine.title, routines.map((each) => ({ name: each.title })), 200),
+    schedule: routine.schedule.kind === 'weekly' ? { ...routine.schedule, days: [...routine.schedule.days] } : { ...routine.schedule },
+    target: {
+      ...routine.target,
+      projectPaths: [...routine.target.projectPaths],
+      ...(routine.target.images ? { images: [...routine.target.images] } : {})
+    },
+    ...(routine.conversationMode ? { conversationMode: routine.conversationMode } : {}),
+    ...(routine.precheck ? { precheck: { ...routine.precheck } } : {})
   })
 }

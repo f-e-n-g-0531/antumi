@@ -2,8 +2,15 @@ import { localized, t, tr } from '../i18n'
 import { useEffect, useRef, useState } from 'react'
 import { tidyProjectConfig, type ProjectConfig } from '@antumi/protocol'
 import { useOccludesBrowser } from '../browser-occlusion'
-import { perform, useCore } from '../core-store'
+import { useCodingRulesSupported, useCore, usePerform, useHostKey } from '../core-store'
+import { openHostSettings } from '../front-host'
 import { CloseIcon, SparkIcon } from './icons'
+import { NamedTitle } from './HostPicker'
+
+// Commands stay as written; only the separator follows the interface language.
+const SETUP_EXAMPLES = ['pnpm install', 'go mod download', 'uv sync']
+const CHECK_EXAMPLES = ['pnpm test', 'go test ./...', 'mvn -q test']
+const commandExamples = (commands: string[]): string => `${commands.join(t('labels.listSeparator'))}…`
 
 type Loaded =
   | { state: 'loading' }
@@ -31,8 +38,11 @@ export function fillFromSuggestion(draft: Draft, suggestion: { config: ProjectCo
   const next = { ...draft, ...Object.fromEntries(filled.map((name) => [name, suggested[name]])) }
   if (suggestion.from.length === 0 && filled.length === 0) return { draft, note: t('ProjectConfigDialog.projectTypeNotRecognizedUseTheExamplesIn') }
   if (filled.length === 0) return { draft, note: t('ProjectConfigDialog.allFieldsAlreadyHaveValuesNothingChangedClear') }
-  const by = suggestion.from.length > 0 ? t('ProjectConfigDialog.basedOn', { value1: suggestion.from.join('、') }) : ''
-  return { draft: next, note: t('ProjectConfigDialog.filledReviewTheCommandsBeforeSaving', { by: by, value2: filled.map((name) => FIELD_NAMES[name]).join('、') }) }
+  const fields = filled.map((name) => FIELD_NAMES[name]).join(t('labels.listSeparator'))
+  const note = suggestion.from.length > 0
+    ? t('ProjectConfigDialog.filledBasedOnReviewTheCommandsBeforeSaving', { sources: suggestion.from.join(t('labels.listSeparator')), value2: fields })
+    : t('ProjectConfigDialog.filledReviewTheCommandsBeforeSaving', { value2: fields })
+  return { draft: next, note }
 }
 
 export function configOf(draft: Draft): ProjectConfig {
@@ -43,9 +53,12 @@ export function configOf(draft: Draft): ProjectConfig {
 // command that readies it, and the one a task's work must pass before review. Saving writes the
 // file in the project, where it is meant to be committed.
 export function ProjectConfigDialog({ projectPath, onClose, onSaved }: { projectPath: string; onClose: () => void; onSaved?: (config: ProjectConfig | null) => void }) {
+  const host = useHostKey()
+  const perform = usePerform()
   useOccludesBrowser()
   const dialog = useRef<HTMLDialogElement>(null)
   const rpc = useCore((s) => s.rpc)
+  const codingRules = useCodingRulesSupported()
   const [loaded, setLoaded] = useState<Loaded>({ state: 'loading' })
   const [draft, setDraft] = useState<Draft>({ copy: '', setup: '', check: '' })
   const [saving, setSaving] = useState(false)
@@ -103,7 +116,7 @@ export function ProjectConfigDialog({ projectPath, onClose, onSaved }: { project
 
   return <dialog ref={dialog} className="modal project-config-dialog" aria-labelledby="project-config-title" onCancel={(event) => { event.preventDefault(); onClose() }}>
     <form className="modal-body" onSubmit={(event) => { event.preventDefault(); void save() }}>
-      <header className="modal-header"><h2 id="project-config-title">{t('ProjectConfigDialog.projectConfiguration')}</h2><button type="button" className="icon-button modal-close" aria-label={t('BackdropPicker.close')} onClick={onClose}><CloseIcon /></button></header>
+      <header className="modal-header"><NamedTitle id="project-config-title">{t('ProjectConfigDialog.projectConfiguration')}</NamedTitle><button type="button" className="icon-button modal-close" aria-label={t('BackdropPicker.close')} onClick={onClose}><CloseIcon /></button></header>
       <div className="project-config-source">
         <p className="project-trust-path">{loaded.state === 'ready' && loaded.file ? loaded.file : `${projectPath}/.antumi/project.json`}</p>
         <button type="button" className="button" disabled={loaded.state === 'loading' || suggesting} onClick={() => void suggest()}>
@@ -118,13 +131,18 @@ export function ProjectConfigDialog({ projectPath, onClose, onSaved }: { project
       </label>
       <label className="modal-field">
         <span className="modal-label">{tr('ProjectConfigDialog.setupRunOnceAfterCreatingAWorktree', { value1: <span className="modal-optional">{t('ProjectConfigDialog.forExampleInstallDependencies')}</span> })}</span>
-        <textarea className="input modal-textarea mono" rows={2} spellCheck={false} placeholder="pnpm install、go mod download、uv sync…" disabled={loaded.state === 'loading'} {...field('setup')} />
+        <textarea className="input modal-textarea mono" rows={2} spellCheck={false} placeholder={commandExamples(SETUP_EXAMPLES)} disabled={loaded.state === 'loading'} {...field('setup')} />
       </label>
       <label className="modal-field">
         <span className="modal-label">{tr('ProjectConfigDialog.checkRunBeforeSubmittingATaskForReview', { value1: <span className="modal-optional">{t('ProjectConfigDialog.onFailureKeepRunningAndSendOutputTo')}</span> })}</span>
-        <textarea className="input modal-textarea mono" rows={2} spellCheck={false} placeholder="pnpm test、go test ./...、mvn -q test…" disabled={loaded.state === 'loading'} {...field('check')} />
+        <textarea className="input modal-textarea mono" rows={2} spellCheck={false} placeholder={commandExamples(CHECK_EXAMPLES)} disabled={loaded.state === 'loading'} {...field('check')} />
       </label>
       <p className="project-trust-note">{t('ProjectConfigDialog.commandsRunInYourLoginShellAtThe')}</p>
+      {codingRules && (
+        <button type="button" className="link-button" disabled={saving} onClick={() => { onClose(); openHostSettings(host, 'coding-rules', { host, path: projectPath }) }}>
+          {t('CodingRules.title')}
+        </button>
+      )}
       <footer className="modal-footer"><button type="button" className="button ghost" onClick={onClose}>{t('ChatCommandSettings.cancel')}</button><button type="submit" className="button primary" disabled={loaded.state === 'loading' || saving}>{saving ? t('McpSettingsSection.saving') : t('FileEditor.save')}</button></footer>
     </form>
   </dialog>

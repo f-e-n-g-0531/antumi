@@ -1,10 +1,13 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { trackedBranch, type GitOutgoing, type GitStatus, type GitTarget } from '@antumi/protocol'
-import { getLocale, t } from '../i18n'
+import { useHostKey } from '../host-scope'
+import { getLanguage, t } from '../i18n'
 import { useCore } from '../core-store'
 import { setPreference, usePreferences } from '../preferences'
 import { useOccludesBrowser } from '../browser-occlusion'
 import { projectName } from './ProjectPicker'
+import { ChatPicker, PickerChoices, PickerShell } from './ChatPicker'
+import { ChevronDownIcon } from './icons'
 
 const SHOWN = 5
 
@@ -18,10 +21,10 @@ export function GitPushDialog({ target, status, busy, push, close }: {
   push: (remote: string, name: string, force: boolean) => void
   close: () => void
 }) {
+  const host = useHostKey()
   useOccludesBrowser()
   const rpc = useCore((s) => s.rpc)
   const dialog = useRef<HTMLDialogElement>(null)
-  const listId = useId()
   const branch = status.branch ?? ''
   const tracked = trackedBranch(status.branches.find((entry) => entry.ref === `refs/heads/${branch}`))
   const [remote, setRemote] = useState(tracked?.remote ?? (status.remotes.includes('origin') ? 'origin' : status.remotes[0] ?? ''))
@@ -56,16 +59,18 @@ export function GitPushDialog({ target, status, busy, push, close }: {
 
   return <dialog ref={dialog} className="modal branch-dialog git-dialog git-push-dialog" onCancel={(event) => { event.preventDefault(); if (!busy) close() }}>
     <form className="modal-body" onSubmit={(event) => { event.preventDefault(); if (enabled) push(remote, trimmed, force) }}>
-      <h2>Push</h2><p className="muted">{projectName(target.project)}</p>
+      <h2>Push</h2><p className="muted">{projectName(host, target.project)}</p>
       <div className="git-push-route">
         <span className="mono">{branch}</span>
         <span className="muted" aria-hidden="true">→</span>
-        <select className="input git-push-remote" aria-label={t('GitPush.remote')} value={remote} onChange={(event) => setRemote(event.target.value)}>
-          {status.remotes.map((entry) => <option key={entry}>{entry}</option>)}
-        </select>
+        <ChatPicker label={t('GitPush.remote')} value={remote} placeholder="" size="large" placement="below" onChange={setRemote}
+          options={status.remotes.map((entry) => ({ value: entry, label: entry }))} />
         <span aria-hidden="true">:</span>
-        <input className="input mono git-push-target" aria-label={t('GitPush.target')} list={listId} value={name} data-other={other || undefined} spellCheck={false} onChange={(event) => setName(event.target.value)} />
-        <datalist id={listId}>{remoteBranches.map((entry) => <option key={entry} value={entry} />)}</datalist>
+        <input className="input mono git-push-target" aria-label={t('GitPush.target')} value={name} data-other={other || undefined} spellCheck={false} onChange={(event) => setName(event.target.value)} />
+        {remoteBranches.length > 0 && <PickerShell label={t('ConversationBranches.searchBranches')} spoken={t('ConversationBranches.searchBranches')} disabled={false} align="end" placement="below" iconOnly value={<ChevronDownIcon />}>
+          {(done) => <PickerChoices heading={t('ConversationBranches.searchBranches')} value={name} options={remoteBranches.map((entry) => ({ value: entry, label: entry }))}
+            search={{ label: t('ConversationBranches.searchBranches'), empty: t('ConversationBranches.noMatchingBranches') }} onSelect={(next) => { done(); setName(next) }} />}
+        </PickerShell>}
         {isNew && <span className="git-push-tag">{upstream ? t('GitPush.new') : t('GitPush.newAndUpstream')}</span>}
       </div>
       {other && <p className="git-push-other">{upstream ? t('GitPush.otherName', { name: trimmed, upstream }) : t('GitPush.otherNameNoUpstream', { name: trimmed })}</p>}
@@ -76,7 +81,7 @@ export function GitPushDialog({ target, status, busy, push, close }: {
           : <>
             <div className="git-push-commits-head">{t('GitPush.commits', { count: current.total })}</div>
             {current.commits.slice(0, SHOWN).map((commit) => <div key={commit.sha} className="git-push-commit" title={`${commit.sha}\n${commit.subject}\n${commit.author}`}>
-              <span className="mono muted">{commit.sha.slice(0, 7)}</span><span className="git-push-subject">{commit.subject}</span><span className="muted">{new Date(commit.date).toLocaleString(getLocale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+              <span className="mono muted">{commit.sha.slice(0, 7)}</span><span className="git-push-subject">{commit.subject}</span><span className="muted">{new Date(commit.date).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
             </div>)}
             {current.total > SHOWN && <div className="git-push-commit git-push-more muted">{t('GitPush.more', { count: current.total - SHOWN })}</div>}
           </>}

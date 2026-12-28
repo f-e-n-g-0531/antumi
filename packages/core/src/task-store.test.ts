@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { FIRST_PATROL_PROMPT, PATROL_PROMPT, SECOND_PATROL_PROMPT } from '@antumi/protocol'
 import { MIGRATIONS, TaskStore } from './task-store'
 import { applyLegacyMigrations } from './legacy-database'
 import { ProjectRegistry } from './project-registry'
@@ -203,6 +204,63 @@ describe('TaskStore migrations', () => {
     store.close()
   })
 
+  it('gives a patrol still told an earlier prompt the one of now, once, and leaves one the user edited', () => {
+    const raw = new DatabaseSync(file)
+    const swap = MIGRATIONS.findIndex((sql) => sql.includes(FIRST_PATROL_PROMPT))
+    applyLegacyMigrations(raw, MIGRATIONS.slice(0, swap))
+    const target = (text: string) => ({ kind: 'profile', profileId: '11111111-1111-4111-8111-111111111111', into: 'new', projectPaths: ["/it's/app"], text, readOnly: true })
+    const insert = raw.prepare("INSERT INTO routines (id, title, schedule, target, patrol, created_at, updated_at) VALUES (?, '巡视', '{}', ?, ?, 0, 0)")
+    insert.run('as-was', JSON.stringify(target(FIRST_PATROL_PROMPT)), 1)
+    insert.run('as-changed', JSON.stringify(target(SECOND_PATROL_PROMPT)), 1)
+    insert.run('edited-since', JSON.stringify(target(SECOND_PATROL_PROMPT.replace('5 条', '3 条'))), 1)
+    insert.run('edited', JSON.stringify(target(`${FIRST_PATROL_PROMPT} `)), 1)
+    insert.run('not-a-patrol', JSON.stringify(target(FIRST_PATROL_PROMPT)), 0)
+    raw.close()
+
+    const read = (id: string) => {
+      const db = new DatabaseSync(file)
+      try { return JSON.parse(String(db.prepare('SELECT target FROM routines WHERE id = ?').get(id)?.target)) } finally { db.close() }
+    }
+    new TaskStore(file).close()
+    expect(read('as-was')).toEqual(target(PATROL_PROMPT))
+    expect(read('as-changed')).toEqual(target(PATROL_PROMPT))
+    expect(read('edited-since').text).toContain('最多记 3 条')
+    expect(read('edited-since').text).not.toContain('NO_REPLY')
+    expect(read('edited')).toEqual(target(`${FIRST_PATROL_PROMPT} `))
+    expect(read('not-a-patrol')).toEqual(target(FIRST_PATROL_PROMPT))
+
+    // Put back by the user, it stays.
+    const db = new DatabaseSync(file)
+    db.prepare("UPDATE routines SET target = ? WHERE id = 'as-was'").run(JSON.stringify(target(FIRST_PATROL_PROMPT)))
+    db.close()
+    new TaskStore(file).close()
+    expect(read('as-was')).toEqual(target(FIRST_PATROL_PROMPT))
+  })
+
+  it('takes the heading marks off the titles a team dispatch and a first message gave, and no others', () => {
+    const raw = new DatabaseSync(file)
+    const before = MIGRATIONS.findIndex((sql) => sql.includes("ltrim(title, '#')"))
+    applyLegacyMigrations(raw, MIGRATIONS.slice(0, before))
+    const task = raw.prepare("INSERT INTO tasks (id, title, details, status, created_at, updated_at) VALUES (?, ?, '', 'running', 0, 0)")
+    task.run('handed', '## Add agents')
+    task.run('typed', '# Mine')
+    task.run('issue', '#12 fails')
+    const call = raw.prepare("INSERT INTO squad_calls (id, parent_id, ref, task_id, data) VALUES (?, 'p', ?, ?, '{}')")
+    for (const id of ['handed', 'issue']) call.run(`call-${id}`, id, id)
+    const chat = raw.prepare("INSERT INTO conversations (id, title, title_locked, task_id, agent, workspace_path, managed_workspace, created_at, updated_at) VALUES (?, ?, ?, ?, 'claude', '/code/app', 0, 0, 0)")
+    chat.run('of-handed', '## Add agents', 1, 'handed')
+    chat.run('auto', '# Notes', 0, null)
+    chat.run('renamed', '# Keep', 1, null)
+    raw.close()
+
+    new TaskStore(file).close()
+    const db = new DatabaseSync(file)
+    const titles = (table: string) => Object.fromEntries(db.prepare(`SELECT id, title FROM ${table}`).all().map((row) => [row.id, row.title]))
+    expect(titles('tasks')).toEqual({ handed: 'Add agents', typed: '# Mine', issue: '#12 fails' })
+    expect(titles('conversations')).toEqual({ 'of-handed': 'Add agents', auto: 'Notes', renamed: '# Keep' })
+    db.close()
+  })
+
   it('moves the usage-limit resumes still waiting over to scheduled runs, and drops the ones turned off', () => {
     const raw = new DatabaseSync(file)
     raw.exec('PRAGMA foreign_keys = ON')
@@ -296,6 +354,51 @@ describe('TaskStore migrations', () => {
     expect(conversations.get('00000000-0000-4000-8000-000000000002')?.projectPaths).toEqual([])
     conversations.close()
     tasks.close()
+  })
+
+  it('reports missing tables and columns even when the database version is current', () => {
+    const raw = new DatabaseSync(file)
+    applyLegacyMigrations(raw, MIGRATIONS)
+    const id = openLegacyConversation(raw)
+    raw.exec('ALTER TABLE conversations DROP COLUMN project_group_path; DROP TABLE agent_groups')
+    raw.close()
+
+    expect(() => new TaskStore(file)).toThrow(/user_version=\d+.*missing .*column conversations\.project_group_path.*table agent_groups/)
+    const checked = new DatabaseSync(file)
+    expect(checked.prepare('SELECT title FROM conversations WHERE id = ?').get(id)?.title).toBe('Conversation')
+    checked.close()
+  })
+
+  it('rolls back pending migrations if the resulting schema is incomplete', () => {
+    const raw = new DatabaseSync(file)
+    const before = MIGRATIONS.findIndex((sql) => sql.includes('ADD COLUMN limit_retired'))
+    applyLegacyMigrations(raw, MIGRATIONS.slice(0, before))
+    const id = openLegacyConversation(raw)
+    raw.exec('ALTER TABLE conversations DROP COLUMN project_group_path')
+    raw.close()
+
+    expect(() => new TaskStore(file)).toThrow(/missing column conversations\.project_group_path/)
+    const checked = new DatabaseSync(file)
+    expect(checked.prepare('PRAGMA user_version').get()?.user_version).toBe(before)
+    expect(checked.prepare('SELECT title FROM conversations WHERE id = ?').get(id)?.title).toBe('Conversation')
+    expect(checked.prepare("SELECT name FROM pragma_table_info('scheduled_runs') WHERE name = 'limit_retired'").get()).toBeUndefined()
+    checked.close()
+  })
+
+  it('rolls back schema changes if a required data backfill does not take effect', () => {
+    const raw = new DatabaseSync(file)
+    const before = MIGRATIONS.findIndex((sql) => sql.includes('ADD COLUMN project_paths'))
+    applyLegacyMigrations(raw, MIGRATIONS.slice(0, before))
+    raw.exec(`INSERT INTO conversations (id, title, title_locked, agent, workspace_path, managed_workspace, created_at, updated_at)
+      VALUES ('old', 'Conversation', 0, 'claude', '/code/app', 0, 1, 1);
+      CREATE TRIGGER cancel_backfill BEFORE UPDATE ON conversations BEGIN SELECT RAISE(IGNORE); END;`)
+    raw.close()
+
+    expect(() => new TaskStore(file)).toThrow(/selected conversation projects were not backfilled/)
+    const checked = new DatabaseSync(file)
+    expect(checked.prepare('PRAGMA user_version').get()?.user_version).toBe(before)
+    expect(checked.prepare("SELECT name FROM pragma_table_info('conversations') WHERE name = 'project_paths'").get()).toBeUndefined()
+    checked.close()
   })
 
   it('adds an empty run record to a database from before runs were kept, leaving its tasks as they were', () => {
@@ -434,6 +537,28 @@ describe('TaskStore migrations', () => {
     expect(conversations.clearRoutine('bbbbbbbb-0000-4000-8000-000000000001').map((each) => each.id)).toEqual(['22222222-2222-4222-8222-222222222222'])
     expect(conversations.get('22222222-2222-4222-8222-222222222222')?.routineId).toBeNull()
     conversations.close()
+  })
+
+  it('keeps group chat posts on upgrade, and tells a post sent again by its ref from then on', () => {
+    const raw = new DatabaseSync(file)
+    applyLegacyMigrations(raw, MIGRATIONS.slice(0, MIGRATIONS.findIndex((sql) => sql.includes('CREATE UNIQUE INDEX discussion_post_ref'))))
+    const legacy = `INSERT INTO discussion_posts (id, discussion_id, sequence, round, kind, text, state, created_at, updated_at) VALUES (?, 'chat', ?, 1, 'user', ?, ?, 1, 1)`
+    raw.prepare(legacy).run('one', 1, 'First', 'done')
+    raw.prepare(legacy).run('two', 2, '', 'pending')
+    raw.close()
+    new TaskStore(file).close()
+
+    const upgraded = new DatabaseSync(file)
+    try {
+      expect(upgraded.prepare('PRAGMA user_version').get()?.user_version).toBe(MIGRATIONS.length)
+      expect(upgraded.prepare('SELECT id, text, ref FROM discussion_posts ORDER BY sequence').all()).toEqual([{ id: 'one', text: 'First', ref: null }, { id: 'two', text: '', ref: null }])
+      const insert = upgraded.prepare(`INSERT INTO discussion_posts (id, discussion_id, sequence, round, kind, state, ref, created_at, updated_at) VALUES (?, ?, 3, 1, 'user', 'done', 'r', 1, 1)`)
+      insert.run('three', 'chat')
+      insert.run('four', 'other')
+      expect(() => upgraded.prepare(`UPDATE discussion_posts SET ref = 'r' WHERE id = 'one'`).run()).toThrow(/UNIQUE/)
+      // A core from before the ref still writes its posts.
+      upgraded.prepare(legacy).run('five', 5, 'Older core', 'done')
+    } finally { upgraded.close() }
   })
 
   it('keeps existing routines in independent conversation mode on upgrade', () => {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Agent, Dispatcher, ProxyAgent, fetch } from 'undici'
 import { AgentProxySettings, DEFAULT_AGENT_PROXY_SETTINGS, agentProxyPolicy, formatCliNoProxy, normalizeProxyUrl, parseNoProxyEntries, redactProxyUrl, sanitizeProxyErrorMessage, validateAgentProxySettings, type AgentKind, type AgentProxyStatus, type AgentProxyTestErrorCode, type AgentProxyTestResult, type SystemProxySource } from '@antumi/protocol'
 import { withoutEnv } from '@antumi/protocol/node'
@@ -137,6 +138,15 @@ export class AgentProxyService {
     if (this.settings.mode !== 'system' || (this.checkedAt && Date.now() - this.checkedAt < maxAgeMs)) return
     await this.refresh()
   }
+  // Only launches governed by the OS need checking. Keep credentials out of session metadata.
+  systemProxyKey(agent: AgentKind, baseEnv: NodeJS.ProcessEnv = {}): string | undefined {
+    if (this.settings.mode !== 'system' || this.source === 'none') return
+    const policy = agentProxyPolicy(this.settings, agent)
+    if (policy === 'noProxy' || (policy === 'followGlobal' && readExplicitEnvProxy(baseEnv, this.platform).present)) return
+    const resolved = resolveAgentProxy(this.settings, agent, { env: this.env, osProxy: this.os, platform: this.platform })
+    if (resolved.mode === 'inherit-env') return
+    return createHash('sha256').update(JSON.stringify(resolved.env)).digest('hex')
+  }
   applyToLaunch(agent: AgentKind | null, baseEnv: Record<string, string> = {}, baseUnsetEnv: readonly string[] = [], clean = false, inheritedEnv: NodeJS.ProcessEnv = this.env) {
     const resolved = resolveAgentProxy(this.settings, agent, { env: inheritedEnv, osProxy: this.os, platform: this.platform })
     // A proxy the launch itself names (an account's or provider's env) is as explicit as the user's own.
@@ -212,7 +222,8 @@ export class AgentProxyService {
 }
 export function proxyTestErrorCode(error: unknown): AgentProxyTestErrorCode {
   const details = errorDetails(error)
-  if (/407|authentication (?:failed|required)/i.test(details)) return 'auth-required'
+  // In undici's own words, "Proxy response (407)": a bare 407 may be part of a port or a host name.
+  if (/\(407\)|authentication (?:failed|required)/i.test(details)) return 'auth-required'
   if (/ECONNREFUSED/.test(details)) return 'connection-refused'
   if (/timeout|timed out|AbortError|ETIMEDOUT/i.test(details)) return 'timeout'
   if (/CERT|UNABLE_TO_VERIFY_|ERR_TLS_|ERR_SSL_/.test(details)) return 'tls-error'

@@ -1,26 +1,32 @@
+import { NamedTitle } from './HostPicker'
 import { SupportActions } from './ContactAuthor'
-import { getLocale, t, tr } from '../i18n'
+import { t, tr, translated } from '../i18n'
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { translatedText, type LoginPrompt } from '@antumi/protocol'
+import type { LoginPrompt } from '@antumi/protocol'
 import { useOccludesBrowser } from '../browser-occlusion'
-import { answerLogin, closeLogin, useCore } from '../core-store'
+import { answerLogin, closeLogin, useCore, useHostKey } from '../core-store'
 import { sourceProblemText } from '../labels'
+import { ChatPicker } from './ChatPicker'
 
 // One question of a sign-in flow. Keyed by prompt id, so each question starts empty.
 function PromptForm({ prompt }: { prompt: LoginPrompt }) {
-  prompt = translatedText(prompt, getLocale())
+  const host = useHostKey()
+  prompt = translated(prompt)
   const ids = useId()
-  const input = useRef<HTMLInputElement & HTMLSelectElement>(null)
+  const input = useRef<HTMLInputElement>(null)
   const [value, setValue] = useState(prompt.defaultValue ?? prompt.options?.[0]?.value ?? '')
 
   useEffect(() => {
-    input.current?.focus()
+    (input.current ?? document.getElementById(`${ids}-answer`))?.focus()
   }, [])
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    void answerLogin(value)
+    void answerLogin(host, value)
   }
+
+  // A label around a picker would press its button from anywhere on the field.
+  const Field = prompt.kind === 'select' ? 'div' : 'label'
 
   return (
     <form className="login-form" onSubmit={submit}>
@@ -29,16 +35,11 @@ function PromptForm({ prompt }: { prompt: LoginPrompt }) {
           {prompt.error}<SupportActions error={prompt.error} />
         </p>
       )}
-      <label className="modal-field" htmlFor={`${ids}-answer`}>
+      <Field className="modal-field" htmlFor={prompt.kind === 'select' ? undefined : `${ids}-answer`}>
         <span className="modal-label">{prompt.label}</span>
         {prompt.kind === 'select' ? (
-          <select id={`${ids}-answer`} ref={input} className="input modal-input" value={value} onChange={(e) => setValue(e.target.value)}>
-            {(prompt.options ?? []).map((option) => (
-              <option key={option.value} value={option.value}>
-                {translatedText(option, getLocale()).label}
-              </option>
-            ))}
-          </select>
+          <ChatPicker id={`${ids}-answer`} label={prompt.label} value={value} placeholder="" size="field" placement="below" onChange={setValue}
+            options={(prompt.options ?? []).map((option) => ({ value: option.value, label: translated(option).label }))} />
         ) : (
           <input
             id={`${ids}-answer`}
@@ -52,7 +53,7 @@ function PromptForm({ prompt }: { prompt: LoginPrompt }) {
             spellCheck={false}
           />
         )}
-      </label>
+      </Field>
       {(prompt.hint || prompt.link) && (
         <p className="settings-field-hint">
           {prompt.hint}
@@ -60,14 +61,14 @@ function PromptForm({ prompt }: { prompt: LoginPrompt }) {
             <>
               {' '}
               <a href={prompt.link.url} target="_blank" rel="noreferrer">
-                {translatedText(prompt.link, getLocale()).label}
+                {translated(prompt.link).label}
               </a>
             </>
           )}
         </p>
       )}
       <footer className="modal-footer">
-        <button type="button" className="button ghost" onClick={closeLogin}>{t('ChatCommandSettings.cancel')}</button>
+        <button type="button" className="button ghost" onClick={() => closeLogin(host)}>{t('ChatCommandSettings.cancel')}</button>
         <button type="submit" className="button primary" disabled={value.trim() === ''}>{t('DiscussionView.continue')}</button>
       </footer>
     </form>
@@ -76,6 +77,7 @@ function PromptForm({ prompt }: { prompt: LoginPrompt }) {
 
 // Renders whatever a source's sign-in flow asks, in the vocabulary every client shares.
 export function SourceLoginDialog() {
+  const host = useHostKey()
   useOccludesBrowser()
   const login = useCore((s) => s.login)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -101,20 +103,20 @@ export function SourceLoginDialog() {
       aria-labelledby={`${ids}-heading`}
       onCancel={(event) => {
         event.preventDefault()
-        closeLogin()
+        closeLogin(host)
       }}
     >
       <div className="modal-body">
         <header className="modal-header">
-          <h2 id={`${ids}-heading`}>{tr('SourceLoginDialog.signInTo', { value1: login.name })}</h2>
-          <button type="button" className="icon-button modal-close" aria-label={t('BackdropPicker.close')} onClick={closeLogin}>
+          <NamedTitle id={`${ids}-heading`}>{tr('SourceLoginDialog.signInTo', { value1: login.name })}</NamedTitle>
+          <button type="button" className="icon-button modal-close" aria-label={t('BackdropPicker.close')} onClick={() => closeLogin(host)}>
             ×
           </button>
         </header>
 
         {notices.map((notice, index) => (
           <div key={index} className="login-notice">
-            <p>{translatedText(notice, getLocale()).message}</p>
+            <p>{translated(notice).message}</p>
             {notice.code && (
               <div className="login-code">
                 <code>{notice.code}</code>
@@ -135,7 +137,7 @@ export function SourceLoginDialog() {
               {result.problem ? t('SourceLoginDialog.signInFailed', { value1: sourceProblemText(result.problem) }) : t('SourceLoginDialog.signedIn', { value1: result.account ?? '' })}{result.problem && <SupportActions error={sourceProblemText(result.problem)} />}
             </p>
             <footer className="modal-footer">
-              <button type="button" className="button primary" onClick={closeLogin}>{t('ChatSubagents.done')}</button>
+              <button type="button" className="button primary" onClick={() => closeLogin(host)}>{t('ChatSubagents.done')}</button>
             </footer>
           </>
         ) : prompt ? (
@@ -144,7 +146,7 @@ export function SourceLoginDialog() {
           <>
             <p className="muted" role="status">{t('SourceLoginDialog.connecting')}</p>
             <footer className="modal-footer">
-              <button type="button" className="button ghost" onClick={closeLogin}>{t('ChatCommandSettings.cancel')}</button>
+              <button type="button" className="button ghost" onClick={() => closeLogin(host)}>{t('ChatCommandSettings.cancel')}</button>
             </footer>
           </>
         )}

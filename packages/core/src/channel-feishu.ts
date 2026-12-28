@@ -43,15 +43,17 @@ const RATE_LIMITED = new Set([230020, 99991400])
 // The endpoint is busy: asked again, where any other refusal (wrong secret, too many connections) is not.
 const ENDPOINT_BUSY = new Set([1, 1000040343])
 // What core's emoji are called on Feishu, which has no 👀: OnIt reads as the same "looking at it".
-const EMOJI: Record<string, string> = { eyes: 'OnIt' }
+const EMOJI: Record<string, string> = { eyes: 'OnIt', done: 'DONE', failed: 'CrossMark' }
 
 const Reply = z.object({ code: z.number(), msg: z.string().optional() }).loose()
 const TokenReply = Reply.extend({ tenant_access_token: z.string().optional(), expire: z.number().optional() })
 const BotReply = Reply.extend({ bot: z.object({ app_name: z.string().optional(), open_id: z.string().optional() }).loose().optional() })
 const TenantReply = Reply.extend({ data: z.object({ tenant: z.object({ name: z.string().optional(), tenant_key: z.string().optional() }).loose().optional() }).loose().optional() })
 const EndpointReply = Reply.extend({ data: z.object({ URL: z.string().optional(), ClientConfig: z.object({ PingInterval: z.number().optional() }).loose().nullish() }).loose().nullish() })
-const Sent = Reply.extend({ data: z.object({ message_id: z.string().optional() }).loose().optional() })
+const Sent = Reply.extend({ data: z.object({ message_id: z.string().optional(), reaction_id: z.string().optional() }).loose().optional() })
 const Pong = z.object({ PingInterval: z.number().optional() }).loose()
+// Any event's header names the company the app belongs to, whoever wrote what it carries.
+const Owner = z.object({ header: z.object({ tenant_key: z.string().min(1) }).loose() }).loose()
 
 // A click on a card's button (card.action.trigger, schema 2.0), as it comes over the long connection.
 const Click = z.object({
@@ -172,14 +174,20 @@ export function feishuConnector(channel: GatewayChannel, emit: ConnectorEmit, op
   const state = (next: 'connecting' | 'connected' | 'failed', error: string | null = null) =>
     emit({ type: 'state', channelId: channel.id, state: next, error, ...(tenant ? { tenant: tenant.id, tenantName: tenant.name, botUserId: botOpenId } : {}) })
 
-  async function request<T extends z.ZodType>(method: 'GET' | 'POST' | 'PATCH', path: string, body: Record<string, unknown> | null, shape: T, auth: string | null): Promise<{ status: number; reply: z.infer<T> | null; code: number | null; retryAfterMs: number | null }> {
+  async function request<T extends z.ZodType>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body: Record<string, unknown> | null, shape: T, auth: string | null): Promise<{ status: number; reply: z.infer<T> | null; code: number | null; retryAfterMs: number | null }> {
     const response = await fetch(`${api}${path}`, {
       method,
       headers: { ...(auth ? { Authorization: `Bearer ${auth}` } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(CALL_TIMEOUT_MS)
     })
-    const json: unknown = await response.json().catch(() => null)
+    const raw = await response.text()
+    const json: unknown = parse(raw)
+    if (response.status === 403 && Reply.safeParse(json).data?.code == null) {
+      const safeHeader = (name: string) => (response.headers.get(name) ?? 'none').slice(0, 80).replace(/[^a-zA-Z0-9 ._/-]/g, '_')
+      const kind = /cloudflare/i.test(raw) ? 'cloudflare' : /access denied/i.test(raw) ? 'access-denied' : /forbidden/i.test(raw) ? 'forbidden' : json === null ? 'non-json' : 'json'
+      console.error(`[channel-feishu] unrecognized 403 (server=${safeHeader('server')}, type=${safeHeader('content-type')}, kind=${kind})`)
+    }
     const parsed = shape.safeParse(json)
     const code = Reply.safeParse(json).data?.code ?? null
     const limited = response.status === 429 || (code !== null && RATE_LIMITED.has(code))
@@ -197,7 +205,7 @@ export function feishuConnector(channel: GatewayChannel, emit: ConnectorEmit, op
   }
 
   // A call as the app, with one fresh token where Feishu says the one it had is no longer good.
-  async function call<T extends z.ZodType>(method: 'GET' | 'POST' | 'PATCH', path: string, body: Record<string, unknown> | null, shape: T) {
+  async function call<T extends z.ZodType>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body: Record<string, unknown> | null, shape: T) {
     for (let tries = 0; ; tries += 1) {
       const auth = await tenantToken()
       if (!auth || 'error' in auth) return { status: 0, reply: null, code: null, retryAfterMs: null, error: auth?.error ?? null }
@@ -226,12 +234,15 @@ export function feishuConnector(channel: GatewayChannel, emit: ConnectorEmit, op
       if (bot.reply && bot.reply.code !== 0) return state('failed', `bot: ${bot.reply.msg ?? bot.reply.code}`)
       if (!bot.reply?.bot?.open_id) return again()
       botOpenId = bot.reply.bot.open_id
-      // Its key is what tells this company's people from another's in a shared chat.
+      // Its key is what tells this company's people from another's in a shared chat. An app not
+      // granted tenant:tenant:readonly learns it from the first event's header instead, unnamed.
       const company = await call('GET', '/open-apis/tenant/v2/tenant/query', null, TenantReply)
-      if (company.reply && company.reply.code !== 0) return state('failed', `tenant: ${company.reply.msg ?? company.reply.code}`)
-      const found = company.reply?.data?.tenant
-      if (!found?.tenant_key) return again()
-      tenant = { id: found.tenant_key, name: found.name ?? bot.reply.bot.app_name ?? null }
+      if (!company.reply) return again()
+      if (company.reply.code === 0) {
+        const found = company.reply.data?.tenant
+        if (!found?.tenant_key) return again()
+        tenant = { id: found.tenant_key, name: found.name ?? bot.reply.bot.app_name ?? null }
+      }
       const { reply } = await request('POST', '/callback/ws/endpoint', { AppID: appId, AppSecret: appSecret }, EndpointReply, null)
       if (reply && reply.code !== 0 && !ENDPOINT_BUSY.has(reply.code)) return state('failed', `connection: ${reply.msg ?? reply.code}`)
       const url = reply?.data?.URL
@@ -283,6 +294,12 @@ export function feishuConnector(channel: GatewayChannel, emit: ConnectorEmit, op
       if (!whole) return
       const acknowledge = () => send(ws, { ...frame, headers: [...frame.headers, { key: 'biz_rt', value: '0' }], payload: Buffer.from(JSON.stringify({ code: 200 })) })
       const payload = parse(whole)
+      // Told to core before the event itself, so its tenant check has something to hold it to.
+      const owner = Owner.safeParse(payload).data?.header.tenant_key
+      if (!tenant && owner) {
+        tenant = { id: owner, name: null }
+        state('connected')
+      }
       const click = toClick(payload)
       if (click) {
         // The answer rides on the acknowledgement, base64 JSON as the official SDK sends it.
@@ -462,9 +479,19 @@ export function feishuConnector(channel: GatewayChannel, emit: ConnectorEmit, op
                 ? await call('POST', `/open-apis/im/v1/messages/${encodeURIComponent(job.thread)}/reply`, { msg_type: type, content, reply_in_thread: true, uuid: job.outboxId }, Sent)
                 : await call('POST', '/open-apis/im/v1/messages?receive_id_type=chat_id', { receive_id: job.place, msg_type: type, content, uuid: job.outboxId }, Sent)
         if (answer.retryAfterMs !== null) return deliveryFailed('retry', 'channel-delivery-rate-limited', answer.retryAfterMs)
-        if (answer.reply?.code === 0) return { ok: true, platformId: answer.reply.data?.message_id ?? (job.op === 'update' ? job.target : null), retryAfterMs: null, error: null }
+        if (answer.reply?.code === 0) {
+          if (job.op === 'react') {
+            const id = answer.reply.data?.reaction_id ?? null
+            // Best effort: the new one is on either way.
+            if (job.replaces?.id && job.replaces.id !== id) await call('DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(job.target ?? '')}/reactions/${encodeURIComponent(job.replaces.id)}`, null, Reply).catch(() => {})
+            return { ok: true, platformId: id, retryAfterMs: null, error: null }
+          }
+          return { ok: true, platformId: answer.reply.data?.message_id ?? (job.op === 'update' ? job.target : null), retryAfterMs: null, error: null }
+        }
         if (answer.status === 0 && !answer.error) return deliveryFailed('retry', 'channel-delivery-no-token')
         if (answer.error || (answer.status < 500 && answer.status !== 408 && answer.code !== null && answer.code !== 0) || httpRefused(answer.status)) {
+          // Keep only numeric platform diagnostics; message bodies and platform text can contain secrets.
+          console.error(`[channel-feishu] delivery refused (http=${answer.status}, code=${answer.code ?? 'unknown'}, op=${job.op})`)
           return deliveryFailed('permanent', 'channel-delivery-refused')
         }
         return deliveryFailed('unknown', 'channel-delivery-unconfirmed')

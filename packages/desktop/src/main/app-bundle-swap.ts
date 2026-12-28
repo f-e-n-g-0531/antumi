@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { access, constants, mkdtemp, readdir, rename, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -58,8 +58,9 @@ export async function stageFromDmg(dmg: string, bundle: string, version: string)
     if ((await plistValue(plist, 'CFBundleIdentifier')) !== BUNDLE_ID) throw new Error('wrong-app')
     if ((await plistValue(plist, 'CFBundleShortVersionString')) !== version) throw new Error('wrong-version')
     const staged = stagedPath(bundle)
-    // Only ever this process's own leftover from an update that did not finish.
-    await rm(staged, { recursive: true, force: true })
+    // Only ever this process's own leftover from an update that did not finish. Not fs.rm: Electron's
+    // fs takes Contents/Resources/app.asar for a folder, leaves it, and fails with ENOTEMPTY.
+    await run('/bin/rm', ['-rf', staged])
     await run('/usr/bin/ditto', [source, staged])
     await run('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', staged]).catch(() => {})
     await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', staged])
@@ -70,8 +71,7 @@ export async function stageFromDmg(dmg: string, bundle: string, version: string)
   }
 }
 
-// Puts the staged app where the running one is, keeping the old one aside until the new one has
-// started (removeLeftovers). A failure puts the old one back.
+// Keep the old app aside for rollback until a later cleanup.
 export async function swapInto(bundle: string, staged: string, at = Date.now()): Promise<string> {
   const previous = previousPath(bundle, at)
   await rename(bundle, previous)
@@ -84,12 +84,43 @@ export async function swapInto(bundle: string, staged: string, at = Date.now()):
   return previous
 }
 
-// The versions an update replaced, and a staging copy one left behind, gone once the new one runs.
-export async function leftovers(bundle: string): Promise<string[]> {
-  const name = basename(bundle, '.app')
+// Listing the folder around the app can prompt for Documents, Desktop or Downloads.
+// Outside Applications, defer cleanup until installation already needs the folder.
+export async function leftovers(bundle: string, phase: 'launch' | 'install'): Promise<string[]> {
   const folder = dirname(bundle)
+  const cleanup = folder === join('/', 'Applications') || folder === join(homedir(), 'Applications') ? 'launch' : 'install'
+  if (phase !== cleanup) return []
+  const name = basename(bundle, '.app')
   const entries = await readdir(folder).catch(() => [])
   return entries
     .filter((entry) => entry === `.${name}-update.app` || (entry.startsWith(`.${name}-previous-`) && entry.endsWith('.app')))
     .map((entry) => join(folder, entry))
+}
+
+// After the swap the app must start through LaunchServices, not app.relaunch(): a process the old
+// one starts stays attributed (TCC) to the renamed, soon trashed, old bundle, and so would the core
+// it starts, asking for folder access under both names in turn. A detached shell outlives this
+// process, waits up to 30 s for it to exit (the single-instance lock), then opens the new bundle.
+// Every value is a positional argument, never part of the script.
+const RELAUNCH_SCRIPT = [
+  'i=0',
+  'while kill -0 "$1" 2>/dev/null; do',
+  '  [ "$i" -ge 600 ] && exit 1',
+  '  i=$((i + 1))',
+  '  /bin/sleep 0.05',
+  'done',
+  'exec "$3" -n "$2"'
+].join('\n')
+
+export async function relaunchBundle(bundle: string, options: { pid?: number; open?: string } = {}): Promise<void> {
+  const child = spawn('/bin/sh', ['-c', RELAUNCH_SCRIPT, 'relaunch', String(options.pid ?? process.pid), bundle, options.open ?? '/usr/bin/open'], {
+    cwd: '/',
+    detached: true,
+    stdio: 'ignore'
+  })
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', resolve)
+    child.once('error', reject)
+  })
+  child.unref()
 }

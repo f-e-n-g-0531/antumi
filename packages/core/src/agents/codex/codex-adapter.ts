@@ -1,27 +1,63 @@
+import { realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { probeChatCatalog } from '../../chat-catalog'
 import { parseCodexQuick } from '../../model-metering'
 import { codexWarmupArgs } from './codex-warmup'
 import type { AgentAdapter } from '../agent-adapter'
 import { CODEX_MODES, CodexAppServer } from './codex-app-server'
 import { codexAccounts, codexDefaultHome } from './codex-account'
-import { codexCommand } from './codex-command'
+import { codexCommand, withUntrustedProject } from './codex-command'
+import { codexExecutable, detectCodex, findCodexCli } from './codex-cli'
 import { prepareCodexLockdown } from './codex-lockdown'
+import { prepareCodexHistory } from './codex-history'
+import { prepareCodexProviderCatalog } from './codex-model-catalog'
 import { codexProviderModels } from './codex-provider'
+import { prepareCodexSubagents } from './codex-subagents'
+import { codexThreadEnv } from './codex-threads'
 import { codexTranscripts } from './codex-transcripts'
 import { codexAuthentication, hasCodexCredentials, readCodexUsage, useCodexResetCredit } from './codex-usage'
 
 export const codex: AgentAdapter = {
-  warmup: { probe: { command: 'codex', args: ['mcp', 'list', '--json'], stdin: null, output: 'stdout' }, args: codexWarmupArgs },
+  skipsProjectConfig: true,
+  warmup: {
+    // A desktop-only CLI is not on the daemon's PATH, and its folder moves with every update.
+    probe: async () => {
+      const env = codexThreadEnv()
+      return { command: await codexExecutable(), args: ['mcp', 'list', '--json'], stdin: null, output: 'stdout', ...(env ? { env: { ...env } } : {}) }
+    },
+    args: codexWarmupArgs
+  },
   usageTranscripts: { format: 'codex', home: (home) => home ?? codexDefaultHome() },
+  ccSwitch: { app: 'codex', inputIncludesCache: true },
   kind: 'codex',
   maintenance: { packageName: '@openai/codex', brew: { name: 'codex', cask: true }, native: { roots: { darwin: ['.local/share/codex', '.codex/packages/standalone'], linux: ['.local/share/codex', '.codex/packages/standalone'], win32: ['AppData/Local/OpenAI/Codex'] }, args: ['update'], latestUrl: 'https://api.github.com/repos/openai/codex/releases/latest', tagPrefix: 'rust-v' } },
   createDriver: (stageId, options) => new CodexAppServer(stageId, options),
+  tiersOnEveryModel: true,
   discoversCommands: true,
   command: codexCommand,
+  // The CLI the check found, as a launch names it (prepare): a desktop-only one is on no PATH.
+  catalog: async (cwd, account) => probeChatCatalog(
+    new CodexAppServer('catalog', { cwd, extraDirs: [], resume: null }),
+    { ...codexCommand({ providerSessionId: null, resume: false, handoffPath: null, extraProjects: [], ...(account?.env ? { account: { id: account.id, env: account.env } } : {}) }), command: await codexExecutable() },
+    cwd, undefined, 'codex'
+  ),
   launch: {
     mcp: (server) => server,
-    prepare: (stage, _mcp, launch) => prepareCodexLockdown(stage, launch),
+    prepare: async (stage, _mcp, launch) => {
+      // A locked-down run checks the CLI's version before it starts, so both must be the same file;
+      // elsewhere only a desktop CLI, which no daemon PATH holds, has to be named in full.
+      const cli = process.platform === 'win32' || launch.lockdown ? await findCodexCli(process.env.PATH ?? '', process.platform) : null
+      const prepared: { env?: Record<string, string>; args?: readonly string[] } = launch.lockdown
+        ? await prepareCodexLockdown(stage, launch, { command: cli?.path })
+        : withUntrustedProject(await prepareCodexHistory(stage, launch), launch.skipProjectConfig && launch.cwd ? await realpath(launch.cwd) : null)
+      const catalog = launch.provider ? await prepareCodexProviderCatalog(stage, launch.provider, { command: cli?.path ?? await codexExecutable() }) : {}
+      // The locked command has them off already.
+      const subagents = launch.nativeSubagents === 'off' && !launch.lockdown ? await prepareCodexSubagents(cli?.path ?? await codexExecutable()) : []
+      const args = [...(prepared.args ?? []), ...(catalog.args ?? []), ...subagents]
+      const complete = args.length ? { ...prepared, args } : prepared
+      return cli && (cli.desktop || launch.lockdown) ? { ...complete, command: cli.path } : complete
+    },
     ready: async () => {}
   },
   providerModels: codexProviderModels,
@@ -33,6 +69,7 @@ export const codex: AgentAdapter = {
   // Codex asks only before a tool it reads as acting on the outside world, which Antumi's own are
   // not marked as, so Antumi asks in the chat.
   mcpApproval: 'antumi',
+  detect: detectCodex,
   signedIn: hasCodexCredentials,
   // The ChatGPT app runs Codex from a CLI inside its bundle, which puts no codex on the PATH.
   discovery: { commands: ['codex'], applications: { darwin: ['ChatGPT.app', 'Codex.app'] } },
@@ -54,11 +91,15 @@ export const codex: AgentAdapter = {
   // answer comes from a file.
   quick: {
     parse: parseCodexQuick,
-    command: (prompt, model, outputFile) => ({
-      command: 'codex',
-      args: ['exec', '--json', ...(model ? ['-m', model] : []), '-c', 'model_reasoning_effort="low"', '-s', 'read-only', '--skip-git-repo-check', '--ephemeral', '-o', outputFile, '--', '-'],
-      stdin: prompt,
-      output: 'file'
-    })
+    command: async (prompt, model, outputFile) => {
+      const env = codexThreadEnv()
+      return {
+        command: await codexExecutable(),
+        args: ['exec', '--json', ...(model ? ['-m', model] : []), '-c', 'model_reasoning_effort="low"', '-s', 'read-only', '--skip-git-repo-check', '--ephemeral', '-o', outputFile, '--', '-'],
+        stdin: prompt,
+        output: 'file',
+        ...(env ? { env: { ...env } } : {})
+      }
+    }
   }
 }

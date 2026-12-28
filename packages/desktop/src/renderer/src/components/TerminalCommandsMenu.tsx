@@ -1,7 +1,8 @@
-import { getLocale, t, tr } from '../i18n'
+import { getLanguage, t, tr } from '../i18n'
 import { useCallback, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react'
 import type { Terminal, TerminalCommand } from '@antumi/protocol'
-import { deleteTerminalCommand, saveTerminalCommand, showError, useCore } from '../core-store'
+import { deleteTerminalCommand, saveTerminalCommand, useCore, useHostKey } from '../core-store'
+import { showError } from '../window-store'
 import { isShortcut, useShortcutLabel } from '../keyboard-shortcuts'
 import { commandTitle, offeredCommands, terminalProject } from '../terminal-commands'
 import { BookmarkIcon, PencilIcon, PlusIcon } from './icons'
@@ -25,6 +26,7 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
 }
 
 function CommandRow({ command, onSend, onEdit }: { command: TerminalCommand; onSend: () => void; onEdit: () => void }) {
+  const host = useHostKey()
   const [confirming, setConfirming] = useState(false)
   const title = commandTitle(command)
   return (
@@ -51,7 +53,7 @@ function CommandRow({ command, onSend, onEdit }: { command: TerminalCommand; onS
         data-confirming={confirming || undefined}
         aria-label={confirming ? t('TerminalCommandsMenu.confirmDeletionOf', { title: title }) : t('TerminalCommandsMenu.delete', { title: title })}
         title={confirming ? t('TerminalCommandsMenu.clickAgainToDelete') : t('ChatCommandSettings.delete')}
-        onClick={() => (confirming ? deleteTerminalCommand(command.id) : setConfirming(true))}
+        onClick={() => (confirming ? deleteTerminalCommand(host, command.id) : setConfirming(true))}
         onBlur={() => setConfirming(false)}
       >
         {confirming ? t('ChatCommandSettings.delete') : '×'}
@@ -72,6 +74,7 @@ function CommandForm({
   onSaved: () => void
   onCancel: () => void
 }) {
+  const host = useHostKey()
   const submitKey = useShortcutLabel('submit-form')
   const [label, setLabel] = useState(draft.label)
   const [command, setCommand] = useState(draft.command)
@@ -84,7 +87,7 @@ function CommandForm({
     event?.preventDefault()
     if (!canSave) return
     setSaving(true)
-    const saved = await saveTerminalCommand({ id: draft.id, label: label.trim(), command: command.trim(), run, projectPath })
+    const saved = await saveTerminalCommand(host, { id: draft.id, label: label.trim(), command: command.trim(), run, projectPath })
     setSaving(false)
     if (saved) onSaved()
   }
@@ -121,7 +124,7 @@ function CommandForm({
       {projectChoice && (
         <div className="segmented terminal-command-scope" role="radiogroup" aria-label={t('TerminalCommandsMenu.showInTerminals')}>
           <button type="button" role="radio" aria-checked={projectPath === null} onClick={() => setProjectPath(null)}>{t('TerminalCommandsMenu.allTerminals')}</button>
-          <button type="button" role="radio" aria-checked={projectPath !== null} title={projectChoice} onClick={() => setProjectPath(projectChoice)}>{tr('TerminalCommandsMenu.only', { value1: projectName(projectChoice) })}</button>
+          <button type="button" role="radio" aria-checked={projectPath !== null} title={projectChoice} onClick={() => setProjectPath(projectChoice)}>{tr('TerminalCommandsMenu.only', { value1: projectName(host, projectChoice) })}</button>
         </div>
       )}
       <div className="terminal-command-actions">
@@ -133,16 +136,17 @@ function CommandForm({
 }
 
 function TerminalCommandsMenu({ terminal, onClose }: { terminal: Terminal; onClose: () => void }) {
+  const host = useHostKey()
   const commands = useCore((s) => s.terminalCommands)
   const tasks = useCore((s) => s.tasks)
   const conversations = useCore((s) => s.conversations)
-  const project = useMemo(() => terminalProject(terminal.cwd, Object.values(tasks)), [terminal.cwd, tasks, getLocale()])
+  const project = useMemo(() => terminalProject(terminal.cwd, Object.values(tasks)), [terminal.cwd, tasks, getLanguage()])
   // A shell opened outside any project (in home) offers no project to keep a command for.
   const knownProject = useMemo(
     () =>
       Object.values(tasks).some((task) => task.repos.some((repo) => repo.path === project)) ||
       Object.values(conversations).some((conversation) => conversation.projectPaths.includes(project)),
-    [tasks, conversations, project, getLocale()]
+    [tasks, conversations, project, getLanguage()]
   )
   const [query, setQuery] = useState('')
   const newDraft = (): Draft => ({ label: '', command: terminalSelection(terminal.sessionId).trim(), run: true, projectPath: null })
@@ -152,7 +156,7 @@ function TerminalCommandsMenu({ terminal, onClose }: { terminal: Terminal; onClo
   const all = [...offered.project, ...offered.global]
   const projectPaths = new Set(offered.project.map((command) => command.projectPath))
   const [onlyProject] = projectPaths
-  const projectLabel = projectPaths.size === 1 && onlyProject ? projectName(onlyProject) : t('TerminalCommandsMenu.currentProject')
+  const projectLabel = projectPaths.size === 1 && onlyProject ? projectName(host, onlyProject) : t('TerminalCommandsMenu.currentProject')
 
   const send = (command: TerminalCommand) => {
     onClose()

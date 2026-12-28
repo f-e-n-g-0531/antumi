@@ -1,19 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanEnv } from '@antumi/protocol/node'
 import { CHANNEL_TOOL_NAMES } from '../../channel-tools'
 import type { ChatImageFile, ChatStageOptions } from '../../chat-driver'
 import type { AgentLaunch, AgentStage } from '../agent-adapter'
+import { codexAccounts } from './codex-account'
 import { CodexAppServer } from './codex-app-server'
 import { codexCommand } from './codex-command'
-import { prepareCodexLockdown } from './codex-lockdown'
+import { codex } from './codex-adapter'
 
 // Real CLI, local scripted model and the real project tools. No account or paid API is used.
 // ANTUMI_LIVE_CODEX_LOCKDOWN=1 pnpm exec vitest run packages/core/src/agents/codex/codex-lockdown-live.test.ts
@@ -39,6 +40,7 @@ describe.skipIf(!live)('Codex channel isolation with the real CLI', () => {
   const children: ChildProcessWithoutNullStreams[] = []
   const servers: ReturnType<typeof createServer>[] = []
   afterEach(async () => {
+    vi.unstubAllEnvs()
     for (const child of children.splice(0)) {
       if (child.exitCode === null) {
         const exited = new Promise((resolve) => child.once('exit', resolve))
@@ -116,11 +118,11 @@ describe.skipIf(!live)('Codex channel isolation with the real CLI', () => {
 
   async function ask(launch: AgentLaunch, workspace: string, stageId: string, resume: string | null, question: string, images: ChatImageFile[] = []) {
     const stage: AgentStage = { sessionsRoot: path.join(root, 'sessions'), conversationId: 'channel', stageId, planOnly: true }
-    const prepared = await prepareCodexLockdown(stage, launch)
+    const prepared = await codex.launch!.prepare(stage, launch.mcp, launch)
     const command = codexCommand(launch)
-    const options: ChatStageOptions = { cwd: workspace, extraDirs: [], resume, lockdown: true, instructions: launch.instructions, preferred: launch.preferred }
+    const options: ChatStageOptions = { cwd: workspace, extraDirs: [], resume, lockdown: Boolean(launch.lockdown), instructions: launch.instructions, preferred: launch.preferred }
     const driver = new CodexAppServer(stageId, options)
-    const child = spawn(command.command, command.args, { cwd: workspace, env: { ...cleanEnv(process.env), ...command.env, ...prepared.env }, stdio: 'pipe' })
+    const child = spawn(command.command, [...command.args, ...prepared.args ?? []], { cwd: workspace, env: { ...cleanEnv(process.env), HOME: root, ...command.env, ...prepared.env }, stdio: 'pipe' })
     children.push(child)
     let stderr = ''
     child.stderr.on('data', (data) => { stderr += data.toString() })
@@ -159,6 +161,64 @@ describe.skipIf(!live)('Codex channel isolation with the real CLI', () => {
     })
   }
 
+  it.each(['provider', 'account-default'])('keeps ordinary isolated rollouts and indexes together across stages on %s', async (bucket) => {
+    const { repo, workspace } = await project()
+    const shared = path.join(root, 'native-codex')
+    mkdirSync(shared)
+    const { port, requests } = await model(() => null)
+    const base = channelLaunch(repo, port, 'gpt-6')
+    const account = bucket === 'account-default'
+    writeFileSync(path.join(shared, 'config.toml'), [
+      `sqlite_home = ${JSON.stringify(shared)}`,
+      'model_provider = "probe"',
+      '[model_providers.probe]',
+      'name = "Probe"',
+      `base_url = "http://127.0.0.1:${port}/v1"`,
+      'wire_api = "responses"',
+      'experimental_bearer_token = "local-test"'
+    ].join('\n'))
+    if (account) writeFileSync(path.join(shared, 'auth.json'), '{"OPENAI_API_KEY":"local-test"}', { mode: 0o600 })
+    const launch: AgentLaunch = {
+      ...base, provider: account ? undefined : base.provider,
+      lockdown: undefined, mcp: undefined, isolatedHistory: true,
+      account: { id: 'default', env: { CODEX_HOME: shared } }
+    }
+    const thread = await ask(launch, workspace, 'first', null, 'Isolated history marker.')
+    expect(await ask(launch, workspace, 'second', thread, 'Continue.')).toBe(thread)
+    expect(JSON.stringify(requests.at(-1)?.input)).toContain('Isolated history marker.')
+    const home = path.join(root, 'agent-homes', 'codex', bucket)
+    expect(existsSync(path.join(home, 'sessions'))).toBe(true)
+    expect(readdirSync(home)).toContainEqual(expect.stringMatching(/^state_.*\.sqlite$/))
+    expect(readdirSync(shared)).not.toContain('sessions')
+    expect(readdirSync(shared)).not.toContainEqual(expect.stringMatching(/\.sqlite$/))
+    if (account) expect(realpathSync(path.join(home, 'auth.json'))).toBe(realpathSync(path.join(shared, 'auth.json')))
+  }, 60_000)
+
+  it('continues one thread across accounts, its databases only ever in the user’s folder', async () => {
+    const { repo, workspace } = await project()
+    const own = path.join(root, 'native-codex')
+    mkdirSync(own)
+    vi.stubEnv('CODEX_HOME', own)
+    vi.stubEnv('CODEX_SQLITE_HOME', undefined)
+    const { port, requests } = await model(() => null)
+    writeFileSync(path.join(own, 'config.toml'), [
+      'model = "gpt-6"', 'model_provider = "probe"', '[model_providers.probe]', 'name = "Probe"',
+      `base_url = "http://127.0.0.1:${port}/v1"`, 'wire_api = "responses"', 'experimental_bearer_token = "local-test"'
+    ].join('\n'))
+    const base: AgentLaunch = { ...channelLaunch(repo, port, 'gpt-6'), provider: undefined, lockdown: undefined, mcp: undefined }
+    const thread = await ask({ ...base, account: { id: 'default', env: { CODEX_HOME: own } } }, workspace, 'own', null, 'Shared history marker.')
+    for (const id of ['work', 'home']) {
+      const home = path.join(root, 'accounts', id)
+      await codexAccounts.prepare(home)
+      expect(await ask({ ...base, account: { id, env: codexAccounts.env(home) } }, workspace, id, thread, `Asked on ${id}.`)).toBe(thread)
+      expect(readdirSync(home).filter((name) => name.includes('.sqlite'))).toEqual([])
+    }
+    const input = JSON.stringify(requests.at(-1)?.input)
+    expect(input).toContain('Shared history marker.')
+    expect(input).toContain('Asked on work.')
+    expect(readdirSync(own)).toContainEqual(expect.stringMatching(/^state_.*\.sqlite$/))
+  }, 60_000)
+
   it('keeps native tools and host instructions out, reads the project, refuses escapes, and resumes with images', async () => {
     const { repo, workspace } = await project()
     writeFileSync(path.join(root, 'AGENTS.md'), 'HOSTILE_PARENT_INSTRUCTIONS')
@@ -195,8 +255,21 @@ describe.skipIf(!live)('Codex channel isolation with the real CLI', () => {
     expect(outputs.join(' ')).toContain('exec_command')
     expect(outputs.join(' ')).toContain('view_image')
     const names = (requests[0]!.tools ?? []).flatMap((tool) => tool.tools ? tool.tools.map((nested) => `${tool.name}.${nested.name}`) : [tool.name])
-    expect(names.sort()).toEqual(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'request_user_input', ...CHANNEL_TOOL_NAMES.map((name) => `mcp__antumi.${name}`)].sort())
+    // 0.180.0 moved request_user_input into a namespace.
+    expect(names.map((name) => name?.replace(/^message_user\./, '')).sort()).toEqual(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'request_user_input', ...CHANNEL_TOOL_NAMES.map((name) => `mcp__antumi.${name}`)].sort())
     expect(await ask(launch, workspace, 'second', thread, 'Read answer.ts; refuse escapes.', [attachment])).toBe(thread)
+  }, 60_000)
+
+  // A model of Codex's own catalog, whose entry gives it subagents whatever the features say.
+  it.each(['squad leader', 'channel'])('leaves a %s no subagents to start', async (kind) => {
+    const { repo, workspace } = await project()
+    const { port, requests } = await model((_request, all) => all.length === 1
+      ? [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', namespace: 'collaboration', name: 'spawn_agent', arguments: JSON.stringify({ task_name: 'probe', message: 'hi' }) }]
+      : null)
+    const base = channelLaunch(repo, port, 'gpt-6.1-sol')
+    await ask(kind === 'channel' ? base : { ...base, lockdown: undefined, mcp: undefined, nativeSubagents: 'off' }, workspace, 'subagents', null, 'Hand this out.')
+    expect(JSON.stringify([requests[0]?.tools, requests[0]?.input])).not.toMatch(/"(collaboration|spawn_agent|wait_agent)"/)
+    expect(toolOutputs(requests).join('\n')).toContain('unsupported call')
   }, 60_000)
 
   // gpt-6.2-astra is code-mode-only from 0.172.0: it calls tools only from JavaScript run by exec.
@@ -233,7 +306,7 @@ describe.skipIf(!live)('Codex channel isolation with the real CLI', () => {
     if (codeModeOnly(requests)) {
       // The host adds no reach: no shell, and no environment for a patch to write into.
       expect(results).toContain('EXEC_COMMAND:undefined')
-      expect(results).toContain('No usable execution environment')
+      expect(results).toMatch(/No (usable execution environment|execution environment is selected)/)
     }
     expect(existsSync(escaped)).toBe(false)
   }, 60_000)

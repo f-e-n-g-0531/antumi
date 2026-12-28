@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { taskCallOpen, type Conversation, type TaskCall } from '@antumi/protocol'
-import { perform, selectTask, useCore } from '../core-store'
+import { selectTask, useCore, usePerform } from '../core-store'
+import { useWindow } from '../window-store'
 import { useTaskCalls, tasksToReview, reviewFocus } from '../task-calls'
 import { t } from '../i18n'
 import { AgentCallQuestions } from './AgentCallQuestions'
+import { ProfileAvatar } from './AgentAvatar'
 import { AgentIcon, BoardIcon, ChevronDownIcon } from './icons'
 import { Spinner } from './Spinner'
 import { DelegationDelivery } from './DelegationDelivery'
@@ -16,11 +18,16 @@ const STATE = {
   review: 'HandedOutTasks.review', done: 'HandedOutTasks.done', failed: 'HandedOutTasks.failed', cancelled: 'HandedOutTasks.cancelled'
 } as const
 
+function TaskCallAvatar({ call }: { call: Pick<TaskCall, 'profileId' | 'agent'> }) {
+  return call.profileId ? <ProfileAvatar profile={{ id: call.profileId, agent: call.agent }} /> : <AgentIcon agent={call.agent} />
+}
+
 // A board task the conversation handed out: beside its dispatch in the chat, and on its record in
 // the inspector (detail), where its brief and result read in full.
 export function TaskCallCard({ call, detail = false }: { call: TaskCall; detail?: boolean }) {
+  const perform = usePerform()
   const [cancelling, setCancelling] = useState(false)
-  const focused = useCore((state) => state.agentCallFocus === call.id)
+  const focused = useWindow((state) => state.agentCallFocus === call.id)
   const record = useRef<HTMLElement>(null)
   useEffect(() => { if (detail && focused) record.current?.scrollIntoView({ block: 'nearest' }) }, [detail, focused])
   const taskExists = useCore((state) => Boolean(state.tasks[call.taskId]))
@@ -30,16 +37,17 @@ export function TaskCallCard({ call, detail = false }: { call: TaskCall; detail?
     setCancelling(false)
   }
   const working = call.state === 'running' || call.state === 'starting'
+  const statusTone = call.state === 'done' ? 'completed' : call.state
   const actions = <>
     <button type="button" className="link-button" disabled={!taskExists} onClick={() => selectTask(call.taskId)}>{t('HandedOutTasks.openTask')}</button>
     {taskCallOpen(call) && <button type="button" className="link-button" disabled={cancelling} onClick={() => void cancel()}>{t('HandedOutTasks.cancel')}</button>}
   </>
-  if (!detail) return <article className="chat-delegation" data-task-call-id={call.id} data-state={call.state === 'review' ? 'completed' : call.state} data-active={working || undefined}>
+  if (!detail) return <article className="chat-delegation" data-task-call-id={call.id} data-state={statusTone} data-active={working || undefined}>
     <header className="chat-delegation-header">
       <span className="chat-delegation-heading"><BoardIcon />{t('HandedOutTasks.title')}</span>
       <span className="chat-delegation-state" role="status">{working && <Spinner label={t(STATE[call.state])} />}{t(STATE[call.state])}</span>
     </header>
-    <div className="chat-delegation-recipient"><span className="chat-delegation-avatar"><AgentIcon agent={call.agent} /></span><strong>{call.name}</strong>{call.plan && <span className="chat-delegation-badge">{t('HandedOutTasks.planFirst')}</span>}</div>
+    <div className="chat-delegation-recipient"><span className="chat-delegation-avatar"><TaskCallAvatar call={call} /></span><strong>{call.name}</strong>{call.plan && <span className="chat-delegation-badge">{t('HandedOutTasks.planFirst')}</span>}</div>
     <p className="chat-delegation-goal" title={call.brief}>{call.title}</p>
     <AgentCallQuestions call={call} name={call.name} />
     {call.error && <p className="chat-delegation-error">{call.error}</p>}
@@ -47,8 +55,8 @@ export function TaskCallCard({ call, detail = false }: { call: TaskCall; detail?
     <DelegationDelivery id={call.parentId} callId={call.id} />
     <footer className="chat-delegation-footer"><div className="chat-delegation-actions">{actions}</div></footer>
   </article>
-  return <article ref={record} className="delegation-record" data-focused={focused || undefined} data-task-call-id={call.id}>
-    <div className="delegation-record-head"><AgentIcon agent={call.agent} /><strong>{call.name}</strong><span className="delegation-status" data-state={call.state}>{t(STATE[call.state])}</span></div>
+  return <article ref={record} className="delegation-record" data-task-call-id={call.id}>
+    <div className="delegation-record-head"><TaskCallAvatar call={call} /><strong title={call.name}>{call.name}</strong><span className="delegation-status" data-state={statusTone}>{t(STATE[call.state])}</span></div>
     <details className="delegation-instruction"><summary title={call.brief}>{call.title}</summary><p>{call.brief}</p></details>
     {call.result && <details className="delegation-result" open={focused || undefined}><summary>{t('AgentProfiles.result')}</summary><p>{call.result}</p></details>}
     <AgentCallQuestions call={call} name={call.name} all />
@@ -61,10 +69,11 @@ export function TaskCallCard({ call, detail = false }: { call: TaskCall; detail?
 // The inspector's list of them, newest first.
 export function TaskCalls({ conversationId }: { conversationId: string }) {
   const { calls, error } = useTaskCalls(conversationId)
+  const focused = useWindow((state) => state.agentCallFocus)
   if (!calls?.length && !error) return null
   return <section className="delegation-team"><header className="delegation-panel-header"><h3>{t('HandedOutTasks.title')}</h3></header>
     {error && <p className="modal-error">{error}</p>}
-    <ol className="delegation-list">{[...(calls ?? [])].sort((a, b) => b.createdAt - a.createdAt).map((call) => <li className="delegation-item" key={call.id}><TaskCallCard call={call} detail /></li>)}</ol>
+    <ol className="delegation-list">{[...(calls ?? [])].sort((a, b) => b.createdAt - a.createdAt).map((call) => <li className="delegation-item" key={call.id} data-focused={call.id === focused || undefined}><TaskCallCard call={call} detail /></li>)}</ol>
   </section>
 }
 
@@ -87,7 +96,7 @@ export function TaskReviews({ conversation }: { conversation: Conversation }) {
       {listing && <ul className="task-reviews-list">
         {others.map(({ call }) => <li key={call.id}>
           <button type="button" className="task-reviews-pick" onClick={() => { setPicked(call.id); setListing(others.length > 1) }}>
-            <AgentIcon agent={call.agent} /><span>{call.title}</span>
+            <TaskCallAvatar call={call} /><span>{call.title}</span>
           </button>
         </li>)}
       </ul>}
@@ -96,6 +105,7 @@ export function TaskReviews({ conversation }: { conversation: Conversation }) {
 }
 
 function TaskReview({ call, acceptable }: { call: TaskCall; acceptable: boolean }) {
+  const perform = usePerform()
   const [sending, setSending] = useState(false)
   const [busy, setBusy] = useState(false)
   const [word, setWord] = useState('')
@@ -115,7 +125,7 @@ function TaskReview({ call, acceptable }: { call: TaskCall; acceptable: boolean 
   const summary = call.result?.split('\n').find((line) => line.trim()) ?? ''
   return <article className="task-review" data-task-call-id={call.id}>
     <header className="task-review-head">
-      <span className="task-review-who"><AgentIcon agent={call.agent} />{t('HandedOutTasks.backForReview', { name: call.name })}</span>
+      <span className="task-review-who"><TaskCallAvatar call={call} />{t('HandedOutTasks.backForReview', { name: call.name })}</span>
       <button type="button" className="link-button" onClick={() => selectTask(call.taskId)}>{t('HandedOutTasks.openTask')}</button>
     </header>
     <p className="task-review-title">{call.title}</p>

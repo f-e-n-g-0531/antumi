@@ -1,22 +1,27 @@
 import { ConversationSourceFix } from './SourceFixStatus'
 import { useEffect, useId, useState } from 'react'
 import { MAX_WRITEBACK_COMMENT, SOURCE_WRITE_QUESTION, type SourceTransitions, type SourceUpdateTarget, type SourceWrite, type SourceWritePlan, type TaskStatus } from '@antumi/protocol'
-import { perform, useCore } from '../core-store'
+import { useCore, useHostKey, usePerform } from '../core-store'
 import { t } from '../i18n'
 import { dayAndTime } from '../labels'
+import { parenthesized } from '../text-punctuation'
+import { coreOf } from '../hosts'
+import { ChatPicker } from './ChatPicker'
 
 const key = (target: SourceUpdateTarget) => `${target.kind}:${target.id}`
 
 export function useSourceWriteback(target: SourceUpdateTarget | null) {
+  const host = useHostKey()
+  const perform = usePerform()
   const supported = useCore((state) => state.rpc?.features.includes('source-writeback') ?? false)
   const view = useCore((state) => (target ? state.sourceWriteback[key(target)] : undefined))
   const scope = target ? key(target) : null
   useEffect(() => {
     if (!supported || !target) return
     void perform((rpc) => rpc.call('sources.writeback', { target })).then((loaded) => {
-      if (loaded) useCore.setState((state) => ({ sourceWriteback: { ...state.sourceWriteback, [key(loaded.target)]: loaded } }))
+      if (loaded) coreOf(host).setState((state) => ({ sourceWriteback: { ...state.sourceWriteback, [key(loaded.target)]: loaded } }))
     })
-  }, [supported, scope])
+  }, [supported, scope, perform, host])
   return supported && view?.supported ? view : null
 }
 
@@ -42,6 +47,7 @@ function guardNote(write: SourceWrite): string | null {
 // Writing back to the issue a task or an investigation came from: moving its status, posting a
 // comment (by default the summary its agent drafted), and what has been written so far.
 export function SourceWritebackPanel({ target }: { target: SourceUpdateTarget }) {
+  const perform = usePerform()
   const taskInvestigationId = useCore((state) => target.kind === 'task' ? state.tasks[target.id]?.sourceInvestigationConversationId : null)
   const view = useSourceWriteback(target)
   const source = useCore((state) => (target.kind === 'task' ? state.tasks[target.id]?.source : state.conversations[target.id]?.source))
@@ -92,10 +98,8 @@ export function SourceWritebackPanel({ target }: { target: SourceUpdateTarget })
           ? transitions.options.length === 0
             ? <span className="muted">{t('SourceWriteback.noMoves')}</span>
             : <>
-              <label className="visually-hidden" htmlFor={`${ids}-status`}>{t('SourceWriteback.changeStatus')}</label>
-              <select id={`${ids}-status`} className="input" value={choice} disabled={busy} onChange={(event) => setChoice(event.target.value)}>
-                {transitions.options.map((option) => <option key={option.id} value={option.id}>{option.action && option.action !== option.name ? `${option.name}（${option.action}）` : option.name}</option>)}
-              </select>
+              <ChatPicker label={t('SourceWriteback.changeStatus')} value={choice} placeholder="" size="large" placement="below" disabled={busy} onChange={setChoice}
+                options={transitions.options.map((option) => ({ value: option.id, label: option.action && option.action !== option.name ? `${option.name}${parenthesized(option.action)}` : option.name }))} />
               <button type="button" className="button" disabled={busy || !choice} onClick={() => void move()}>{t('SourceWriteback.apply')}</button>
               <button type="button" className="button ghost" disabled={busy} onClick={() => setTransitions(null)}>{t('SourceWriteback.cancel')}</button>
             </>

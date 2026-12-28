@@ -59,8 +59,8 @@ export const BROWSER_ARGUMENTS: Record<BrowserToolKind, z.ZodType<Record<string,
   console: z.object({ tabId: TabId, sinceNavigation: z.boolean().optional(), requestId: z.string().max(80).optional() })
 }
 
-const tabIdProperty = { tabId: { type: 'string', description: '标签页 id，可选；不给就用当前标签页' } }
-const refProperty = (what: string) => ({ ref: { type: 'string', description: `${what}在 browser_snapshot 里的 ref，如 e12 或 f1e12` } })
+const tabIdProperty = { tabId: { type: 'string', description: '标签页 id，默认当前标签页' } }
+const refProperty = (what: string) => ({ ref: { type: 'string', description: `${what}的 ref（来自 browser_snapshot）` } })
 
 type ToolSpec = {
   name: string
@@ -276,7 +276,7 @@ function navigationText(result: BrowserNavigation, host: string): ToolOutcome {
     case 'awaiting-host':
       return { text: `等待用户确认：已在对话里请用户允许访问 ${host}。先停下来告诉用户，等他们同意后再调用一次 browser_navigate。` }
     case 'denied':
-      return { text: `用户拒绝了访问 ${host}。`, isError: true }
+      return { text: `没有获准访问 ${host}：用户拒绝了，或者这次运行没人看着、它不在用户始终允许的网站里。不要换别的办法打开它；需要的话，在总结里请用户到「设置 → 浏览器」把它加进「始终允许的网站」。`, isError: true }
   }
 }
 
@@ -310,6 +310,7 @@ function failureText(error: unknown): string {
         return '标签页不存在，先用 browser_tabs 看一下有哪些。'
       case 'browser-ref-not-found':
       case 'browser-element-blocked':
+      case 'browser-action-timeout':
         return `${error.message}`
       case 'browser-user-driving':
         return '用户正在操作这个标签页，等一会儿再试，或者问用户是否可以继续。'

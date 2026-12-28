@@ -5,6 +5,7 @@ import { z } from 'zod'
 import type { ChatItem } from '@antumi/protocol'
 import type { ChatRecord, ChatStageOptions } from '../../chat-driver'
 import { parseChatRecord } from '../../chat-log'
+import { PLAN_RUN } from '../../plan-replies'
 import { PiRpc } from './pi-rpc'
 
 // Pi 1.0.4 as captured by orca (fixtures/pi-recordings.md), signed in to openai-codex.
@@ -171,17 +172,45 @@ describe('Pi over RPC', () => {
     expect(shown(replayed)).toEqual(shown(live))
   })
 
-  it('puts aside every dialog an extension opens', () => {
+  it('asks extension dialogs in the chat and answers Pi with the chosen value', () => {
     const driver = opened(OPTIONS)
     send(driver, '/qa-dialogs')
     receive(driver, { type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Continue?', message: 'Continue the capture?' })
     receive(driver, { type: 'extension_ui_request', id: 'ui-2', method: 'setStatus', statusKey: 'k', statusText: 'busy' })
-    expect(driver.due()).toEqual([{ type: 'extension_ui_response', id: 'ui-1', cancelled: true }])
-    driver.apply({ dir: 'out', at: 5, frame: { type: 'extension_ui_response', id: 'ui-1', cancelled: true } })
     expect(driver.due()).toEqual([])
-    // Answered in the log, they are owed no more.
-    const { live } = play('pi-dialogs')
-    expect(live.due().filter((frame) => Sent.parse(frame).type === 'extension_ui_response')).toEqual([])
+    expect(driver.activity()).toBe('awaiting')
+    const confirm = items(driver, 'approval').at(-1)!
+    expect(confirm).toMatchObject({ title: 'Continue?', detail: 'Continue the capture?', resolution: null })
+    expect(driver.respond(confirm.requestId, { decision: 'allow' })).toEqual([{ type: 'extension_ui_response', id: 'ui-1', confirmed: true }])
+    driver.apply({ dir: 'out', at: 5, frame: { type: 'extension_ui_response', id: 'ui-1', confirmed: true } })
+    expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: 'allowed' })
+    expect(driver.activity()).toBe('running')
+
+    receive(driver, { type: 'extension_ui_request', id: 'ui-3', method: 'select', title: 'Pick one', options: ['Allow', 'Block'] })
+    const select = items(driver, 'question').at(-1)!
+    expect(select.questions[0]?.options.map((option) => option.label)).toEqual(['Allow', 'Block'])
+    expect(driver.respond(select.requestId, { decision: 'allow', answers: { choice: ['1'] } })).toEqual([{ type: 'extension_ui_response', id: 'ui-3', value: 'Block' }])
+    driver.apply({ dir: 'out', at: 6, frame: { type: 'extension_ui_response', id: 'ui-3', value: 'Block' } })
+    expect(items(driver, 'question').at(-1)).toMatchObject({ answers: { choice: ['1'] }, resolution: 'answered' })
+
+    // input and editor stay put aside: they have no card yet.
+    receive(driver, { type: 'extension_ui_request', id: 'ui-4', method: 'input', title: 'Name?' })
+    expect(driver.due()).toEqual([{ type: 'extension_ui_response', id: 'ui-4', cancelled: true }])
+  })
+
+  it('cancels an extension dialog when stopping the turn and replays the cancellation', () => {
+    const { live, replayed, apply } = openedPair()
+    const prompt = live.send('/qa-dialogs').logged
+    apply({ dir: 'out', at: 3, frame: prompt })
+    apply({ dir: 'in', at: 4, frame: { type: 'extension_ui_request', id: 'ui', method: 'confirm', title: 'Continue?' } })
+    const frames = live.interrupt()
+    expect(frames).toEqual([{ type: 'abort', id: expect.any(String) }, { type: 'extension_ui_response', id: 'ui', cancelled: true }])
+    frames.forEach((frame) => apply({ dir: 'out', at: 5, frame }))
+    apply({ dir: 'in', at: 6, frame: { type: 'response', command: 'prompt', id: Sent.parse(prompt).id, success: true, data: { disposition: 'handled' } } })
+    expect(items(live, 'approval').at(-1)?.resolution).toBe('cancelled')
+    expect(items(live, 'turn').at(-1)?.state).toBe('interrupted')
+    expect(live.activity()).toBe('idle')
+    expect(shown(replayed)).toEqual(shown(live))
   })
 
   it('keeps no session to resume until Pi has written a message to it', () => {
@@ -217,7 +246,7 @@ describe('Pi over RPC', () => {
     driver.due().forEach((frame) => driver.apply({ dir: 'out', at: 3, frame }))
     receive(driver, { id: 'pi-initial-model', type: 'response', command: 'set_model', success: false, error: 'Model not found: antumi-glm/glm-5' })
     expect(driver.ready()).toBe(false)
-    expect(driver.failure()).toMatch(/服务商的模型/)
+    expect(driver.failure()).toMatch(/模型服务商的模型/)
   })
 
   it('shows an item another record brought, as an imported session does', () => {
@@ -328,7 +357,7 @@ describe('Pi over RPC', () => {
     expect(driver.waitingPlans()).toEqual(['plan:pi:1'])
     expect(driver.activity()).toBe('awaiting')
     const frames = driver.respond('plan:pi:1', { decision: 'allow' })
-    expect(frames.map((frame) => Sent.parse(frame).message)).toEqual(['/antumi-mode ask', '按这个计划开始执行。'])
+    expect(frames.map((frame) => Sent.parse(frame).message)).toEqual(['/antumi-mode ask', PLAN_RUN.en])
     frames.forEach((frame) => driver.apply({ dir: 'out', at: 6, frame }))
     expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: 'allowed', mode: 'ask' })
     expect(state(driver)?.permissionMode).toBe('ask')
@@ -350,16 +379,53 @@ describe('Pi over RPC', () => {
     send(driver, 'add a cache')
     reply(driver, 'the plan')
     const [denied] = driver.respond('plan:pi:1', { decision: 'deny', message: 'smaller' })
-    expect(Sent.parse(denied).message).toMatch(/继续规划：smaller$/)
+    expect(Sent.parse(denied).message).toMatch(/Keep planning: smaller$/)
     driver.apply({ dir: 'out', at: 6, frame: denied })
     expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: 'denied' })
     reply(driver, 'a smaller plan', 7)
     const [saved] = driver.respond('plan:pi:2', { decision: 'allow', saved: true })
-    expect(Sent.parse(saved).message).toMatch(/计划已保存到任务里/)
+    expect(Sent.parse(saved).message).toMatch(/The plan is saved to the task/)
     const readOnly = opened({ ...OPTIONS, planOnly: true })
     send(readOnly, 'plan it')
     reply(readOnly, 'the plan')
     expect(() => readOnly.respond('plan:pi:1', { decision: 'allow' })).toThrow(/规划/)
+  })
+
+  it('leaves a waiting plan waiting through an ordinary message in another mode', () => {
+    for (const mode of ['ask', 'acceptEdits', 'bypass'] as const) {
+      const driver = opened({ ...OPTIONS, allowBypass: true, preferred: { permissionMode: 'plan' } })
+      send(driver, 'add a cache')
+      reply(driver, 'the plan')
+      const [change] = driver.setOption('permissionMode', mode)
+      driver.apply({ dir: 'out', at: 6, frame: change })
+      receive(driver, { id: Sent.parse(change).id, type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } })
+      send(driver, 'say more about the second point')
+      expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: null })
+      expect(driver.activity()).toBe('running')
+      reply(driver, 'more on it', 7)
+      expect(driver.waitingPlans()).toEqual(['plan:pi:1'])
+      expect(driver.activity()).toBe('awaiting')
+      // Sent back, it is planned on in plan mode, not in the mode picked since.
+      const back = driver.respond('plan:pi:1', { decision: 'deny', message: 'smaller' }).map((frame) => Sent.parse(frame))
+      expect(back.map((frame) => frame.message)).toEqual(['/antumi-mode plan', expect.stringMatching(/^（Antumi 规划模式[^]*Keep planning: smaller$/)])
+      // Carried out from the card, in the mode picked there.
+      driver.respond('plan:pi:1', { decision: 'allow', mode }).forEach((frame) => driver.apply({ dir: 'out', at: 8, frame }))
+      expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: mode === 'ask' ? 'allowed' : 'allowedForSession', mode })
+    }
+  })
+
+  it('goes back to plan mode to plan on once the mode has been switched away', () => {
+    const driver = opened({ ...OPTIONS, preferred: { permissionMode: 'plan' } })
+    send(driver, 'add a cache')
+    reply(driver, 'the plan')
+    const [change] = driver.setOption('permissionMode', 'ask')
+    driver.apply({ dir: 'out', at: 6, frame: change })
+    receive(driver, { id: Sent.parse(change).id, type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } })
+    driver.respond('plan:pi:1', { decision: 'deny' }).forEach((frame) => driver.apply({ dir: 'out', at: 7, frame }))
+    expect(items(driver, 'approval').at(-1)).toMatchObject({ resolution: 'denied' })
+    reply(driver, 'a better plan', 8)
+    expect(state(driver)?.permissionMode).toBe('plan')
+    expect(driver.waitingPlans()).toEqual(['plan:pi:2'])
   })
 
   it('counts tokens and cost per model, cache reads in the input', () => {

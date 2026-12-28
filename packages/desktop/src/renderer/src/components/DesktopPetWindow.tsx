@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { create } from 'zustand'
 import type { DesktopPetGeometry, PetEdge, PetMode, PetOverlayKind } from '../../../shared/desktop-pet'
 import type { ActionableTarget } from '../attention'
-import { useCore } from '../core-store'
+import { useLatestWorkFailure, useMerged } from '../merged-hosts'
 import {
   dragDesktopPet,
   layoutDesktopPetOverlay,
@@ -18,7 +18,8 @@ import {
   syncDesktopPet
 } from '../desktop-bridge'
 import { t, useLocale } from '../i18n'
-import { deriveCompanionState, mergeDesktopPetUnseen, resolveEffectiveMiniEdge, selectDesktopPetPendingRequests } from '../pet-companion-state'
+import { deriveCompanionState, mergeDesktopPetUnseen, resolveEffectiveMiniEdge, selectDesktopPetPendingRequests, shouldClearFailedNotice } from '../pet-companion-state'
+import { dismissPetFailures, useDismissedPetFailures } from '../pet-dismissed-failures'
 import { PetEventTracker, type PetNoticeEvent } from '../pet-events'
 import { playPetSound } from '../pet-sound'
 import { setPreference, usePreferences } from '../preferences'
@@ -26,6 +27,7 @@ import { useReducedMotion } from '../reduced-motion'
 import { popupKey, type PopupEntry } from '../request-popup'
 import { PopOutIcon } from './icons'
 import type { PetPose } from './pet-skin'
+import { NewScope } from './HostScopes'
 import { PetContextMenu } from './PetContextMenu'
 import { PetEventToast } from './PetEventToast'
 import { PetHud } from './PetHud'
@@ -33,6 +35,7 @@ import { PetPermissionBubble } from './PetPermissionBubble'
 import { usePetSkin } from './PetSprite'
 import { PetStatusBadge } from './PetStatusBadge'
 import './desktop-pet.css'
+import { coreOf, hostKeys } from '../hosts'
 
 const useDesktopPetGeometry = create<DesktopPetGeometry | null>()(() => null)
 const useDesktopPetUnseen = create<Readonly<Record<string, true>>>()(() => ({}))
@@ -46,7 +49,7 @@ export function followDesktopPet(): () => void {
     for (const id of ids) next[id] = true
     useDesktopPetUnseen.setState(next, true)
     // Authoritative unseen state from the main window supersedes any local fallback accumulated while main was closed.
-    useCore.setState({ unseen: {} })
+    for (const host of hostKeys()) coreOf(host).setState({ unseen: {} })
   })
   const unsubViewing = onDesktopPetViewing((ids) => useDesktopPetViewing.setState(new Set(ids), true))
   const unsubMainState = onDesktopPetMainState((alive) => {
@@ -76,7 +79,7 @@ const DEFAULT_OVERLAY_SIZE: Record<Exclude<PetOverlayKind, 'none'>, { width: num
 }
 const MAX_OVERLAY_HEIGHT: Record<Exclude<PetOverlayKind, 'none'>, number> = {
   menu: 380,
-  permission: 440,
+  permission: 504,
   hud: 390,
   speech: 180
 }
@@ -109,7 +112,7 @@ export function DesktopPetWindow() {
   const hostUnseen = useDesktopPetUnseen()
   const viewing = useDesktopPetViewing()
   const mainAlive = useDesktopPetMainAlive()
-  const coreUnseen = useCore((s) => s.unseen)
+  const coreUnseen = useMerged((s) => s.unseen)
   const unseen = useMemo(
     () => mergeDesktopPetUnseen(mainAlive, hostUnseen, coreUnseen),
     [mainAlive, hostUnseen, coreUnseen]
@@ -126,11 +129,12 @@ export function DesktopPetWindow() {
   const petMiniEdge = usePreferences((s) => s.petMiniEdge)
   const reduced = useReducedMotion()
 
-  const tasks = useCore((s) => s.tasks)
-  const conversations = useCore((s) => s.conversations)
-  const squadRuns = useCore((s) => s.squadRuns)
-  const agentProfiles = useCore((s) => s.agentProfiles)
-  const workFailure = useCore((s) => s.workFailure)
+  const tasks = useMerged((s) => s.tasks)
+  const conversations = useMerged((s) => s.conversations)
+  const squadRuns = useMerged((s) => s.squadRuns)
+  const agentProfiles = useMerged((s) => s.agentProfiles)
+  const workFailure = useLatestWorkFailure()
+  const dismissedFailures = useDismissedPetFailures((s) => s.keys)
 
   const skin = usePetSkin(petStyle, petSize, false)
   const [dismissedRequests, setDismissedRequests] = useState<ReadonlySet<string>>(() => new Set())
@@ -166,8 +170,8 @@ export function DesktopPetWindow() {
     [tasks, conversations, unseen, squadRuns, agentProfiles, workFailure]
   )
   const summary = useMemo(
-    () => deriveCompanionState(snapshot, dismissedRequests),
-    [snapshot, dismissedRequests, locale]
+    () => deriveCompanionState(snapshot, dismissedRequests, dismissedFailures),
+    [snapshot, dismissedRequests, dismissedFailures, locale]
   )
   const allPendingSummary = useMemo(
     () => deriveCompanionState(snapshot),
@@ -227,6 +231,11 @@ export function DesktopPetWindow() {
       setNotice(null)
     }
   }, [permissionVisible, notice, activePermissionQueue])
+
+  // Clear a failed toast once its failure has been dismissed or resolved in this or another window.
+  useEffect(() => {
+    if (shouldClearFailedNotice(snapshot, dismissedFailures, notice)) setNotice(null)
+  }, [snapshot, dismissedFailures, notice])
 
   // Gentle idle sit/nap rhythm (paused under DND or reduced motion).
   useEffect(() => {
@@ -512,6 +521,16 @@ export function DesktopPetWindow() {
     if (activePermissionQueue.length <= 1) setPermissionForced(false)
   }, [activePermissionQueue.length])
 
+  const dismissFailureEntry = useCallback((conversationId: string, failureKeys: readonly string[]) => {
+    void dismissPetFailures(failureKeys)
+    setNotice((current) => (
+      current?.kind === 'failed' &&
+      (current.failureKey ? failureKeys.includes(current.failureKey) : current.conversationId === conversationId)
+        ? null
+        : current
+    ))
+  }, [])
+
   const handlePetClick = useCallback(() => {
     setMenuOpen(false)
     if (reopenPendingQueue.length > 0 && petShowPermissionBubble && !petDnd && !permissionVisible) {
@@ -674,7 +693,7 @@ export function DesktopPetWindow() {
           onPointerLeave={handleOverlayLeave}
         >
           {overlayKind === 'menu' && (
-            <PetContextMenu
+            <NewScope><PetContextMenu
               mode="desktop"
               pendingCount={allPendingSummary.pendingQueue.length}
               hudOpen={hudMode !== 'closed'}
@@ -690,7 +709,7 @@ export function DesktopPetWindow() {
               onSwitchMode={switchMode}
               onOpenSettings={openSettings}
               onClose={() => setMenuOpen(false)}
-            />
+            /></NewScope>
           )}
           {overlayKind === 'permission' && (
             <PetPermissionBubble
@@ -708,6 +727,7 @@ export function DesktopPetWindow() {
               dnd={petDnd}
               miniEdge={miniEdge}
               onOpenTarget={openTarget}
+              onDismissFailure={dismissFailureEntry}
               onOpenPermission={openPendingRequests}
               onOpenMain={openMain}
               onNewConversation={() => newConversation()}

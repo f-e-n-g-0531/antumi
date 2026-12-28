@@ -18,9 +18,9 @@ export class SquadStore {
     if (!row) throw new Rejection('squad-not-found')
     return Squad.parse(JSON.parse(String(row.data)))
   }
-  create(fields: SquadFields): Squad {
+  create(fields: SquadFields, id?: string): Squad {
     const at = this.now()
-    return this.save({ ...SquadFields.parse(fields), id: randomUUID(), archivedAt: null, createdAt: at, updatedAt: at })
+    return this.save({ ...SquadFields.parse(fields), id: id ?? randomUUID(), archivedAt: null, createdAt: at, updatedAt: at })
   }
   update(id: string, fields: SquadFields): Squad {
     return this.save({ ...this.get(id), ...SquadFields.parse(fields), updatedAt: this.now() })
@@ -37,6 +37,14 @@ export class SquadStore {
       : this.db.prepare('SELECT data FROM squad_runs ORDER BY rowid DESC').all()
     return rows.map((row) => SquadRun.parse(JSON.parse(String(row.data))))
   }
+  // By member id, over every run of the team, counted in the database: works carry whole results.
+  finishedWorks(squadId: string): Record<string, number> {
+    const rows = this.db.prepare(
+      `SELECT json_extract(work.value, '$.memberId') AS member, COUNT(*) AS n FROM squad_runs, json_each(squad_runs.data, '$.works') AS work
+        WHERE json_extract(squad_runs.data, '$.squad.id') = ? AND json_extract(work.value, '$.state') = 'completed' GROUP BY member`
+    ).all(squadId)
+    return Object.fromEntries(rows.map((row) => [String(row.member), Number(row.n)]))
+  }
   run(id: string): SquadRun {
     const row = this.db.prepare('SELECT data FROM squad_runs WHERE id = ?').get(id)
     if (!row) throw new Rejection('squad-run-not-found')
@@ -47,7 +55,7 @@ export class SquadStore {
     this.db.prepare('INSERT INTO squad_runs (id, task_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data').run(parsed.id, parsed.taskId, JSON.stringify(parsed))
     return parsed
   }
-  patchRun(id: string, patch: Partial<Pick<SquadRun, 'state' | 'leaderConversationId' | 'summary' | 'works' | 'delivery' | 'permissionMode' | 'memberModes' | 'allowBypass' | 'openingPending'>>): SquadRun {
+  patchRun(id: string, patch: Partial<Pick<SquadRun, 'squad' | 'state' | 'leaderConversationId' | 'summary' | 'works' | 'delivery' | 'permissionMode' | 'memberModes' | 'manualMemberIds' | 'allowBypass' | 'openingPending'>>): SquadRun {
     return this.saveRun({ ...this.run(id), ...patch })
   }
   patchWork(id: string, workId: string, patch: Partial<SquadWork>): SquadRun {
