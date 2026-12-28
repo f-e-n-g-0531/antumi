@@ -17,11 +17,14 @@ export function SidebarTasks() {
   return (
     <nav className="sidebar-tasks" aria-label={t('sidebar.tasks')}>
       <div className="sidebar-tasks-entry">
-        <button type="button" className="inbox-entry" aria-current={open} aria-label={label} title={label} onClick={() => selectTask(null)}>
-          <BoardIcon />
-          <span className="sidebar-navigation-label">{t('sidebar.tasks')}</span>
-          <CountBadge count={waiting} data-waiting title={t('SidebarTasks.tasksNeedYourResponse', { waiting: waiting })} />
-        </button>
+        {/* The button inherits the hover title without exposing it as a duplicate description. */}
+        <span className="sidebar-tasks-tooltip" title={label}>
+          <button type="button" className="inbox-entry" aria-current={open} aria-label={label} onClick={() => selectTask(null)}>
+            <BoardIcon />
+            <span className="sidebar-navigation-label">{t('sidebar.tasks')}</span>
+            <CountBadge count={waiting} data-waiting aria-hidden="true" />
+          </button>
+        </span>
         <button
           type="button"
           className="icon-button sidebar-tasks-add sidebar-add"

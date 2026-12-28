@@ -90,11 +90,18 @@ describe('a window on one host', () => {
     expect(draw(ConversationList)).toMatchSnapshot()
   })
 
-  it('shows the task name on hover in the icon-only menu', () => {
+  it.each([[0, '任务'], [2, '任务，2 个等你处理']] as const)('uses one tooltip and one button label with %i waiting tasks', (waiting, label) => {
     setLocale('zh-CN')
     usePreferences.setState({ sidebarMenuCollapsed: true })
-    const sidebar = draw(App).match(/<aside id="sidebar".*?<\/aside>/s)?.[0]
-    expect(sidebar).toMatch(/<button [^>]*aria-label="任务"[^>]*title="任务"/)
+    const tasks = Array.from({ length: waiting }, (_, i) => task(60 + i, { status: 'running', awaitingInput: true }))
+    testCore.setState({ tasks: Object.fromEntries(tasks.map((each) => [each.id, each])) })
+    const entry = draw(App).match(/<nav class="sidebar-tasks".*?<\/nav>/s)?.[0]
+    const button = entry?.match(/<button [^>]*class="inbox-entry"[^>]*>.*?<\/button>/s)?.[0]
+    expect(entry?.match(/\btitle="[^"]*"/g)).toEqual([`title="${label}"`])
+    expect(entry).toContain(`<span class="sidebar-tasks-tooltip" title="${label}">\n<button`)
+    expect(button).toContain(`aria-label="${label}"`)
+    expect(button).not.toContain('title=')
+    if (waiting) expect(button).toMatch(/<span class="inbox-entry-count"[^>]*aria-hidden="true"/)
   })
 
   it('draws the sidebar as before', () => {
