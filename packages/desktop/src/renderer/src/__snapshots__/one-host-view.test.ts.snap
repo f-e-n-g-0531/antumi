@@ -20,12 +20,10 @@ exports[`a window on one host > draws the sidebar as before 1`] = `
 </button>
 <nav class="sidebar-tasks" aria-label="Tasks">
 <div class="sidebar-tasks-entry">
-<span class="sidebar-tasks-tooltip" title="Tasks">
-<button type="button" class="inbox-entry" aria-current="false" aria-label="Tasks">
+<button type="button" class="inbox-entry" aria-current="false" aria-label="Tasks" title="Tasks">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 <span class="sidebar-navigation-label">Tasks</span>
 </button>
-</span>
 <button type="button" class="icon-button sidebar-tasks-add sidebar-add" aria-label="New task" data-tooltip="New task · ⌘N">
 <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 </button>

@@ -12126,7 +12126,6 @@ summary.agent-group-head:focus-visible { outline: 2px solid var(--focus); outlin
 /* The sidebar's way to the board, with what is running and waiting counted on it. */
 .sidebar-tasks { flex: 0 0 auto; margin-bottom: var(--entry-gap, 2px); }
 .sidebar-tasks-entry { position: relative; display: flex; }
-.sidebar-tasks-tooltip { display: contents; }
 .sidebar-tasks-entry .inbox-entry { margin: 0 8px; padding-right: 40px; }
 .sidebar-tasks-add { position: absolute; top: 50%; right: 14px; transform: translateY(-50%); }
 
